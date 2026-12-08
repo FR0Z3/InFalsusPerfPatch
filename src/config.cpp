@@ -1,0 +1,212 @@
+#include "config.h"
+
+#include <windows.h>
+
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <sstream>
+
+PerfFixConfig g_cfg;
+
+namespace {
+
+constexpr wchar_t kConfigFileName[] = L"infalsus_perf_fix.ini";
+constexpr wchar_t kLegacyConfigFileName[] = L"infalsus_mouse_fix.ini";
+constexpr wchar_t kLogFileName[] = L"infalsus_perf_fix.log";
+
+std::mutex g_log_mutex;
+FILE* g_log_file = nullptr;
+
+std::string Trim(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool ParseBool(const std::string& v, bool fallback) {
+    if (v == "1" || v == "true" || v == "TRUE" || v == "True" || v == "yes" || v == "on") return true;
+    if (v == "0" || v == "false" || v == "FALSE" || v == "False" || v == "no" || v == "off") return false;
+    return fallback;
+}
+
+double ParseDouble(const std::string& v, double fallback) {
+    if (v.empty()) return fallback;
+    char* end = nullptr;
+    double val = std::strtod(v.c_str(), &end);
+    if (end == v.c_str()) return fallback;
+    return val;
+}
+
+int ParseInt(const std::string& v, int fallback) {
+    if (v.empty()) return fallback;
+    char* end = nullptr;
+    long val = std::strtol(v.c_str(), &end, 0);
+    if (end == v.c_str()) return fallback;
+    return static_cast<int>(val);
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+} // namespace
+
+std::wstring GetExecutableDirectory() {
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0) return L".";
+    std::wstring path(buf, len);
+    size_t sep = path.find_last_of(L"\\/");
+    if (sep == std::wstring::npos) return L".";
+    return path.substr(0, sep);
+}
+
+std::wstring GetExecutableFileName() {
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0) return {};
+    std::wstring path(buf, len);
+    size_t sep = path.find_last_of(L"\\/");
+    return (sep == std::wstring::npos) ? path : path.substr(sep + 1);
+}
+
+void LoadPerfFixConfig(const std::wstring& exeDir) {
+    std::wstring iniPath = exeDir + L"\\" + kConfigFileName;
+    FILE* fp = _wfopen(iniPath.c_str(), L"rb");
+    if (!fp) {
+        std::wstring legacyPath = exeDir + L"\\" + kLegacyConfigFileName;
+        fp = _wfopen(legacyPath.c_str(), L"rb");
+        if (!fp) return;
+        g_cfg.loaded_legacy_config_file = true;
+    }
+
+    std::string content;
+    char buf[4096];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+        content.append(buf, n);
+    }
+    std::fclose(fp);
+
+    std::istringstream in(content);
+
+    std::string section;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.size() >= 3 &&
+            static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF) {
+            line.erase(0, 3);
+        }
+
+        size_t semi = line.find(';');
+        if (semi != std::string::npos) line.erase(semi);
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line.erase(hash);
+
+        line = Trim(line);
+        if (line.empty()) continue;
+
+        if (line.front() == '[' && line.back() == ']') {
+            section = Trim(line.substr(1, line.size() - 2));
+            continue;
+        }
+
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+
+        std::string key = Trim(line.substr(0, eq));
+        std::string val = Trim(line.substr(eq + 1));
+
+        if (section == "General" || section.empty()) {
+            if (key == "enabled") g_cfg.enabled = ParseBool(val, true);
+            else if (key == "target_process") g_cfg.target_process = Utf8ToWide(val);
+            else if (key == "fix_physics_raycast") g_cfg.fix_physics_raycast = ParseBool(val, true);
+            else if (key == "fix_cursor_spam") g_cfg.fix_cursor_spam = ParseBool(val, true);
+            else if (key == "cache_display_metrics") g_cfg.cache_display_metrics = ParseBool(val, true);
+            else if (key == "display_cache_refresh_ms") {
+                int ms = ParseInt(val, 500);
+                if (ms < 50) ms = 50;
+                if (ms > 10000) ms = 10000;
+                g_cfg.display_cache_refresh_ms = ms;
+            }
+            else if (key == "coalesce_menu_mouse") g_cfg.coalesce_menu_mouse = ParseBool(val, true);
+            else if (key == "batch_gameplay_visuals") g_cfg.batch_gameplay_visuals = ParseBool(val, true);
+            else if (key == "fix_audio_thread_leak") g_cfg.fix_audio_thread_leak = ParseBool(val, true);
+            else if (key == "gameplay_coalesce_ms") {
+                if (ParseDouble(val, 0.0) > 0.0) {
+                    g_cfg.legacy_gameplay_coalesce_ignored = true;
+                }
+            }
+            else if (key == "il2cpp_init_grace_ms") {
+                int ms = ParseInt(val, 300);
+                if (ms < 0) ms = 0;
+                if (ms > 5000) ms = 5000;
+                g_cfg.il2cpp_init_grace_ms = ms;
+            }
+            else if (key == "init_timeout_sec") {
+                int sec = ParseInt(val, 60);
+                if (sec < 5) sec = 5;
+                if (sec > 300) sec = 300;
+                g_cfg.init_timeout_sec = sec;
+            }
+            else if (key == "log_enabled") g_cfg.log_enabled = ParseBool(val, true);
+            else if (key == "log_stats_interval_sec") {
+                int sec = ParseInt(val, 10);
+                g_cfg.log_stats_interval_sec = sec < 0 ? 0 : sec;
+            }
+            else if (key == "log_hitch_ms") {
+                int ms = ParseInt(val, 0);
+                g_cfg.log_hitch_ms = ms < 0 ? 0 : ms;
+            }
+        }
+    }
+}
+
+void InitPerfFixLog(const std::wstring& exeDir) {
+    if (!g_cfg.log_enabled) return;
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log_file) return;
+    std::wstring logPath = exeDir + L"\\" + kLogFileName;
+    g_log_file = _wfopen(logPath.c_str(), L"w");
+}
+
+void PerfFixLog(const char* fmt, ...) {
+    if (!g_cfg.log_enabled) return;
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (!g_log_file) return;
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    std::fprintf(g_log_file, "[%02u:%02u:%02u.%03u] ",
+                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+
+    va_list args;
+    va_start(args, fmt);
+    std::vfprintf(g_log_file, fmt, args);
+    va_end(args);
+
+    std::fputc('\n', g_log_file);
+    std::fflush(g_log_file);
+}
+
+void ClosePerfFixLog() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log_file) {
+        std::fclose(g_log_file);
+        g_log_file = nullptr;
+    }
+}

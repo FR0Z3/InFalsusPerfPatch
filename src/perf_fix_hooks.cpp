@@ -1,0 +1,1384 @@
+#include "perf_fix_hooks.h"
+#include "audio_leak_fix.h"
+#include "config.h"
+#include "il2cpp_reflect.h"
+#include "ring_coalesce.h"
+#include "visual_batch.h"
+
+#include <MinHook.h>
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <cwctype>
+
+namespace {
+
+// Centralized public/unobfuscated reflection anchors (no scattered literals or magic offsets)
+struct ReflectionAnchors {
+    const wchar_t* gameAssemblyDll = L"GameAssembly.dll";
+    const wchar_t* hookInitMutexName = L"Local\\InFalsusModHookInitMutex";
+
+    const char* imgGame = "Game.dll";
+    const char* imgGameInput = "Game.Input.dll";
+    const char* imgCore = "UnityEngine.CoreModule.dll";
+    const char* imgPhysics = "UnityEngine.PhysicsModule.dll";
+    const char* imgInputSystem = "Unity.InputSystem.dll";
+
+    const char* nsGameInput = "ifapp.Game.Input";
+    const char* clsInputManager = "InputManager";
+    const char* clsInputEvent = "InputEvent";
+    const char* fldRingBuffer = "inputEventRingBuffer";
+    const char* fldTargetDevice = "TargetDevice";
+    const char* fldStopwatchTime = "StopwatchTime";
+    const char* fldEventType = "EventType";
+    const char* fldVector2Value = "Vector2Value";
+    const char* fldDeltaVector2Value = "DeltaVector2Value";
+    const char* fldIsReplayed = "IsReplayed";
+    const char* fldVec2X = "x";
+    const char* fldVec2Y = "y";
+    const char* enumLocked = "Locked";
+    const char* enumMousePosition = "MousePosition";
+
+    const char* mtdUpdate = "Update";
+    const char* mtdOnInputSystemEvent = "OnInputSystemEvent";
+    const char* mtdGetCursorLockMode = "get_CursorLockMode";
+
+    const char* nsGameScenes = "ifapp.Game.Scenes";
+    const char* clsGameScene = "GameScene";
+    const char* mtdOnDestroy = "OnDestroy";
+
+    const char* nsThreading = "System.Threading";
+    const char* clsThread = "Thread";
+    const char* clsMreSlim = "ManualResetEventSlim";
+    const char* mtdSet = "Set";
+    const char* mtdJoin = "Join";
+    const char* typeInt32 = "System.Int32";
+
+    const char* nsUnity = "UnityEngine";
+    const char* nsInputSystem = "UnityEngine.InputSystem";
+    const char* clsInputSystem = "InputSystem";
+    const char* clsPhysics = "Physics";
+    const char* mtdSyncTransforms = "SyncTransforms";
+    const char* mtdRaycastNonAlloc = "RaycastNonAlloc";
+    const char* typeRay = "UnityEngine.Ray";
+
+    const char* clsCursor = "Cursor";
+    const char* mtdGetVisible = "get_visible";
+    const char* mtdSetVisible = "set_visible";
+    const char* mtdGetLockState = "get_lockState";
+    const char* mtdSetLockState = "set_lockState";
+
+    const char* clsDisplay = "Display";
+    const char* mtdGetMain = "get_main";
+    const char* mtdGetSystemWidth = "get_systemWidth";
+    const char* mtdGetSystemHeight = "get_systemHeight";
+
+    const char* clsScreen = "Screen";
+    const char* mtdGetWidth = "get_width";
+    const char* mtdGetHeight = "get_height";
+
+    const char* clsApplication = "Application";
+    const char* mtdGetPlatform = "get_platform";
+    const char* mtdGetIsFocused = "get_isFocused";
+
+    const char* clsCamera = "Camera";
+    const char* mtdScreenPointToRay = "ScreenPointToRay";
+
+    const char* clsTransform = "Transform";
+    const char* mtdGetLocalPosition = "get_localPosition";
+    const char* mtdSetLocalPosition = "set_localPosition";
+
+    const char* clsMaterial = "Material";
+    const char* mtdSetFloatImpl = "SetFloatImpl";
+    const char* mtdSetTextureOffsetImpl = "SetTextureOffsetImpl";
+};
+
+constexpr ReflectionAnchors kAnchors{};
+constexpr DWORD kPollIntervalMs = 50;
+constexpr DWORD kHookMutexTimeoutMs = 15000;
+constexpr uint32_t kMaxReasonableRingCapacity = 1u << 20;
+constexpr int32_t kAudioThreadJoinTimeoutMs = 500;
+
+// Exact 24-byte layout of UnityEngine.Ray (origin Vector3 + direction Vector3)
+struct Il2CppRay {
+    float ox, oy, oz;
+    float dx, dy, dz;
+};
+static_assert(sizeof(Il2CppRay) == 24, "UnityEngine.Ray must be 24 bytes");
+
+// Exact IL2CPP x64 calling signatures
+using FnInputManagerUpdate = void (*)(void* self, void* method);
+using FnOnInputSystemEvent = void (*)(void* self, void* eventPtr, void* device, void* method);
+using FnGetCursorLockMode = int32_t (*)(void* method);
+using FnInputSystemUpdate = void (*)(void* method);
+using FnSyncTransforms = void (*)(void* method);
+using FnRaycastNonAlloc4 = int32_t (*)(const void* rayPtr, void* resultsArr, float maxDistance, int32_t layerMask, void* method);
+using FnCameraScreenPointToRay1 = Il2CppRay* (*)(Il2CppRay* retBuf, void* self, const void* posVec3, void* method);
+using FnCursorGetVisible = uint8_t (*)(void* method);
+using FnCursorSetVisible = void (*)(uint8_t value, void* method);
+using FnCursorGetLockState = int32_t (*)(void* method);
+using FnCursorSetLockState = void (*)(int32_t value, void* method);
+using FnDisplayGetMain = void* (*)(void* method);
+using FnDisplayGetDim = int32_t (*)(void* self, void* method);
+using FnScreenGetDim = int32_t (*)(void* method);
+using FnApplicationGetPlatform = int32_t (*)(void* method);
+using FnApplicationGetIsFocused = uint8_t (*)(void* method);
+using FnTransformGetLocalPos = mousefix::Vec3* (*)(mousefix::Vec3* retBuf, void* self, void* method);
+using FnTransformSetLocalPos = void (*)(void* self, const mousefix::Vec3* value, void* method);
+using FnMaterialSetFloatImpl = void (*)(void* self, int32_t nameId, float value, void* method);
+using FnMaterialSetTexOffsetImpl = void (*)(void* self, int32_t nameId, uint64_t vec2Packed, void* method);
+using FnGameSceneOnDestroy = void (*)(void* self, void* method);
+using FnMreSlimSet = void (*)(void* self, void* method);
+using FnThreadJoinMs = uint8_t (*)(void* self, int32_t msTimeout, void* method);
+using FnDispose0 = void (*)(void* self, void* method);
+
+Il2CppReflect g_il2cpp;
+
+FnInputManagerUpdate g_orig_im_update = nullptr;
+FnOnInputSystemEvent g_orig_on_input_event = nullptr;
+FnGetCursorLockMode g_orig_get_cursor_lock_mode = nullptr;
+FnInputSystemUpdate g_orig_input_system_update = nullptr;
+FnSyncTransforms g_orig_sync_transforms = nullptr;
+FnRaycastNonAlloc4 g_orig_raycast_non_alloc = nullptr;
+FnCameraScreenPointToRay1 g_orig_camera_screen_to_ray = nullptr;
+FnCursorGetVisible g_orig_cursor_get_visible = nullptr;
+FnCursorSetVisible g_orig_cursor_set_visible = nullptr;
+FnCursorGetLockState g_orig_cursor_get_lock_state = nullptr;
+FnCursorSetLockState g_orig_cursor_set_lock_state = nullptr;
+FnDisplayGetMain g_orig_display_get_main = nullptr;
+FnDisplayGetDim g_orig_display_get_sys_width = nullptr;
+FnDisplayGetDim g_orig_display_get_sys_height = nullptr;
+FnScreenGetDim g_orig_screen_get_width = nullptr;
+FnScreenGetDim g_orig_screen_get_height = nullptr;
+FnApplicationGetPlatform g_orig_app_get_platform = nullptr;
+FnApplicationGetIsFocused g_fn_app_get_is_focused = nullptr;
+FnTransformGetLocalPos g_orig_transform_get_local_pos = nullptr;
+FnTransformSetLocalPos g_orig_transform_set_local_pos = nullptr;
+FnMaterialSetFloatImpl g_orig_material_set_float = nullptr;
+FnMaterialSetTexOffsetImpl g_orig_material_set_tex_offset = nullptr;
+FnGameSceneOnDestroy g_orig_gamescene_ondestroy = nullptr;
+FnMreSlimSet g_fn_mre_set = nullptr;
+FnThreadJoinMs g_fn_thread_join_ms = nullptr;
+
+// Dynamically reflected runtime ABI & layout state (zero hardcoded offsets or enum integers)
+int32_t g_cursor_mode_locked = -1;
+bool g_cursor_mode_locked_valid = false;
+int32_t g_array_header_size = -1;
+int32_t g_ring_buffer_field_offset = -1;
+RingBufferFields g_ring_fields{};
+mousefix::InputEventLayout g_event_layout{};
+bool g_ring_layout_ready = false;
+std::atomic<bool> g_ring_cursors_confirmed{false};
+
+mousefix::AudioClockTrackerLayout g_audio_tracker_layout{};
+bool g_audio_tracker_ready = false;
+
+// Thread-local per-frame / per-callback state (Unity main thread)
+thread_local void* g_current_input_manager = nullptr;
+thread_local int g_in_input_update = 0;
+thread_local int g_in_input_event = 0;
+thread_local bool g_physics_synced_this_frame = false;
+thread_local mousefix::VisualBatch g_visual_batch{};
+
+// Cached Display / Screen / RuntimePlatform metrics
+std::atomic<int32_t> g_cached_screen_w{0};
+std::atomic<int32_t> g_cached_screen_h{0};
+std::atomic<int32_t> g_cached_sys_w{0};
+std::atomic<int32_t> g_cached_sys_h{0};
+std::atomic<int32_t> g_cached_platform{-1};
+ULONGLONG g_last_display_refresh_ms = 0;
+
+// Optional lightweight frame-hitch profiler (active only when log_hitch_ms > 0)
+constexpr uint32_t kMaxHitchLogsPerWindow = 60;
+double g_qpc_ticks_to_ms = 0.0;
+
+struct FrameProfileSnapshot {
+    bool valid = false;
+    int64_t startQpc = 0;
+    int64_t endQpc = 0;
+    int64_t refreshQpc = 0;
+    int64_t imUpdateQpc = 0;
+    int64_t flushQpc = 0;
+    bool locked = false;
+    int focused = -1;
+};
+
+thread_local FrameProfileSnapshot g_prev_frame{};
+thread_local int64_t g_frame_input_sys_qpc = 0;
+thread_local int64_t g_frame_cursor_qpc = 0;
+thread_local uint32_t g_frame_cursor_real_calls = 0;
+thread_local uint32_t g_frame_mouse_events = 0;
+thread_local int g_last_is_focused = -1;
+thread_local int g_last_cursor_locked = -1;
+thread_local double g_window_max_frame_ms = 0.0;
+thread_local uint32_t g_window_frame_count = 0;
+thread_local uint32_t g_window_hitch_count = 0;
+thread_local uint32_t g_window_hitch_logged = 0;
+
+inline int64_t QueryQpcNow() {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline double QpcTicksToMs(int64_t ticks) {
+    if (ticks <= 0 || g_qpc_ticks_to_ms <= 0.0) return 0.0;
+    return static_cast<double>(ticks) * g_qpc_ticks_to_ms;
+}
+
+// Lightweight diagnostics counters
+std::atomic<uint64_t> g_stat_sync_skipped{0};
+std::atomic<uint64_t> g_stat_raycast_skipped{0};
+std::atomic<uint64_t> g_stat_screen_to_ray_skipped{0};
+std::atomic<uint64_t> g_stat_cursor_vis_skipped{0};
+std::atomic<uint64_t> g_stat_cursor_lock_skipped{0};
+std::atomic<uint64_t> g_stat_display_cached{0};
+std::atomic<uint64_t> g_stat_platform_cached{0};
+std::atomic<uint64_t> g_stat_visual_batched{0};
+std::atomic<uint64_t> g_stat_events_coalesced_menu{0};
+std::atomic<uint64_t> g_stat_audio_threads_reaped{0};
+std::atomic<uint64_t> g_stat_audio_threads_reaped_total{0};
+std::atomic<uint64_t> g_stat_audio_handles_disposed{0};
+ULONGLONG g_last_stats_log_ms = 0;
+
+std::atomic<bool> g_minhook_initialized{false};
+std::atomic<bool> g_stop_init{false};
+HANDLE g_init_thread = nullptr;
+
+class ScopedIl2CppThread {
+public:
+    explicit ScopedIl2CppThread(const Il2CppReflect& reflect)
+        : reflect_(reflect), thread_(reflect.AttachCurrentThread()) {}
+    ~ScopedIl2CppThread() {
+        if (thread_) {
+            reflect_.DetachThread(thread_);
+        }
+    }
+    ScopedIl2CppThread(const ScopedIl2CppThread&) = delete;
+    ScopedIl2CppThread& operator=(const ScopedIl2CppThread&) = delete;
+
+private:
+    const Il2CppReflect& reflect_;
+    void* thread_ = nullptr;
+};
+
+bool SleepInterruptible(DWORD totalMs) {
+    DWORD elapsed = 0;
+    while (elapsed < totalMs) {
+        if (g_stop_init.load(std::memory_order_acquire)) {
+            return false;
+        }
+        DWORD step = totalMs - elapsed;
+        if (step > kPollIntervalMs) step = kPollIntervalMs;
+        Sleep(step);
+        elapsed += step;
+    }
+    return !g_stop_init.load(std::memory_order_acquire);
+}
+
+bool EqualsIgnoreCaseW(const std::wstring& a, const std::wstring& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+    }
+    return true;
+}
+
+bool FileExistsW(const std::wstring& path) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+bool IsGameplayCursorLocked() {
+    if (!g_cursor_mode_locked_valid || !g_orig_get_cursor_lock_mode) {
+        return false;
+    }
+    return g_orig_get_cursor_lock_mode(nullptr) == g_cursor_mode_locked;
+}
+
+void RefreshDisplayAndScreenCache() {
+    if (!g_cfg.cache_display_metrics) return;
+
+    const int32_t sw = g_orig_screen_get_width ? g_orig_screen_get_width(nullptr) : 0;
+    const int32_t sh = g_orig_screen_get_height ? g_orig_screen_get_height(nullptr) : 0;
+    const int32_t prevSw = g_cached_screen_w.load(std::memory_order_relaxed);
+    const int32_t prevSh = g_cached_screen_h.load(std::memory_order_relaxed);
+    const bool resized = (sw != prevSw || sh != prevSh);
+    if (sw > 0 && sh > 0) {
+        g_cached_screen_w.store(sw, std::memory_order_relaxed);
+        g_cached_screen_h.store(sh, std::memory_order_relaxed);
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG refreshIntervalMs = static_cast<ULONGLONG>(g_cfg.display_cache_refresh_ms);
+    if (resized ||
+        g_cached_sys_w.load(std::memory_order_relaxed) <= 0 ||
+        g_cached_sys_h.load(std::memory_order_relaxed) <= 0 ||
+        (now - g_last_display_refresh_ms) >= refreshIntervalMs) {
+        if (g_orig_display_get_main && g_orig_display_get_sys_width && g_orig_display_get_sys_height) {
+            void* mainDisp = g_orig_display_get_main(nullptr);
+            if (mainDisp) {
+                const int32_t dw = g_orig_display_get_sys_width(mainDisp, nullptr);
+                const int32_t dh = g_orig_display_get_sys_height(mainDisp, nullptr);
+                if (dw > 0 && dh > 0) {
+                    g_cached_sys_w.store(dw, std::memory_order_relaxed);
+                    g_cached_sys_h.store(dh, std::memory_order_relaxed);
+                    g_last_display_refresh_ms = now;
+                }
+            }
+        }
+    }
+}
+
+void MaybeLogPeriodicStats() {
+    if (!g_cfg.log_enabled || g_cfg.log_stats_interval_sec <= 0) return;
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG intervalMs = static_cast<ULONGLONG>(g_cfg.log_stats_interval_sec) * 1000ULL;
+    if (g_last_stats_log_ms == 0) {
+        g_last_stats_log_ms = now;
+        return;
+    }
+    if (now - g_last_stats_log_ms < intervalMs) return;
+    g_last_stats_log_ms = now;
+
+    uint64_t syncS = g_stat_sync_skipped.exchange(0, std::memory_order_relaxed);
+    uint64_t rayS = g_stat_raycast_skipped.exchange(0, std::memory_order_relaxed);
+    uint64_t s2rS = g_stat_screen_to_ray_skipped.exchange(0, std::memory_order_relaxed);
+    uint64_t curV = g_stat_cursor_vis_skipped.exchange(0, std::memory_order_relaxed);
+    uint64_t curL = g_stat_cursor_lock_skipped.exchange(0, std::memory_order_relaxed);
+    uint64_t dispC = g_stat_display_cached.exchange(0, std::memory_order_relaxed);
+    uint64_t platC = g_stat_platform_cached.exchange(0, std::memory_order_relaxed);
+    uint64_t visB = g_stat_visual_batched.exchange(0, std::memory_order_relaxed);
+    uint64_t coalM = g_stat_events_coalesced_menu.exchange(0, std::memory_order_relaxed);
+    uint64_t reaped = g_stat_audio_threads_reaped.exchange(0, std::memory_order_relaxed);
+    uint64_t dispH = g_stat_audio_handles_disposed.exchange(0, std::memory_order_relaxed);
+
+    const uint32_t winFrames = g_window_frame_count;
+    const double winMaxFrameMs = g_window_max_frame_ms;
+    const uint32_t winHitches = g_window_hitch_count;
+    g_window_frame_count = 0;
+    g_window_max_frame_ms = 0.0;
+    g_window_hitch_count = 0;
+    g_window_hitch_logged = 0;
+
+    if (syncS || rayS || s2rS || curV || curL || dispC || platC || visB || coalM || reaped || dispH ||
+        (g_cfg.log_hitch_ms > 0 && winFrames > 0)) {
+        if (g_cfg.log_hitch_ms > 0) {
+            PerfFixLog("[STATS %ds] skipped: SyncTransforms=%llu, Raycast=%llu, ScreenToRay=%llu, "
+                       "CursorVis=%llu, CursorLock=%llu | cached: Display/Screen=%llu, Platform=%llu | "
+                       "batched Visual=%llu | coalesced menu=%llu | reaped AudioThreads=%llu (handles=%llu) | "
+                       "frames=%u, maxFrame=%.1fms (hitches>=%dms: %u)",
+                       g_cfg.log_stats_interval_sec,
+                       static_cast<unsigned long long>(syncS),
+                       static_cast<unsigned long long>(rayS),
+                       static_cast<unsigned long long>(s2rS),
+                       static_cast<unsigned long long>(curV),
+                       static_cast<unsigned long long>(curL),
+                       static_cast<unsigned long long>(dispC),
+                       static_cast<unsigned long long>(platC),
+                       static_cast<unsigned long long>(visB),
+                       static_cast<unsigned long long>(coalM),
+                       static_cast<unsigned long long>(reaped),
+                       static_cast<unsigned long long>(dispH),
+                       winFrames,
+                       winMaxFrameMs,
+                       g_cfg.log_hitch_ms,
+                       winHitches);
+        } else {
+            PerfFixLog("[STATS %ds] skipped: SyncTransforms=%llu, Raycast=%llu, ScreenToRay=%llu, "
+                       "CursorVis=%llu, CursorLock=%llu | cached: Display/Screen=%llu, Platform=%llu | "
+                       "batched Visual=%llu | coalesced menu=%llu | reaped AudioThreads=%llu (handles=%llu)",
+                       g_cfg.log_stats_interval_sec,
+                       static_cast<unsigned long long>(syncS),
+                       static_cast<unsigned long long>(rayS),
+                       static_cast<unsigned long long>(s2rS),
+                       static_cast<unsigned long long>(curV),
+                       static_cast<unsigned long long>(curL),
+                       static_cast<unsigned long long>(dispC),
+                       static_cast<unsigned long long>(platC),
+                       static_cast<unsigned long long>(visB),
+                       static_cast<unsigned long long>(coalM),
+                       static_cast<unsigned long long>(reaped),
+                       static_cast<unsigned long long>(dispH));
+        }
+    }
+}
+
+void FlushGameplayVisualBatch() {
+    if (g_visual_batch.Empty()) return;
+    g_visual_batch.Flush(
+        [](void* tr, const mousefix::Vec3& pos, void* method) {
+            if (g_orig_transform_set_local_pos) {
+                g_orig_transform_set_local_pos(tr, &pos, method);
+            }
+        },
+        [](void* mat, int32_t nameId, float val, void* method) {
+            if (g_orig_material_set_float) {
+                g_orig_material_set_float(mat, nameId, val, method);
+            }
+        },
+        [](void* mat, int32_t nameId, uint64_t vec2Packed, void* method) {
+            if (g_orig_material_set_tex_offset) {
+                g_orig_material_set_tex_offset(mat, nameId, vec2Packed, method);
+            }
+        });
+}
+
+void CoalescePendingRingBufferEvents() {
+    if (!g_cfg.coalesce_menu_mouse ||
+        !g_ring_layout_ready ||
+        !g_ring_cursors_confirmed.load(std::memory_order_acquire) ||
+        !g_current_input_manager ||
+        g_ring_buffer_field_offset < 0 ||
+        g_array_header_size < 0) {
+        return;
+    }
+
+    // Strict judgment-preservation invariant: NEVER touch or coalesce gameplay mouse events.
+    if (IsGameplayCursorLocked()) {
+        return;
+    }
+
+    auto* imBytes = reinterpret_cast<uint8_t*>(g_current_input_manager);
+    uint8_t* rbBytes = nullptr;
+    std::memcpy(&rbBytes, imBytes + g_ring_buffer_field_offset, sizeof(rbBytes));
+    if (!rbBytes) return;
+
+    Il2CppArray* arrObj = nullptr;
+    std::memcpy(&arrObj, rbBytes + g_ring_fields.offArray, sizeof(arrObj));
+    if (!arrObj) return;
+
+    const uint32_t capacity = g_il2cpp.GetArrayLength(arrObj);
+    if (capacity < 2 || (capacity & (capacity - 1)) != 0 || capacity > kMaxReasonableRingCapacity) {
+        return;
+    }
+
+    int32_t readIndex = 0;
+    int32_t writeIndex = 0;
+    std::memcpy(&readIndex, rbBytes + g_ring_fields.offReadIndex, sizeof(readIndex));
+    std::memcpy(&writeIndex, rbBytes + g_ring_fields.offWriteIndex, sizeof(writeIndex));
+
+    auto* itemsBytes = reinterpret_cast<uint8_t*>(arrObj) + g_array_header_size;
+    // Full coalescing of adjacent MousePosition runs in unlocked menus only
+    uint32_t merged = mousefix::CoalesceRingBufferMouseMoves(
+        itemsBytes, capacity, readIndex, writeIndex, g_event_layout, -1.0);
+    if (merged > 0) {
+        std::memcpy(rbBytes + g_ring_fields.offWriteIndex, &writeIndex, sizeof(writeIndex));
+        g_stat_events_coalesced_menu.fetch_add(merged, std::memory_order_relaxed);
+    }
+}
+
+void Hook_InputManager_Update(void* self, void* method) {
+    if (!g_cfg.enabled) {
+        g_orig_im_update(self, method);
+        return;
+    }
+
+    const bool profileFrame = (g_cfg.log_hitch_ms > 0 && g_in_input_update == 0);
+    int64_t t0 = 0;
+    int curFocused = -1;
+    bool curLocked = false;
+    if (profileFrame) {
+        t0 = QueryQpcNow();
+        curLocked = IsGameplayCursorLocked();
+        curFocused = g_fn_app_get_is_focused ? (g_fn_app_get_is_focused(nullptr) ? 1 : 0) : -1;
+
+        if (g_prev_frame.valid) {
+            const double frameMs = QpcTicksToMs(t0 - g_prev_frame.startQpc);
+            ++g_window_frame_count;
+            if (frameMs > g_window_max_frame_ms) {
+                g_window_max_frame_ms = frameMs;
+            }
+            if (frameMs >= static_cast<double>(g_cfg.log_hitch_ms)) {
+                ++g_window_hitch_count;
+                if (g_cfg.log_enabled && g_window_hitch_logged < kMaxHitchLogsPerWindow) {
+                    ++g_window_hitch_logged;
+                    const double imUpdateMs = QpcTicksToMs(g_prev_frame.imUpdateQpc);
+                    const double inputSysMs = QpcTicksToMs(g_frame_input_sys_qpc);
+                    const double refreshMs = QpcTicksToMs(g_prev_frame.refreshQpc);
+                    const double flushMs = QpcTicksToMs(g_prev_frame.flushQpc);
+                    const double cursorMs = QpcTicksToMs(g_frame_cursor_qpc);
+                    const double outsideMs = QpcTicksToMs(t0 - g_prev_frame.endQpc);
+                    PerfFixLog("[HITCH] frame=%.1fms (imUpdate=%.2fms [inputSys=%.2fms], refresh=%.2fms, "
+                               "flush=%.2fms, outside=%.1fms, cursor=%.2fms/%u) | pkts=%u, locked=%d, focused=%d",
+                               frameMs, imUpdateMs, inputSysMs, refreshMs, flushMs, outsideMs,
+                               cursorMs, g_frame_cursor_real_calls, g_frame_mouse_events,
+                               g_prev_frame.locked ? 1 : 0, g_prev_frame.focused);
+                }
+            }
+        }
+
+        g_frame_input_sys_qpc = 0;
+        g_frame_cursor_qpc = 0;
+        g_frame_cursor_real_calls = 0;
+        g_frame_mouse_events = 0;
+
+        if (curFocused >= 0 && curFocused != g_last_is_focused) {
+            if (g_last_is_focused >= 0) {
+                PerfFixLog("[FOCUS] Application.isFocused: %d -> %d (locked=%d)",
+                           g_last_is_focused, curFocused, curLocked ? 1 : 0);
+            }
+            g_last_is_focused = curFocused;
+        }
+        const int curLockedInt = curLocked ? 1 : 0;
+        if (curLockedInt != g_last_cursor_locked) {
+            if (g_last_cursor_locked >= 0) {
+                PerfFixLog("[LOCK] CursorLockMode.Locked: %d -> %d (focused=%d)",
+                           g_last_cursor_locked, curLockedInt, curFocused);
+            }
+            g_last_cursor_locked = curLockedInt;
+        }
+    }
+
+    RefreshDisplayAndScreenCache();
+    const int64_t t1 = profileFrame ? QueryQpcNow() : 0;
+
+    g_current_input_manager = self;
+    g_physics_synced_this_frame = false;
+
+    ++g_in_input_update;
+    g_orig_im_update(self, method);
+    --g_in_input_update;
+
+    const int64_t t2 = profileFrame ? QueryQpcNow() : 0;
+
+    if (g_in_input_update == 0 && !g_visual_batch.Empty()) {
+        FlushGameplayVisualBatch();
+    }
+
+    const int64_t t3 = profileFrame ? QueryQpcNow() : 0;
+    if (profileFrame) {
+        g_prev_frame.valid = true;
+        g_prev_frame.startQpc = t0;
+        g_prev_frame.endQpc = t3;
+        g_prev_frame.refreshQpc = t1 - t0;
+        g_prev_frame.imUpdateQpc = t2 - t1;
+        g_prev_frame.flushQpc = t3 - t2;
+        g_prev_frame.locked = curLocked;
+        g_prev_frame.focused = curFocused;
+    }
+
+    g_current_input_manager = nullptr;
+    MaybeLogPeriodicStats();
+}
+
+void Hook_InputSystem_Update(void* method) {
+    if (g_cfg.log_hitch_ms > 0) {
+        const int64_t t0 = QueryQpcNow();
+        g_orig_input_system_update(method);
+        g_frame_input_sys_qpc += (QueryQpcNow() - t0);
+    } else {
+        g_orig_input_system_update(method);
+    }
+    if (g_cfg.enabled && g_cfg.coalesce_menu_mouse && g_in_input_update > 0) {
+        CoalescePendingRingBufferEvents();
+    }
+}
+
+void Hook_OnInputSystemEvent(void* self, void* eventPtr, void* device, void* method) {
+    if (!g_cfg.enabled) {
+        g_orig_on_input_event(self, eventPtr, device, method);
+        return;
+    }
+    if (g_cfg.log_hitch_ms > 0) {
+        ++g_frame_mouse_events;
+    }
+
+    // If RingBuffer cursor field names were obfuscated, dynamically confirm which int32
+    // increments during the very first event enqueue (zero hardcoded cursor order).
+    uint8_t* probeRb = nullptr;
+    int32_t beforeA = 0;
+    int32_t beforeB = 0;
+    const bool shouldProbeCursors = g_ring_layout_ready &&
+                                    !g_ring_cursors_confirmed.load(std::memory_order_acquire) &&
+                                    self != nullptr &&
+                                    g_ring_buffer_field_offset >= 0;
+    if (shouldProbeCursors) {
+        std::memcpy(&probeRb, reinterpret_cast<uint8_t*>(self) + g_ring_buffer_field_offset, sizeof(probeRb));
+        if (probeRb) {
+            std::memcpy(&beforeA, probeRb + g_ring_fields.offIntA, sizeof(beforeA));
+            std::memcpy(&beforeB, probeRb + g_ring_fields.offIntB, sizeof(beforeB));
+        }
+    }
+
+    ++g_in_input_event;
+    g_orig_on_input_event(self, eventPtr, device, method);
+    --g_in_input_event;
+
+    if (shouldProbeCursors && probeRb) {
+        int32_t afterA = 0;
+        int32_t afterB = 0;
+        std::memcpy(&afterA, probeRb + g_ring_fields.offIntA, sizeof(afterA));
+        std::memcpy(&afterB, probeRb + g_ring_fields.offIntB, sizeof(afterB));
+
+        const bool changedA = (afterA != beforeA);
+        const bool changedB = (afterB != beforeB);
+        if (changedA != changedB) {
+            g_ring_fields.offWriteIndex = changedA ? g_ring_fields.offIntA : g_ring_fields.offIntB;
+            g_ring_fields.offReadIndex = changedA ? g_ring_fields.offIntB : g_ring_fields.offIntA;
+            g_ring_cursors_confirmed.store(true, std::memory_order_release);
+            PerfFixLog("[OK] RingBuffer cursors dynamically confirmed on enqueue: array=+0x%X, write=+0x%X, read=+0x%X -> Layer 4 active",
+                       g_ring_fields.offArray, g_ring_fields.offWriteIndex, g_ring_fields.offReadIndex);
+        }
+    }
+}
+
+void Hook_Physics_SyncTransforms(void* method) {
+    if (g_cfg.enabled && g_cfg.fix_physics_raycast && g_in_input_update > 0) {
+        if (IsGameplayCursorLocked()) {
+            g_stat_sync_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (g_physics_synced_this_frame) {
+            g_stat_sync_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        g_physics_synced_this_frame = true;
+    }
+    g_orig_sync_transforms(method);
+}
+
+int32_t Hook_Physics_RaycastNonAlloc4(const void* rayPtr,
+                                      void* resultsArr,
+                                      float maxDistance,
+                                      int32_t layerMask,
+                                      void* method) {
+    if (g_cfg.enabled && g_cfg.fix_physics_raycast && g_in_input_update > 0) {
+        if (IsGameplayCursorLocked()) {
+            g_stat_raycast_skipped.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+    }
+    return g_orig_raycast_non_alloc(rayPtr, resultsArr, maxDistance, layerMask, method);
+}
+
+Il2CppRay* Hook_Camera_ScreenPointToRay1(Il2CppRay* retBuf,
+                                         void* self,
+                                         const void* posVec3,
+                                         void* method) {
+    if (g_cfg.enabled && g_cfg.fix_physics_raycast && g_in_input_update > 0 && retBuf) {
+        if (IsGameplayCursorLocked()) {
+            std::memset(retBuf, 0, sizeof(Il2CppRay));
+            g_stat_screen_to_ray_skipped.fetch_add(1, std::memory_order_relaxed);
+            return retBuf;
+        }
+    }
+    return g_orig_camera_screen_to_ray(retBuf, self, posVec3, method);
+}
+
+void Hook_Cursor_set_visible(uint8_t value, void* method) {
+    if (g_cfg.enabled && g_cfg.fix_cursor_spam &&
+        (g_in_input_update > 0 || g_in_input_event > 0) &&
+        g_orig_cursor_get_visible) {
+        if ((g_orig_cursor_get_visible(nullptr) != 0) == (value != 0)) {
+            g_stat_cursor_vis_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (g_cfg.log_hitch_ms > 0) {
+        const int64_t t0 = QueryQpcNow();
+        g_orig_cursor_set_visible(value, method);
+        g_frame_cursor_qpc += (QueryQpcNow() - t0);
+        ++g_frame_cursor_real_calls;
+        return;
+    }
+    g_orig_cursor_set_visible(value, method);
+}
+
+void Hook_Cursor_set_lockState(int32_t value, void* method) {
+    if (g_cfg.enabled && g_cfg.fix_cursor_spam &&
+        (g_in_input_update > 0 || g_in_input_event > 0) &&
+        g_orig_cursor_get_lock_state) {
+        if (g_orig_cursor_get_lock_state(nullptr) == value) {
+            g_stat_cursor_lock_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (g_cfg.log_hitch_ms > 0) {
+        const int64_t t0 = QueryQpcNow();
+        g_orig_cursor_set_lock_state(value, method);
+        g_frame_cursor_qpc += (QueryQpcNow() - t0);
+        ++g_frame_cursor_real_calls;
+        return;
+    }
+    g_orig_cursor_set_lock_state(value, method);
+}
+
+int32_t Hook_Display_get_systemWidth(void* self, void* method) {
+    if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        (g_in_input_event > 0 || g_in_input_update > 0)) {
+        const int32_t cached = g_cached_sys_w.load(std::memory_order_relaxed);
+        if (cached > 0) {
+            g_stat_display_cached.fetch_add(1, std::memory_order_relaxed);
+            return cached;
+        }
+    }
+    const int32_t val = g_orig_display_get_sys_width(self, method);
+    if (val > 0) g_cached_sys_w.store(val, std::memory_order_relaxed);
+    return val;
+}
+
+int32_t Hook_Display_get_systemHeight(void* self, void* method) {
+    if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        (g_in_input_event > 0 || g_in_input_update > 0)) {
+        const int32_t cached = g_cached_sys_h.load(std::memory_order_relaxed);
+        if (cached > 0) {
+            g_stat_display_cached.fetch_add(1, std::memory_order_relaxed);
+            return cached;
+        }
+    }
+    const int32_t val = g_orig_display_get_sys_height(self, method);
+    if (val > 0) g_cached_sys_h.store(val, std::memory_order_relaxed);
+    return val;
+}
+
+int32_t Hook_Screen_get_width(void* method) {
+    if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        (g_in_input_event > 0 || g_in_input_update > 0)) {
+        const int32_t cached = g_cached_screen_w.load(std::memory_order_relaxed);
+        if (cached > 0) {
+            g_stat_display_cached.fetch_add(1, std::memory_order_relaxed);
+            return cached;
+        }
+    }
+    const int32_t val = g_orig_screen_get_width(method);
+    if (val > 0) g_cached_screen_w.store(val, std::memory_order_relaxed);
+    return val;
+}
+
+int32_t Hook_Screen_get_height(void* method) {
+    if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        (g_in_input_event > 0 || g_in_input_update > 0)) {
+        const int32_t cached = g_cached_screen_h.load(std::memory_order_relaxed);
+        if (cached > 0) {
+            g_stat_display_cached.fetch_add(1, std::memory_order_relaxed);
+            return cached;
+        }
+    }
+    const int32_t val = g_orig_screen_get_height(method);
+    if (val > 0) g_cached_screen_h.store(val, std::memory_order_relaxed);
+    return val;
+}
+
+int32_t Hook_Application_get_platform(void* method) {
+    if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        (g_in_input_event > 0 || g_in_input_update > 0)) {
+        const int32_t cached = g_cached_platform.load(std::memory_order_relaxed);
+        if (cached >= 0) {
+            g_stat_platform_cached.fetch_add(1, std::memory_order_relaxed);
+            return cached;
+        }
+    }
+    const int32_t val = g_orig_app_get_platform(method);
+    if (val >= 0) g_cached_platform.store(val, std::memory_order_relaxed);
+    return val;
+}
+
+mousefix::Vec3* Hook_Transform_get_localPosition(mousefix::Vec3* retBuf, void* self, void* method) {
+    if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self && retBuf) {
+        if (IsGameplayCursorLocked()) {
+            mousefix::Vec3 cached{};
+            if (g_visual_batch.TryGetLocalPos(self, cached)) {
+                *retBuf = cached;
+                g_stat_visual_batched.fetch_add(1, std::memory_order_relaxed);
+                return retBuf;
+            }
+            mousefix::Vec3* res = g_orig_transform_get_local_pos(retBuf, self, method);
+            g_visual_batch.CacheCleanLocalPos(self, *retBuf);
+            return res;
+        }
+        if (!g_visual_batch.Empty()) {
+            FlushGameplayVisualBatch();
+        }
+    }
+    return g_orig_transform_get_local_pos(retBuf, self, method);
+}
+
+void Hook_Transform_set_localPosition(void* self, const mousefix::Vec3* value, void* method) {
+    if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self && value) {
+        if (IsGameplayCursorLocked()) {
+            bool eliminated = false;
+            if (g_visual_batch.DeferSetLocalPos(self, *value, eliminated, method)) {
+                if (eliminated) {
+                    g_stat_visual_batched.fetch_add(1, std::memory_order_relaxed);
+                }
+                return;
+            }
+        } else if (!g_visual_batch.Empty()) {
+            FlushGameplayVisualBatch();
+        }
+    }
+    g_orig_transform_set_local_pos(self, value, method);
+}
+
+void Hook_Material_SetFloatImpl(void* self, int32_t nameId, float value, void* method) {
+    if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self) {
+        if (IsGameplayCursorLocked()) {
+            bool eliminated = false;
+            if (g_visual_batch.DeferSetMatFloat(self, nameId, value, eliminated, method)) {
+                if (eliminated) {
+                    g_stat_visual_batched.fetch_add(1, std::memory_order_relaxed);
+                }
+                return;
+            }
+        } else if (!g_visual_batch.Empty()) {
+            FlushGameplayVisualBatch();
+        }
+    }
+    g_orig_material_set_float(self, nameId, value, method);
+}
+
+void Hook_Material_SetTextureOffsetImpl(void* self, int32_t nameId, uint64_t vec2Packed, void* method) {
+    if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self) {
+        if (IsGameplayCursorLocked()) {
+            bool eliminated = false;
+            if (g_visual_batch.DeferSetMatTexOffset(self, nameId, vec2Packed, eliminated, method)) {
+                if (eliminated) {
+                    g_stat_visual_batched.fetch_add(1, std::memory_order_relaxed);
+                }
+                return;
+            }
+        } else if (!g_visual_batch.Empty()) {
+            FlushGameplayVisualBatch();
+        }
+    }
+    g_orig_material_set_tex_offset(self, nameId, vec2Packed, method);
+}
+
+void Hook_GameScene_OnDestroy(void* self, void* method) {
+    // Run vanilla OnDestroy first: if a future game update fixes this leak itself
+    // and clears tracker->thread / tracker->inner, our cleanup becomes a no-op.
+    g_orig_gamescene_ondestroy(self, method);
+
+    if (!g_cfg.enabled || !g_cfg.fix_audio_thread_leak || !g_audio_tracker_ready ||
+        !self || !g_fn_mre_set || !g_fn_thread_join_ms) {
+        return;
+    }
+
+    const mousefix::AudioCleanupResult res = mousefix::CleanupLeakedAudioClockTracker(
+        self,
+        g_audio_tracker_layout,
+        kAudioThreadJoinTimeoutMs,
+        [](void* mre) { g_fn_mre_set(mre, nullptr); },
+        [](void* thread, int32_t timeoutMs) -> bool {
+            return g_fn_thread_join_ms(thread, timeoutMs, nullptr) != 0;
+        },
+        [](void* dispObj, void* fnDispose) {
+            auto fn = reinterpret_cast<FnDispose0>(fnDispose);
+            if (fn) fn(dispObj, nullptr);
+        });
+
+    if (res.threadJoined) {
+        g_stat_audio_threads_reaped.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t total = g_stat_audio_threads_reaped_total.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (total == 1) {
+            PerfFixLog("[OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=%d)",
+                       res.innerDisposed ? 1 : 0);
+        }
+    } else if (res.threadTimedOut) {
+        PerfFixLog("[WARN] Layer 6: leaked GameScene audio clock thread did not exit within %dms; skipped inner dispose",
+                   kAudioThreadJoinTimeoutMs);
+    }
+
+    if (res.innerDisposed) {
+        g_stat_audio_handles_disposed.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool TryCreateHook(const char* label, void* target, void* detour, void** origOut) {
+    if (!target) return false;
+    MH_STATUS st = MH_CreateHook(target, detour, origOut);
+    if (st != MH_OK) {
+        PerfFixLog("[WARN] MH_CreateHook failed for %s: status=%d", label, static_cast<int>(st));
+        return false;
+    }
+    return true;
+}
+
+void DiscoverDynamicLayouts(const Il2CppReflect& il2cpp,
+                            const Il2CppImage* gameImg,
+                            const Il2CppImage* gameInputImg,
+                            const MethodInfo* miGetCursorLockMode) {
+    const int32_t objHdr = il2cpp.GetObjectHeaderSize();
+    const int32_t arrHdr = il2cpp.GetArrayHeaderSize();
+    g_array_header_size = arrHdr;
+    PerfFixLog("[INFO] Reflected IL2CPP ABI: objectHeader=0x%X, arrayHeader=0x%X", objHdr, arrHdr);
+
+    // 1. Dynamically resolve CursorMode.Locked enum integer from get_CursorLockMode return type
+    Il2CppClass* cursorModeClass = il2cpp.GetMethodReturnClass(miGetCursorLockMode);
+    if (il2cpp.ResolveEnumInt32(cursorModeClass, kAnchors.enumLocked, g_cursor_mode_locked)) {
+        g_cursor_mode_locked_valid = true;
+        PerfFixLog("[OK] Reflected enum CursorMode.%s = %d", kAnchors.enumLocked, g_cursor_mode_locked);
+    } else {
+        PerfFixLog("[WARN] Could not reflect CursorMode.%s; locked-gameplay physics skip disabled", kAnchors.enumLocked);
+    }
+
+    // 2. Dynamically reflect GameScene's leaked AudioClockTracker layout (Layer 6)
+    const Il2CppImage* corlibImg = il2cpp.GetCorlib();
+    if (gameImg && corlibImg) {
+        Il2CppClass* gameSceneClass = il2cpp.FindClass(gameImg, kAnchors.nsGameScenes, kAnchors.clsGameScene);
+        Il2CppClass* threadClass = il2cpp.FindClass(corlibImg, kAnchors.nsThreading, kAnchors.clsThread);
+        Il2CppClass* mreClass = il2cpp.FindClass(corlibImg, kAnchors.nsThreading, kAnchors.clsMreSlim);
+
+        g_fn_mre_set = reinterpret_cast<FnMreSlimSet>(
+            il2cpp.ResolveMethodPointer(corlibImg, kAnchors.nsThreading, kAnchors.clsMreSlim, kAnchors.mtdSet, 0));
+        g_fn_thread_join_ms = reinterpret_cast<FnThreadJoinMs>(
+            il2cpp.ResolveMethodByFirstParamType(corlibImg, kAnchors.nsThreading, kAnchors.clsThread,
+                                                 kAnchors.mtdJoin, 1, kAnchors.typeInt32));
+
+        mousefix::AudioClockTrackerLayout trackerLayout{};
+        if (g_fn_mre_set && g_fn_thread_join_ms &&
+            il2cpp.InspectGameSceneAudioTracker(gameSceneClass, threadClass, mreClass, trackerLayout)) {
+            g_audio_tracker_layout = trackerLayout;
+            g_audio_tracker_ready = true;
+            PerfFixLog("[OK] Reflected GameScene audio clock tracker: field=+0x%X (thread=+0x%X, mre=+0x%X, running=+0x%X, inner=+0x%X/+0x%X) -> Layer 6 active",
+                       trackerLayout.offGameSceneTracker,
+                       trackerLayout.offThread,
+                       trackerLayout.offMre,
+                       trackerLayout.offIsRunning,
+                       trackerLayout.offInner,
+                       trackerLayout.offInnerDisposable);
+        } else {
+            PerfFixLog("[WARN] Could not reflect GameScene audio clock tracker; Layer 6 safely disabled");
+        }
+    } else {
+        PerfFixLog("[WARN] Game.dll or mscorlib.dll unavailable; Layer 6 safely disabled");
+    }
+
+    if (objHdr <= 0 || arrHdr <= 0) {
+        PerfFixLog("[WARN] IL2CPP header sizes unavailable; Layer 4 coalescing disabled");
+        return;
+    }
+
+    // 3. Dynamically reflect InputManager.inputEventRingBuffer and InputEvent struct layout (Layer 4)
+    Il2CppClass* imClass = il2cpp.FindClass(gameInputImg, kAnchors.nsGameInput, kAnchors.clsInputManager);
+    Il2CppClass* evClass = il2cpp.FindClass(gameInputImg, kAnchors.nsGameInput, kAnchors.clsInputEvent);
+    if (!imClass || !evClass) {
+        PerfFixLog("[WARN] Could not inspect InputManager/InputEvent classes; Layer 4 disabled");
+        return;
+    }
+
+    FieldInfo* rbField = il2cpp.FindField(imClass, kAnchors.fldRingBuffer);
+    int32_t rbOff = il2cpp.GetFieldOffset(rbField);
+    Il2CppClass* rbClass = il2cpp.GetFieldClass(rbField);
+    if (rbOff < objHdr || !rbClass) {
+        PerfFixLog("[WARN] Could not inspect %s field; Layer 4 disabled", kAnchors.fldRingBuffer);
+        return;
+    }
+
+    // Inspect InputEvent fields first (triggers Class::Init), then query array element stride
+    FieldInfo* fiDev = il2cpp.FindField(evClass, kAnchors.fldTargetDevice);
+    FieldInfo* fiTime = il2cpp.FindField(evClass, kAnchors.fldStopwatchTime);
+    FieldInfo* fiType = il2cpp.FindField(evClass, kAnchors.fldEventType);
+    FieldInfo* fiPos = il2cpp.FindField(evClass, kAnchors.fldVector2Value);
+    FieldInfo* fiDelta = il2cpp.FindField(evClass, kAnchors.fldDeltaVector2Value);
+    FieldInfo* fiReplayed = il2cpp.FindField(evClass, kAnchors.fldIsReplayed);
+    const int32_t stride = il2cpp.GetArrayElementSize(evClass);
+
+    Il2CppClass* vec2Class = il2cpp.GetFieldClass(fiPos);
+    const int32_t vec2OffX = vec2Class ? (il2cpp.ResolveFieldOffset(vec2Class, kAnchors.fldVec2X) - objHdr) : -1;
+    const int32_t vec2OffY = vec2Class ? (il2cpp.ResolveFieldOffset(vec2Class, kAnchors.fldVec2Y) - objHdr) : -1;
+
+    Il2CppClass* evTypeEnumClass = il2cpp.GetFieldClass(fiType);
+    int32_t mousePosEnumVal = -1;
+    const bool hasMousePosEnum = il2cpp.ResolveEnumInt32(evTypeEnumClass, kAnchors.enumMousePosition, mousePosEnumVal);
+    if (hasMousePosEnum) {
+        PerfFixLog("[OK] Reflected enum InputEventType.%s = %d", kAnchors.enumMousePosition, mousePosEnumVal);
+    }
+
+    const int32_t posBase = il2cpp.GetFieldOffset(fiPos) - objHdr;
+    const int32_t deltaBase = il2cpp.GetFieldOffset(fiDelta) - objHdr;
+
+    mousefix::InputEventLayout layout{};
+    layout.stride = stride > 0 ? static_cast<uint32_t>(stride) : 0;
+    layout.offTargetDevice = il2cpp.GetFieldOffset(fiDev) - objHdr;
+    layout.offStopwatchTime = il2cpp.GetFieldOffset(fiTime) - objHdr;
+    layout.offEventType = il2cpp.GetFieldOffset(fiType) - objHdr;
+    layout.offPosX = (posBase >= 0 && vec2OffX >= 0) ? (posBase + vec2OffX) : -1;
+    layout.offPosY = (posBase >= 0 && vec2OffY >= 0) ? (posBase + vec2OffY) : -1;
+    layout.offDeltaX = (deltaBase >= 0 && vec2OffX >= 0) ? (deltaBase + vec2OffX) : -1;
+    layout.offDeltaY = (deltaBase >= 0 && vec2OffY >= 0) ? (deltaBase + vec2OffY) : -1;
+    layout.offIsReplayed = il2cpp.GetFieldOffset(fiReplayed) - objHdr;
+    layout.mousePositionType = hasMousePosEnum ? mousePosEnumVal : -1;
+
+    PerfFixLog("[INFO] Reflected InputEvent layout: stride=%u (dev=0x%X, time=0x%X, type=0x%X, "
+               "pos=(0x%X,0x%X), delta=(0x%X,0x%X), replayed=0x%X)",
+               layout.stride, layout.offTargetDevice, layout.offStopwatchTime, layout.offEventType,
+               layout.offPosX, layout.offPosY, layout.offDeltaX, layout.offDeltaY, layout.offIsReplayed);
+
+    if (!layout.IsValid()) {
+        PerfFixLog("[WARN] Dynamic InputEvent layout incomplete; Layer 4 safely disabled (other layers unaffected)");
+        return;
+    }
+
+    // 4. Dynamically inspect generic RingBuffer<InputEvent> fields by type (works even when obfuscated)
+    RingBufferFields rbFields{};
+    if (!il2cpp.InspectRingBufferFields(rbClass, evClass, rbFields)) {
+        PerfFixLog("[WARN] Could not reflect RingBuffer<InputEvent> fields; Layer 4 safely disabled");
+        return;
+    }
+
+    g_ring_buffer_field_offset = rbOff;
+    g_event_layout = layout;
+    g_ring_fields = rbFields;
+    g_ring_layout_ready = true;
+
+    if (rbFields.HasConfirmedCursors()) {
+        g_ring_cursors_confirmed.store(true, std::memory_order_release);
+        PerfFixLog("[OK] Reflected RingBuffer layout: field=+0x%X, array=+0x%X, write=+0x%X, read=+0x%X -> Layer 4 active",
+                   rbOff, rbFields.offArray, rbFields.offWriteIndex, rbFields.offReadIndex);
+    } else {
+        PerfFixLog("[INFO] Reflected RingBuffer structure (field=+0x%X, array=+0x%X, cursors=+0x%X/+0x%X); "
+                   "will auto-confirm write/read cursors on first input enqueue",
+                   rbOff, rbFields.offArray, rbFields.offIntA, rbFields.offIntB);
+    }
+}
+
+DWORD WINAPI InitThreadProc(LPVOID) {
+    const std::wstring exeDir = GetExecutableDirectory();
+    const std::wstring exeName = GetExecutableFileName();
+    LoadPerfFixConfig(exeDir);
+
+    // Process validation: respect optional target_process override; otherwise require Unity IL2CPP host
+    if (!g_cfg.target_process.empty()) {
+        if (!EqualsIgnoreCaseW(exeName, g_cfg.target_process)) {
+            return 0;
+        }
+    } else if (!FileExistsW(exeDir + L"\\" + kAnchors.gameAssemblyDll)) {
+        return 0;
+    }
+
+    InitPerfFixLog(exeDir);
+
+    PerfFixLog("========================================================");
+    PerfFixLog("In Falsus Performance Patch starting (winhttp.dll proxy)");
+    PerfFixLog("Config: enabled=%d, fix_physics_raycast=%d, fix_cursor_spam=%d, "
+               "cache_display_metrics=%d (refresh=%dms), coalesce_menu=%d, batch_gameplay_visuals=%d, "
+               "fix_audio_thread_leak=%d, log_hitch_ms=%d, grace=%dms, timeout=%ds",
+               g_cfg.enabled ? 1 : 0,
+               g_cfg.fix_physics_raycast ? 1 : 0,
+               g_cfg.fix_cursor_spam ? 1 : 0,
+               g_cfg.cache_display_metrics ? 1 : 0,
+               g_cfg.display_cache_refresh_ms,
+               g_cfg.coalesce_menu_mouse ? 1 : 0,
+               g_cfg.batch_gameplay_visuals ? 1 : 0,
+               g_cfg.fix_audio_thread_leak ? 1 : 0,
+               g_cfg.log_hitch_ms,
+               g_cfg.il2cpp_init_grace_ms,
+               g_cfg.init_timeout_sec);
+    {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            g_qpc_ticks_to_ms = 1000.0 / static_cast<double>(freq.QuadPart);
+        }
+    }
+    if (g_cfg.loaded_legacy_config_file) {
+        PerfFixLog("[INFO] Loaded legacy config 'infalsus_mouse_fix.ini' (consider migrating to 'infalsus_perf_fix.ini').");
+    }
+    if (g_cfg.legacy_gameplay_coalesce_ignored) {
+        PerfFixLog("[INFO] Legacy key 'gameplay_coalesce_ms' was ignored: "
+                   "gameplay mouse coalescing is permanently removed to guarantee 100%% vanilla judgment.");
+    }
+
+    if (!g_cfg.enabled) {
+        PerfFixLog("[INFO] Patch disabled via config (enabled=0). Exiting init.");
+        return 0;
+    }
+
+    const int maxWaitIterations = (g_cfg.init_timeout_sec * 1000) / static_cast<int>(kPollIntervalMs);
+
+    // 1. Wait for GameAssembly.dll
+    HMODULE gameAsm = nullptr;
+    for (int i = 0; i < maxWaitIterations; ++i) {
+        if (g_stop_init.load(std::memory_order_acquire)) return 0;
+        gameAsm = GetModuleHandleW(kAnchors.gameAssemblyDll);
+        if (gameAsm) break;
+        if (!SleepInterruptible(kPollIntervalMs)) return 0;
+    }
+    if (!gameAsm) {
+        PerfFixLog("[ERROR] Timed out waiting for GameAssembly.dll");
+        return 0;
+    }
+
+    if (!g_il2cpp.Init(gameAsm)) {
+        PerfFixLog("[ERROR] Failed to resolve il2cpp_* APIs from GameAssembly.dll");
+        return 0;
+    }
+    PerfFixLog("[OK] GameAssembly.dll @ 0x%llx (size=0x%llx)",
+               static_cast<unsigned long long>(g_il2cpp.ModuleBase()),
+               static_cast<unsigned long long>(g_il2cpp.ModuleSize()));
+
+    // 2. Wait for IL2CPP runtime (il2cpp_init) to complete BEFORE calling il2cpp_domain_get()
+    bool runtimeReady = false;
+    for (int i = 0; i < maxWaitIterations; ++i) {
+        if (g_stop_init.load(std::memory_order_acquire)) return 0;
+        if (g_il2cpp.IsRuntimeInitialized()) {
+            runtimeReady = true;
+            break;
+        }
+        if (!SleepInterruptible(kPollIntervalMs)) return 0;
+    }
+    if (!runtimeReady) {
+        PerfFixLog("[ERROR] Timed out waiting for IL2CPP runtime initialization");
+        return 0;
+    }
+    if (g_cfg.il2cpp_init_grace_ms > 0) {
+        if (!SleepInterruptible(static_cast<DWORD>(g_cfg.il2cpp_init_grace_ms))) return 0;
+    }
+
+    // 3-4. Attach this worker thread to IL2CPP during reflection, then detach cleanly
+    //      before acquiring the MinHook mutex / calling SuspendThread.
+    void* fnImUpdate = nullptr;
+    void* fnOnEvent = nullptr;
+    void* fnInputSysUpdate = nullptr;
+    void* fnSyncTransforms = nullptr;
+    void* fnRaycast4 = nullptr;
+    void* fnCameraScreenToRay = nullptr;
+    void* fnCursorSetVisible = nullptr;
+    void* fnCursorSetLockState = nullptr;
+    void* fnDisplaySysW = nullptr;
+    void* fnDisplaySysH = nullptr;
+    void* fnScreenW = nullptr;
+    void* fnScreenH = nullptr;
+    void* fnAppGetPlatform = nullptr;
+    void* fnTransformGetLocalPos = nullptr;
+    void* fnTransformSetLocalPos = nullptr;
+    void* fnMatSetFloatImpl = nullptr;
+    void* fnMatSetTexOffsetImpl = nullptr;
+    void* fnGameSceneOnDestroy = nullptr;
+
+    {
+        ScopedIl2CppThread il2cppThreadGuard(g_il2cpp);
+
+        // 3. Wait for required unobfuscated assemblies
+        const Il2CppImage* gameImg = nullptr;
+        const Il2CppImage* gameInputImg = nullptr;
+        const Il2CppImage* coreImg = nullptr;
+        const Il2CppImage* physicsImg = nullptr;
+        const Il2CppImage* inputSysImg = nullptr;
+        for (int i = 0; i < maxWaitIterations; ++i) {
+            if (g_stop_init.load(std::memory_order_acquire)) return 0;
+            gameImg = g_il2cpp.FindImage(kAnchors.imgGame);
+            gameInputImg = g_il2cpp.FindImage(kAnchors.imgGameInput);
+            coreImg = g_il2cpp.FindImage(kAnchors.imgCore);
+            physicsImg = g_il2cpp.FindImage(kAnchors.imgPhysics);
+            inputSysImg = g_il2cpp.FindImage(kAnchors.imgInputSystem);
+            if (gameImg && gameInputImg && coreImg && physicsImg && inputSysImg) break;
+            if (!SleepInterruptible(kPollIntervalMs)) return 0;
+        }
+        if (!gameInputImg || !coreImg || !physicsImg || !inputSysImg) {
+            PerfFixLog("[ERROR] Timed out waiting for Unity/Game.Input IL2CPP images");
+            return 0;
+        }
+
+        // 4. Resolve all unobfuscated target methods & dynamically reflect enums / ABI / layouts
+        fnImUpdate = g_il2cpp.ResolveMethodPointer(
+            gameInputImg, kAnchors.nsGameInput, kAnchors.clsInputManager, kAnchors.mtdUpdate, 0);
+        fnOnEvent = g_il2cpp.ResolveMethodPointer(
+            gameInputImg, kAnchors.nsGameInput, kAnchors.clsInputManager, kAnchors.mtdOnInputSystemEvent, 2);
+
+        const MethodInfo* miGetCursorLockMode = g_il2cpp.FindMethodInfo(
+            gameInputImg, kAnchors.nsGameInput, kAnchors.clsInputManager, kAnchors.mtdGetCursorLockMode, 0);
+        g_orig_get_cursor_lock_mode = reinterpret_cast<FnGetCursorLockMode>(
+            g_il2cpp.GetValidatedMethodPointer(miGetCursorLockMode, "ifapp.Game.Input.InputManager::get_CursorLockMode(0)"));
+
+        fnInputSysUpdate = g_il2cpp.ResolveMethodPointer(
+            inputSysImg, kAnchors.nsInputSystem, kAnchors.clsInputSystem, kAnchors.mtdUpdate, 0);
+        fnSyncTransforms = g_il2cpp.ResolveMethodPointer(
+            physicsImg, kAnchors.nsUnity, kAnchors.clsPhysics, kAnchors.mtdSyncTransforms, 0);
+        fnRaycast4 = g_il2cpp.ResolveMethodByFirstParamType(
+            physicsImg, kAnchors.nsUnity, kAnchors.clsPhysics, kAnchors.mtdRaycastNonAlloc, 4, kAnchors.typeRay);
+
+        g_orig_cursor_get_visible = reinterpret_cast<FnCursorGetVisible>(
+            g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsCursor, kAnchors.mtdGetVisible, 0));
+        fnCursorSetVisible = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsCursor, kAnchors.mtdSetVisible, 1);
+        g_orig_cursor_get_lock_state = reinterpret_cast<FnCursorGetLockState>(
+            g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsCursor, kAnchors.mtdGetLockState, 0));
+        fnCursorSetLockState = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsCursor, kAnchors.mtdSetLockState, 1);
+
+        g_orig_display_get_main = reinterpret_cast<FnDisplayGetMain>(
+            g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsDisplay, kAnchors.mtdGetMain, 0));
+        fnDisplaySysW = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsDisplay, kAnchors.mtdGetSystemWidth, 0);
+        fnDisplaySysH = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsDisplay, kAnchors.mtdGetSystemHeight, 0);
+        fnScreenW = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsScreen, kAnchors.mtdGetWidth, 0);
+        fnScreenH = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsScreen, kAnchors.mtdGetHeight, 0);
+        fnAppGetPlatform = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsApplication, kAnchors.mtdGetPlatform, 0);
+        g_fn_app_get_is_focused = reinterpret_cast<FnApplicationGetIsFocused>(
+            g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsApplication, kAnchors.mtdGetIsFocused, 0));
+        fnCameraScreenToRay = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsCamera, kAnchors.mtdScreenPointToRay, 1);
+
+        fnTransformGetLocalPos = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsTransform, kAnchors.mtdGetLocalPosition, 0);
+        fnTransformSetLocalPos = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsTransform, kAnchors.mtdSetLocalPosition, 1);
+        fnMatSetFloatImpl = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsMaterial, kAnchors.mtdSetFloatImpl, 2);
+        fnMatSetTexOffsetImpl = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsMaterial, kAnchors.mtdSetTextureOffsetImpl, 2);
+
+        if (gameImg) {
+            fnGameSceneOnDestroy = g_il2cpp.ResolveMethodPointer(
+                gameImg, kAnchors.nsGameScenes, kAnchors.clsGameScene, kAnchors.mtdOnDestroy, 0);
+        }
+
+        DiscoverDynamicLayouts(g_il2cpp, gameImg, gameInputImg, miGetCursorLockMode);
+    }
+
+    if (g_stop_init.load(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    if (!fnImUpdate) {
+        PerfFixLog("[ERROR] Essential symbol InputManager.Update could not be resolved; aborting.");
+        return 0;
+    }
+
+    // 5. Serialize MinHook installation across coexisting proxy DLLs so two independent
+    //    MinHook instances never call SuspendThread concurrently.
+    HANDLE hookMutex = CreateMutexW(nullptr, FALSE, kAnchors.hookInitMutexName);
+    bool mutexLocked = false;
+    if (hookMutex) {
+        DWORD wr = WaitForSingleObject(hookMutex, kHookMutexTimeoutMs);
+        mutexLocked = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+    }
+    auto releaseMutex = [&]() {
+        if (hookMutex) {
+            if (mutexLocked) ReleaseMutex(hookMutex);
+            CloseHandle(hookMutex);
+            hookMutex = nullptr;
+            mutexLocked = false;
+        }
+    };
+
+    if (g_stop_init.load(std::memory_order_acquire)) {
+        releaseMutex();
+        return 0;
+    }
+
+    MH_STATUS initSt = MH_Initialize();
+    if (initSt != MH_OK) {
+        releaseMutex();
+        PerfFixLog("[ERROR] MH_Initialize failed: status=%d", static_cast<int>(initSt));
+        return 0;
+    }
+    g_minhook_initialized.store(true, std::memory_order_release);
+
+    int installed = 0;
+    if (TryCreateHook("InputManager.Update", fnImUpdate,
+                      reinterpret_cast<void*>(&Hook_InputManager_Update),
+                      reinterpret_cast<void**>(&g_orig_im_update))) ++installed;
+
+    if (TryCreateHook("InputManager.OnInputSystemEvent", fnOnEvent,
+                      reinterpret_cast<void*>(&Hook_OnInputSystemEvent),
+                      reinterpret_cast<void**>(&g_orig_on_input_event))) ++installed;
+
+    if (((g_cfg.coalesce_menu_mouse && g_ring_layout_ready) || g_cfg.log_hitch_ms > 0) &&
+        TryCreateHook("InputSystem.Update", fnInputSysUpdate,
+                      reinterpret_cast<void*>(&Hook_InputSystem_Update),
+                      reinterpret_cast<void**>(&g_orig_input_system_update))) ++installed;
+
+    if (g_cfg.fix_physics_raycast) {
+        if (TryCreateHook("Physics.SyncTransforms", fnSyncTransforms,
+                          reinterpret_cast<void*>(&Hook_Physics_SyncTransforms),
+                          reinterpret_cast<void**>(&g_orig_sync_transforms))) ++installed;
+        if (TryCreateHook("Physics.RaycastNonAlloc(Ray,...)", fnRaycast4,
+                          reinterpret_cast<void*>(&Hook_Physics_RaycastNonAlloc4),
+                          reinterpret_cast<void**>(&g_orig_raycast_non_alloc))) ++installed;
+        if (TryCreateHook("Camera.ScreenPointToRay(Vector3)", fnCameraScreenToRay,
+                          reinterpret_cast<void*>(&Hook_Camera_ScreenPointToRay1),
+                          reinterpret_cast<void**>(&g_orig_camera_screen_to_ray))) ++installed;
+    }
+
+    if (g_cfg.fix_cursor_spam) {
+        if (TryCreateHook("Cursor.set_visible", fnCursorSetVisible,
+                          reinterpret_cast<void*>(&Hook_Cursor_set_visible),
+                          reinterpret_cast<void**>(&g_orig_cursor_set_visible))) ++installed;
+        if (TryCreateHook("Cursor.set_lockState", fnCursorSetLockState,
+                          reinterpret_cast<void*>(&Hook_Cursor_set_lockState),
+                          reinterpret_cast<void**>(&g_orig_cursor_set_lock_state))) ++installed;
+    }
+
+    if (g_cfg.cache_display_metrics) {
+        if (TryCreateHook("Display.get_systemWidth", fnDisplaySysW,
+                          reinterpret_cast<void*>(&Hook_Display_get_systemWidth),
+                          reinterpret_cast<void**>(&g_orig_display_get_sys_width))) ++installed;
+        if (TryCreateHook("Display.get_systemHeight", fnDisplaySysH,
+                          reinterpret_cast<void*>(&Hook_Display_get_systemHeight),
+                          reinterpret_cast<void**>(&g_orig_display_get_sys_height))) ++installed;
+        if (TryCreateHook("Screen.get_width", fnScreenW,
+                          reinterpret_cast<void*>(&Hook_Screen_get_width),
+                          reinterpret_cast<void**>(&g_orig_screen_get_width))) ++installed;
+        if (TryCreateHook("Screen.get_height", fnScreenH,
+                          reinterpret_cast<void*>(&Hook_Screen_get_height),
+                          reinterpret_cast<void**>(&g_orig_screen_get_height))) ++installed;
+        if (TryCreateHook("Application.get_platform", fnAppGetPlatform,
+                          reinterpret_cast<void*>(&Hook_Application_get_platform),
+                          reinterpret_cast<void**>(&g_orig_app_get_platform))) ++installed;
+    }
+
+    if (g_cfg.batch_gameplay_visuals) {
+        if (TryCreateHook("Transform.get_localPosition", fnTransformGetLocalPos,
+                          reinterpret_cast<void*>(&Hook_Transform_get_localPosition),
+                          reinterpret_cast<void**>(&g_orig_transform_get_local_pos))) ++installed;
+        if (TryCreateHook("Transform.set_localPosition", fnTransformSetLocalPos,
+                          reinterpret_cast<void*>(&Hook_Transform_set_localPosition),
+                          reinterpret_cast<void**>(&g_orig_transform_set_local_pos))) ++installed;
+        if (TryCreateHook("Material.SetFloatImpl", fnMatSetFloatImpl,
+                          reinterpret_cast<void*>(&Hook_Material_SetFloatImpl),
+                          reinterpret_cast<void**>(&g_orig_material_set_float))) ++installed;
+        if (TryCreateHook("Material.SetTextureOffsetImpl", fnMatSetTexOffsetImpl,
+                          reinterpret_cast<void*>(&Hook_Material_SetTextureOffsetImpl),
+                          reinterpret_cast<void**>(&g_orig_material_set_tex_offset))) ++installed;
+    }
+
+    if (g_cfg.fix_audio_thread_leak && g_audio_tracker_ready && fnGameSceneOnDestroy) {
+        if (TryCreateHook("GameScene.OnDestroy", fnGameSceneOnDestroy,
+                          reinterpret_cast<void*>(&Hook_GameScene_OnDestroy),
+                          reinterpret_cast<void**>(&g_orig_gamescene_ondestroy))) ++installed;
+    }
+
+    MH_STATUS enSt = MH_EnableHook(MH_ALL_HOOKS);
+    releaseMutex();
+    if (enSt != MH_OK) {
+        PerfFixLog("[ERROR] MH_EnableHook failed: status=%d", static_cast<int>(enSt));
+        if (g_minhook_initialized.exchange(false, std::memory_order_acq_rel)) {
+            MH_Uninitialize();
+        }
+        return 0;
+    }
+
+    PerfFixLog("[READY] Installed and activated %d optimization hooks. Init thread exiting (0 background threads).",
+               installed);
+    return 0;
+}
+
+} // namespace
+
+void StartPerfFixInitThread() {
+    g_stop_init.store(false, std::memory_order_release);
+    g_init_thread = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
+}
+
+void ShutdownPerfFix() {
+    g_stop_init.store(true, std::memory_order_release);
+    if (g_init_thread) {
+        WaitForSingleObject(g_init_thread, 2000);
+        CloseHandle(g_init_thread);
+        g_init_thread = nullptr;
+    }
+    if (g_minhook_initialized.exchange(false, std::memory_order_acq_rel)) {
+        MH_DisableHook(MH_ALL_HOOKS);
+        MH_Uninitialize();
+    }
+    ClosePerfFixLog();
+}
