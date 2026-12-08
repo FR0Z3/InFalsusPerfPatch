@@ -1,0 +1,412 @@
+# 《In Falsus》性能缺陷技术实证与反汇编分析报告
+
+**语言 / Language**: 简体中文 | [English](TECHNICAL_ANALYSIS.en.md) | [通俗科普版（人话吐槽版）](PLAIN_EXPLAINER.md) | [返回 README](../README.md)
+
+> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）六大性能缺陷的**完整静态反汇编实证、全二进制交叉引用（Xref）统计、零工具原版复现步骤与实机运行日志**。
+>
+> 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)，供任何人直接对照自己的正版 Steam 文件独立复核。
+
+---
+
+## 一、目标文件与二进制指纹（Chain of Custody）
+
+所有虚拟地址（VA）、相对虚拟地址（RVA）、机器码字节与交叉引用均基于以下未修改的官方 Steam 正版文件：
+
+| 项目 | 值 |
+| --- | --- |
+| 游戏名称 / 版本 | **In Falsus** `v1.0.7b` |
+| Steam App ID / Depot / BuildID | App `3971950` / Depot `3971951` / BuildID `26151514` |
+| Depot Manifest ID | `5701068522419632017` |
+| 引擎与后端 | Unity `6000.3.9f1`（IL2CPP x86-64 / PE32+） |
+| `GameAssembly.dll` 大小 | `56,802,816` bytes |
+| `GameAssembly.dll` SHA-256 | `0314adaedf482bb9c3d8d300b69e1fa47235aaf618033c03bd631ade567ab98f` |
+| `UnityPlayer.dll` SHA-256 | `e957f46a61b444f8a6f9bc11b1fbcda5d0c81aaf24206b23f73093cf44a7d528` |
+| `global-metadata.dat` SHA-256 | `6232b6f50ed7fa3962bb2f69203f05e4ac919aed1441a0c5c412b69a3749bbb0` |
+
+### PE 节区地址换算（`ImageBase = 0x180000000`）
+
+| 节区 | 虚拟地址 (RVA) | 虚拟大小 | 文件偏移 (Raw Offset) | 换算公式（RVA → 文件偏移） |
+| --- | --- | --- | --- | --- |
+| `.text` | `0x00001000` | `0x0040b3ac` | `0x00000400` | `file_off = rva - 0xC00` |
+| `il2cpp` | `0x0040d000` | `0x021f992e` | `0x0040b800` | `file_off = rva - 0x1800` |
+
+可使用任意反汇编器（IDA Pro / Ghidra / Binary Ninja / `x86_64-w64-mingw32-objdump -d -M intel`）直接跳转到下文列出的地址核对每一条指令。
+
+---
+
+## 二、六大缺陷反汇编实证
+
+### 缺陷 1：`InputManager.Update()` 末尾反转布尔条件 + 空队列每帧回放
+
+- **函数**：`Game.Input.dll::ifapp.Game.Input.InputManager::Update()`
+- **位置**：入口 `RVA 0x4d88f0`；空队列回放 `RVA 0x4d8a49..0x4d8ae9`；光标状态同步 `RVA 0x4d8f50..0x4d9019`
+- **涉及原生目标**：
+  - `UnityEngine.Cursor::get_visible` = `RVA 0x21eb2d0`
+  - `UnityEngine.Cursor::get_lockState` = `RVA 0x21eb2a0`
+  - `UnityEngine.Cursor::set_visible` = `RVA 0x21eb340`
+  - `UnityEngine.Cursor::set_lockState` = `RVA 0x21eb300`
+
+#### 原始 x86-64 汇编对照（Mode 0 正常逻辑 vs Mode 2 反转 Bug）
+
+```asm
+; 读取当前系统光标状态：bl = Cursor.visible, eax/edx = Cursor.lockState
+1804d8f50: 33 c9                xor    ecx, ecx
+1804d8f52: e8 79 23 d1 01       call   0x1821eb2d0          ; Cursor::get_visible() -> al
+1804d8f57: 33 c9                xor    ecx, ecx
+1804d8f59: 0f b6 d8             movzx  ebx, al              ; bl = visible (bool)
+1804d8f5c: e8 3f 23 d1 01       call   0x1821eb2a0          ; Cursor::get_lockState() -> eax
+1804d8f68: 8b d0                mov    edx, eax             ; edx = lockState (0=None, 1=Locked)
+
+; --- 分支 A: CursorMode == 0 (Unlocked / 菜单态，逻辑正确) ---
+1804d8f71: 83 39 00             cmp    DWORD PTR [rcx], 0x0
+1804d8f74: 0f 85 76 00 00 00    jne    0x1804d8ff0
+1804d8f7a: 84 db                test   bl, bl               ; if (!visible) -> 需要设为 visible=true
+1804d8f7c: 74 04                je     0x1804d8f82          ; 机器码: 84 db 74 04
+1804d8f7e: 85 c0                test   eax, eax             ; if (lockState != None)
+1804d8f80: 74 6e                je     0x1804d8ff0          ; 均已满足 -> 跳过 setter
+1804d8f82: 33 d2                xor    edx, edx
+1804d8f84: b1 01                mov    cl, 0x1              ; visible = true
+1804d8f86: e8 b5 23 d1 01       call   0x1821eb340          ; Cursor::set_visible(true)
+1804d8f8b: 33 d2                xor    edx, edx
+1804d8f8d: 33 c9                xor    ecx, ecx             ; lockState = None (0)
+1804d8f8f: e8 6c 23 d1 01       call   0x1821eb300          ; Cursor::set_lockState(None)
+
+; --- 分支 C: CursorMode == 2 (Locked / 打歌态，存在复制粘贴反转 Bug) ---
+1804d8ffb: 83 39 02             cmp    DWORD PTR [rcx], 0x2
+1804d8ffe: 75 94                jne    0x1804d8f94
+1804d9000: 84 db                test   bl, bl               ; [BUG] 检查的是 visible == false !
+1804d9002: 74 05                je     0x1804d9009          ; 机器码: 84 db 74 05 (应为 jne / 75 05)
+1804d9004: 83 fa 01             cmp    edx, 0x1             ; 仅当 visible==true 且 lockState==Locked 时才跳过!
+1804d9007: 74 8b                je     0x1804d8f94          ; return (skip)
+1804d9009: 33 d2                xor    edx, edx
+1804d900b: 33 c9                xor    ecx, ecx             ; visible = false
+1804d900d: e8 2e 23 d1 01       call   0x1821eb340          ; Cursor::set_visible(false)
+1804d9012: 33 d2                xor    edx, edx
+1804d9014: b9 01 00 00 00       mov    ecx, 0x1             ; lockState = Locked (1)
+1804d9019: e9 71 ff ff ff       jmp    0x1804d8f8f          ; -> Cursor::set_lockState(Locked)
+```
+
+同时，在 `InputManager.Update()` 开头（`0x4d8a49..0x4d8ae9`），当环形队列为空时，代码会自动复制一份 `lastMouseMoveEvent` 并置 `IsReplayed = true`（`1804d8ae9: c6 40 28 01` → `mov BYTE PTR [rax+0x28], 0x1`）压回队列，这导致 `[rbp+0x30]`（本帧是否处理过鼠标事件标志）恒为 `1`。因此**即便鼠标一动不动**，打歌期间每一帧都会进入 `0x4d9000` 并 100% 触发 `Cursor.set_visible(false)` 与 `Cursor.set_lockState(Locked)`。
+
+#### C# 语义还原与建议修复
+
+```csharp
+// 当前二进制实际逻辑 (0x4d8ffb .. 0x4d9019)
+if (cursorMode == CursorMode.Locked)
+{
+    if (!visible || lockState != CursorLockMode.Locked) // BUG: 应为 visible（不带 !）
+    {
+        Cursor.visible = false;
+        Cursor.lockState = CursorLockMode.Locked;
+    }
+}
+
+// 建议官方修复（仅删去 1 个字符 '!'）：
+if (visible || lockState != CursorLockMode.Locked)
+```
+
+---
+
+### 缺陷 2：每个原始鼠标包串行执行 `Physics.SyncTransforms()` + 3 次 `ScreenPointToRay()` + `RaycastNonAlloc()`
+
+- **函数**：`InputManager::Update()` 消费循环（`RVA 0x4d8c3f..0x4d8da2`）及 `InputManager::ProcessEventOnInputReceiver()`（`RVA 0x4d72e0..0x4d7980`）
+- **全二进制 Xref 统计**：
+  - `Physics::SyncTransforms` (`RVA 0x22ad300`)：整个 56 MB `GameAssembly.dll` 仅有 **1 处**直接调用 —— `RVA 0x4d8cab`。
+  - `Physics::RaycastNonAlloc` (`RVA 0x22aba60`)：整个 `GameAssembly.dll` 仅有 **1 处**直接调用 —— `RVA 0x4d8d9d`。
+  - `Camera::ScreenPointToRay` (`RVA 0x217f4f0`)：在 `Update` 消费循环中调用 1 次（`0x4d8cdf`），在 `ProcessEventOnInputReceiver` 的 4 个事件分支中各有 1 处（`0x4d7476`、`0x4d75ac`、`0x4d76a6`、`0x4d77e2`）；打歌期间 2 个注册接收器各触发 1 次，合计**每包精确 3 次**（实机日志中 `ScreenToRay / SyncTransforms = 5436 / 1812 = 3.000` 精确吻合）。
+
+#### 原始 x86-64 汇编片段（`InputManager::Update` 的 `MousePosition` 分支）
+
+```asm
+; 外层 while (ringBuffer.HasData) 内层 for (i = 0; i < count; i++) 的 MousePosition 分支:
+1804d8c5c: e8 df e2 cd 01       call   0x1821b6f40          ; Screen::get_width()
+1804d8c71: e8 9a e1 cd 01       call   0x1821b6e10          ; Screen::get_height()
+1804d8ca9: 33 c9                xor    ecx, ecx
+1804d8cab: e8 50 46 dd 01       call   0x1822ad300          ; Physics::SyncTransforms()   <-- 全文件唯一调用点!
+1804d8cb0: 48 8b 53 28          mov    rdx, QWORD PTR [rbx+0x28] ; mainCamera
+...
+1804d8cdf: e8 0c 68 ca 01       call   0x18217f4f0          ; Camera::ScreenPointToRay(pos)
+...
+1804d8d9d: e8 be 2c dd 01       call   0x1822aba60          ; Physics::RaycastNonAlloc(ray, hits, ...) <-- 全文件唯一调用点!
+1804d8da2: 89 83 a8 00 00 00    mov    DWORD PTR [rbx+0xa8], eax ; this.raycastHitCount = count
+```
+
+**量化后果**：当使用 8000 Hz 鼠标、帧率 60 FPS 时，单帧队列内积压约 133 个原始 `MousePosition` 事件。循环会串行执行 **133 次全场景 PhysX Transform 同步 + 399 次射线构造 + 133 次物理射线检测**，迅速拉长单帧耗时，导致下一帧积压更多鼠标包，触发典型的帧率死亡螺旋。而打歌模式处于 `CursorMode.Locked`，界面没有可悬停 3D 按钮，且 `Gameplay.OnMouseMove`（`RVA 0x5f6180`）只读取 `MouseDelta` 与 `StopwatchTime`，完全不读取 `[rbx+0xa8]` 射线结果。
+
+#### 建议官方修复
+
+1. 菜单态下，`Physics.SyncTransforms()` 在一帧内只需执行 1 次（在消费循环外或脏标志控制），而非每包执行。
+2. 当 `CursorLockMode == CursorMode.Locked`（打歌态）时，跳过 3D UI 射线检测与 `ScreenPointToRay` 构造。
+
+---
+
+### 缺陷 3：`OnInputSystemEvent()` 高频回调中反复跨边界查询 Display / Screen / Platform
+
+- **函数**：`InputManager::OnInputSystemEvent(InputEventPtr, InputDevice)`（`RVA 0x4d65c0..0x4d72d5`）
+- **特征**：该函数挂接在 `UnityEngine.InputSystem` 的底层事件回调上，随 OS 原始鼠标回报率（125–8000 Hz）触发。
+
+静态扫描该函数内部的直接调用点，确认包含 **12 处**跨托管/原生边界的查询：
+
+| 调用指令 RVA | 目标方法 | 目标 RVA | 调用次数（方法内） | 性质 |
+| --- | --- | --- | --- | --- |
+| `0x4d6a86`, `0x4d6aa2`, `0x4d70b1`, `0x4d70cd` | `Display::get_main` | `0x21998e0` | 4 | 仅在显示器变化时改变 |
+| `0x4d6a99`, `0x4d70c4` | `Display::get_systemWidth` | `0x2199b20` | 2 | 仅在分辨率变化时改变 |
+| `0x4d6acb`, `0x4d70e6` | `Display::get_systemHeight` | `0x2199aa0` | 2 | 仅在分辨率变化时改变 |
+| `0x4d6c0b` / `0x4d6c1e` | `Screen::get_width` / `get_height` | `0x21b6f40` / `0x21b6e10` | 2 | 仅在窗口尺寸变化时改变 |
+| `0x4d6e4e`, `0x4d6e72` | `Application::get_platform` | `0x2178d70` | 2 | **整个进程生命周期恒定不变** |
+
+在实机 10 秒游玩统计中（见第三节实测日志），仅这几个查询就被触发了 **13,450 次 `Display/Screen` + 2,578 次 `Application.platform`**（8000 Hz 下可达 **48,000+ 次/秒**）。
+
+#### 建议官方修复
+
+在 `Awake()` / `Start()` 缓存 `Application.platform`，并在窗口分辨率变化或每帧首部缓存一次 `Screen` / `Display` 尺寸，而非在 `OnInputSystemEvent` 内逐包查询。
+
+---
+
+### 缺陷 4：菜单态未合包 + `RingBuffer<InputEvent>` 布局
+
+- **位置**：`InputManager::.ctor`（`RVA 0x4d9090`）与 `InputManager::Update` 消费循环（`RVA 0x4d8b90`）
+
+```asm
+; InputManager::.ctor: 创建容量为 512 (0x200) 的 RingBuffer<InputEvent>
+1804d911a: ba 00 02 00 00       mov    edx, 0x200           ; capacity = 512 (字节: ba 00 02 00 00)
+1804d9125: e8 d6 73 ca 00       call   0x181180500          ; RingBuffer<InputEvent>::.ctor(512)
+1804d912a: 48 89 5f 48          mov    QWORD PTR [rdi+0x48], rbx ; this.inputEventRingBuffer
+
+; InputManager::Update: 按 48 字节步长遍历 InputEvent 数组 (i * 3 * 16 = i * 48)
+1804d8b98: 4c 8d 3c 40          lea    r15, [rax+rax*2]     ; r15 = i * 3 (字节: 4c 8d 3c 40)
+1804d8b9c: 49 c1 e7 04          shl    r15, 0x4             ; r15 = i * 48 (字节: 49 c1 e7 04)
+```
+
+在非锁光标的菜单界面，一帧内积压的所有 `MousePosition` 都会逐条派发给 `UIManager`，而 UI 悬停态在一帧中只需最终坐标。同时需要注意：`UIManager` 在点击/切页时会主动调用 `InputManager::ReplayLastMouseMove`（`RVA 0x4d80f0`，标志 `IsReplayed = 1`），因此在仅移动鼠标不多的菜单停留期，`coalesced menu` 统计为 `0` 而 `SyncTransforms` 仍有少量跳过属于正常现象。
+
+---
+
+### 缺陷 5：打歌态逐包同步刷写光标 `Transform` 与 `Material` 属性
+
+- **调用链**：`Gameplay::OnMouseMove`（`RVA 0x5f6180`）→ `SetGhostCursorPos`（`RVA 0x676b50`）与 `UpdateSkyCursorMat`（`RVA 0x6740d0`）
+
+静态分析这两个热路径方法，确认单个原始鼠标包就会同步触发大量视觉属性写入：
+
+1. **`SetGhostCursorPos`（`RVA 0x676b50..0x676ce0`）**：
+   - `0x676bb7`、`0x676be0`：`Transform::get_localPosition`（`RVA 0x2236d50`）
+   - `0x676c21`：`Transform::set_localPosition`（`RVA 0x2237ba0`，写入 `this+0x170`）
+   - `0x676c41`：**紧接着调用** `Transform::get_position`（`RVA 0x22371f0`，读取刚刚写入的 `this+0x170` 世界坐标，用以计算 `this+0x1a8` 的局部坐标！）
+   - `0x676c76`：`Transform::set_localPosition`（`RVA 0x2237ba0`，写入 `this+0x1a8`）
+   > 注：此处 `0x676c21` → `0x676c41` 构成严格的**写后读（Read-After-Write）依赖**。这也是本补丁在 `v1.0.1` 中专门挂钩 `Transform::get_position` 并在存在挂起写入时执行单对象局部 Flush 的原因，确保次级光标零帧延迟。
+
+2. **`UpdateSkyCursorMat`（`RVA 0x6740d0..0x674ee0`）**：
+   - **4 次** `Material::SetTextureOffset(int, Vector2)`（`RVA 0x21b0f50`）：调用点 `0x6745ff`、`0x674634`、`0x674669`、`0x67469e`
+     *(注：私有方法 `Material::SetTextureOffsetImpl` `RVA 0x21b0dd0` 已被 MSVC/IL2CPP 内联，全二进制 `0xE8` 调用数为 `0`)*
+   - **4 次** `Material::SetFloat(int, float)`（`RVA 0x21af3c0`）：调用点 `0x6746de`、`0x67470a`、`0x674996`、`0x6749e0`
+   - **2 次** `Material::set_color(Color)`（`RVA 0x21b27f0`）：调用点 `0x674c5b`、`0x674db9`（每次内部含 2 次原生 icall）
+
+Unity 每帧只提交渲染一次画面。在单帧包含数十至上百个鼠标包时，除最后一个包之外的所有视觉写入都会立刻被后续包覆盖，纯属无效开销。实机 10 秒统计显示，批处理去重后可消除 **~15,500 次/10秒**（超过 **1,550 次/秒**）的冗余 Transform / Material 写入。
+
+#### 建议官方修复
+
+将光标位置与材质参数的视觉更新从逐包事件回调 `OnMouseMove` 移至 `LateUpdate()`（每帧执行一次），保留逐包逻辑仅用于输入采样与判定。
+
+---
+
+### 缺陷 6：`GameScene::OnDestroy()` 遗漏释放 1000 Hz 音频时钟线程与 FMOD 句柄
+
+这是导致**长时间游玩（1–3 小时）后整机越来越卡、录屏掉帧、内存持续上涨**的根本原因。反汇编证据由三段相互咬合的铁证构成：
+
+#### 铁证 A：`GameScene::OnDestroy()` 清理了 7 个音频字段，唯独遗漏 `+0x1e8`
+
+`Game.dll::ifapp.Game.Scenes.GameScene::OnDestroy()`（`RVA 0x704540..0x7047f1`）末尾的资源释放段完整如下：
+
+```asm
+; 释放 3 个托管音频组件 (调用 0x180447500)
+180704720: 48 8b 8b 70 01 00 00 mov    rcx, QWORD PTR [rbx+0x170]
+180704732: e8 c9 2d d4 ff       call   0x180447500
+180704737: 48 8b 8b 80 01 00 00 mov    rcx, QWORD PTR [rbx+0x180]
+180704749: e8 b2 2d d4 ff       call   0x180447500
+18070474e: 48 8b 8b 78 01 00 00 mov    rcx, QWORD PTR [rbx+0x178]
+180704760: e8 9b 2d d4 ff       call   0x180447500
+
+; 释放 4 个底层音频流/句柄 (调用 0x18043cea0)
+180704765: 48 8b 8b a0 01 00 00 mov    rcx, QWORD PTR [rbx+0x1a0]
+180704773: e8 28 87 d3 ff       call   0x18043cea0
+180704778: 48 8b 8b 90 01 00 00 mov    rcx, QWORD PTR [rbx+0x190]
+180704786: e8 15 87 d3 ff       call   0x18043cea0
+18070478b: 48 8b 8b b0 01 00 00 mov    rcx, QWORD PTR [rbx+0x1b0]
+180704799: e8 02 87 d3 ff       call   0x18043cea0
+18070479e: 48 8b 8b c0 01 00 00 mov    rcx, QWORD PTR [rbx+0x1c0]
+1807047ac: e8 ef 86 d3 ff       call   0x18043cea0
+
+; 随后仅清空静态引用并直接 ret —— 全函数从未读取过 [rbx+0x1e8] (AudioClockTracker)!
+1807047e7: 48 8b 5c 24 30       mov    rbx, QWORD PTR [rsp+0x30]
+1807047f1: c3                   ret
+```
+
+#### 铁证 B：官方自己写了释放函数 `0x43d590`，但全二进制仅在“场景内替换”时调用了 1 次
+
+`Game.Audio.dll::_J._Dg` 的停止与释放方法（`RVA 0x43d590..0x43d5fd`）完整如下：
+
+```asm
+18043d590: 40 53                push   rbx
+18043d592: 48 83 ec 20          sub    rsp, 0x20
+18043d596: 48 8b d9             mov    rbx, rcx
+18043d599: c6 41 28 00          mov    BYTE PTR [rcx+0x28], 0x0   ; this.isRunning = false
+18043d59d: 48 8b 49 20          mov    rcx, QWORD PTR [rcx+0x20]  ; this.mre (ManualResetEventSlim)
+18043d5ad: e8 6e 9d 52 01       call   0x181967320                ; mre.Set()
+18043d5b2: 48 8b 4b 18          mov    rcx, QWORD PTR [rbx+0x18]  ; this.thread
+18043d5bd: e8 de 1d 53 01       call   0x18196f3a0                ; thread.Join()
+18043d5c2: 48 8b 7b 10          mov    rdi, QWORD PTR [rbx+0x10]  ; this.innerWrapper
+18043d5c6: 48 c7 43 18 00 00 00 00 mov QWORD PTR [rbx+0x18], 0x0  ; this.thread = null
+18043d5d3: 48 8b 4f 10          mov    rcx, QWORD PTR [rdi+0x10]  ; innerWrapper.audioHandle
+18043d5de: e8 bd f8 ff ff       call   0x18043cea0                ; Dispose FMOD handle
+18043d5f0: 48 c7 43 10 00 00 00 00 mov QWORD PTR [rbx+0x10], 0x0
+18043d5fd: c3                   ret
+```
+
+对整个 56 MB `GameAssembly.dll` 做 `0xE8` 全量交叉引用扫描：
+- 构造函数 `0x43d610` 有 **2 个**调用者：`0x709949`（初次进入 `GameScene` 启动）与 `0x70962c`（替换音频追踪器）。
+- 停止/释放函数 `0x43d590` 全文件仅有 **1 个**调用者 —— `0x70960f`（在 `0x7095d0` 中覆盖 `this+0x1e8` 之前释放旧实例）。
+- **`GameScene::OnDestroy()` 中没有任何对 `0x43d590` 的调用**。因此每完成、退出或重开一局曲目卸载 `GameScene` 时，最后一次创建的 `AudioClockTracker` 线程必然永远留在进程中。
+
+#### 铁证 C：永不退出的 1000 Hz 后台循环与 GC 根锁死
+
+构造函数 `0x43d610` 置 `this.isRunning = 1`（`0x43d693: c6 47 28 01`），将 `this` 绑定到 `ThreadStart` 委托并启动未命名后台线程（`0x43d7b2` → `0x43d7c8` → `0x43d7d6`）。工作循环（`RVA 0x43da50..0x43e033`）末尾如下：
+
+```asm
+; 常量加载 (0x43db2c): movsd xmm9, QWORD PTR [rip+0x21cb5db] (# 0x182609110 -> IEEE-754 double 1.0)
+18043dfcc: 48 8b 4d 20          mov    rcx, QWORD PTR [rbp+0x20]  ; this.mre
+18043dfdb: e8 d0 a4 52 01       call   0x1819684b0                ; mre.get_IsSet()
+18043dfe2: 75 3b                jne    0x18043e01f                ; 若已 Set 则跳过 Wait
+18043dfff: 41 0f 28 c1          movaps xmm0, xmm9                 ; 1.0 (ms)
+18043e003: e8 c8 d5 4d 01       call   0x18191b5d0                ; TimeSpan::FromMilliseconds(1.0)
+18043e01a: e8 11 98 52 01       call   0x181967830                ; mre.Wait(TimeSpan(1ms)) <-- 1000 Hz 自旋+超时等待!
+18043e01f: 48 8b 4d 20          mov    rcx, QWORD PTR [rbp+0x20]
+18043e02a: e8 f1 91 52 01       call   0x181967220                ; mre.Reset()
+18043e02f: 80 7d 28 00          cmp    BYTE PTR [rbp+0x28], 0x0   ; while (this.isRunning)
+18043e033: 0f 85 27 fb ff ff    jne    0x18043db60                ; 只要 isRunning 未清零，永不退出!
+```
+
+由于正在运行的线程栈与 `ThreadStart` 委托强引用了 `this`，GC 永远无法回收该追踪器及其嵌套 FMOD 句柄。每重开/游玩 1 次曲目就永久多 1 条 1000 Hz 空转线程（`ManualResetEventSlim.Wait` 在进入内核等待前还会执行短暂用户态 `SpinWait`）。实机连续游玩 2 小时 47 分钟（约 140 次开局/重开）后，进程内永久残留约 **140 条**僵尸线程，在 14 核 Apple M4 Pro 上测得系统 Load Average 飙升至 **`112.92`**、内核态 CPU **`38%`**、整机空闲仅 **`0.54%`**，内存由 2.4 GB 升至 3.8 GB。
+
+#### 建议官方修复
+
+在 `GameScene::OnDestroy()` 中补齐一行对 `+0x1e8` 的清理：
+
+```csharp
+this.audioClockTracker?.Dispose();
+this.audioClockTracker = null;
+```
+
+---
+
+## 三、零信任独立验证方法（无需安装本补丁）
+
+任何玩家或开发者都可以通过以下三种相互独立的方式验证上述全部结论，**无需信任或运行本项目的任何二进制文件**。
+
+### 方法 A：60 秒零工具原版复现（仅需系统任务管理器）
+
+1. **验证缺陷 6（音频线程永久泄漏）**：
+   - 确保游戏处于 **100% 原版未打补丁状态**。
+   - **Windows**：打开 **任务管理器** →「详细信息」选项卡 → 右键列标题「选择列」→ 勾选「**线程数（Threads）**」（或使用 Sysinternals Process Explorer），找到 `infalsus.exe`。
+   - **macOS**：打开「活动监视器」→ 菜单栏「显示 → 栏 → 线程」，找到 `infalsus.exe`。
+   - 进入任意一首歌曲，记录当前线程数，随后连续点击 **重开（Retry）10 次**。
+   - 观察结果：线程数将精确且永久地增加 **+10**；即使退回主菜单静置数分钟，这 10 条线程也不会减少。
+2. **验证缺陷 1 / 2 / 5（高回报率鼠标掉帧）**：
+   - 在打歌界面分别测试鼠标 **125 Hz** 与 **1000 / 4000 / 8000 Hz** 回报率，对比鼠标静止与匀速画圈时的帧时间（Frametime）与 CPU 占用变化。
+
+### 方法 B：2 秒静态机器码一键核验（只读 Python 脚本）
+
+在任意平台运行本仓库自带的零依赖只读脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)：
+
+```bash
+python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
+```
+
+在未修改的官方 `v1.0.7b`（BuildID `26151514`）上的实测完整输出如下：
+
+```text
+========================================================================
+In Falsus (v1.0.7b) — Read-Only Static Disassembly Bug Verification
+========================================================================
+File size : 56,802,816 bytes
+SHA-256   : 0314adaedf482bb9c3d8d300b69e1fa47235aaf618033c03bd631ade567ab98f
+Match     : YES (v1.0.7b / BuildID 26151514)
+ImageBase : 0x180000000
+------------------------------------------------------------------------
+[PASS] Bug #1: Inverted !visible check in CursorMode.Locked + empty-queue replay
+       mode0_check_0x4d8f7a: 84db740485c0746e
+       mode2_check_0x4d9000: 84db740583fa01748b
+       mode2_set_visible_call: 0x21eb340
+       mode2_set_lockState_call: 0x21eb300
+       empty_queue_set_isReplayed_0x4d8ae9: c6402801
+[PASS] Bug #2: Per-packet Physics.SyncTransforms & RaycastNonAlloc (sole callers in binary)
+       Physics::SyncTransforms_global_callers: ['0x4d8cab']
+       Physics::RaycastNonAlloc_global_callers: ['0x4d8d9d']
+       Update_ScreenPointToRay_0x4d8cdf: 0x217f4f0
+       ProcessEventOnInputReceiver_ScreenPointToRay_sites: ['0x4d7476', '0x4d75ac', '0x4d76a6', '0x4d77e2']
+[PASS] Bug #3: Per-packet Display / Screen / Application.platform queries in OnInputSystemEvent
+       call_counts_in_OnInputSystemEvent: {'Display::get_main': 4, 'Display::get_systemWidth': 2, 'Display::get_systemHeight': 2, 'Screen::get_width': 1, 'Screen::get_height': 1, 'Application::get_platform': 2}
+[PASS] Bug #4: RingBuffer<InputEvent>(512) & 48-byte InputEvent stride (no menu coalescing)
+       ctor_capacity_0x4d911a: ba00020000
+       loop_stride48_0x4d8b98: 4c8d3c4049c1e704
+[PASS] Bug #5: Per-packet Transform (write->read->write) & Material writes in Gameplay
+       SetGhostCursorPos_calls: [{'0x676c21': 'Transform::set_localPosition'}, {'0x676c41': 'Transform::get_position'}, {'0x676c76': 'Transform::set_localPosition'}]
+       UpdateSkyCursorMat_counts: {'Material::SetTextureOffset(int,Vec2)': 4, 'Material::SetFloat(int,float)': 4, 'Material::set_color': 2}
+       Material::SetTextureOffsetImpl_global_callers: 0
+[PASS] Bug #6: GameScene::OnDestroy() omits AudioClockTracker (+0x1e8) 1000 Hz thread stop
+       OnDestroy_disposed_field_offsets: ['0x170', '0x180', '0x178', '0x1a0', '0x190', '0x1b0', '0x1c0']
+       OnDestroy_touches_0x1e8: False
+       StopAndDispose_0x43d590_global_callers: ['0x70960f']
+       AudioClockTracker_ctor_global_callers: ['0x70962c', '0x709949']
+       StopAndDispose_clears_running_0x43d599: c6412800
+       WorkerLoop_wait_interval_ms: 1.0
+------------------------------------------------------------------------
+Summary: 6/6 checks verified against binary.
+========================================================================
+```
+
+### 方法 C：实机运行遥测日志与 A/B 对比（`v1.0.1` 未删改日志摘录）
+
+以下是 `v1.0.1` 补丁在真实游玩一局曲目并退出时的原始 `infalsus_perf_fix.log` 摘录。可以看到：
+1. 运行时通过 IL2CPP 公开元数据动态解析出的全部 RVA 与上文静态反汇编 **100% 逐字节吻合**；
+2. 打歌稳定期每 10 秒实际跳过了 **~1,800 次 `SyncTransforms` / `RaycastNonAlloc` / `Cursor.set_*`**、**~5,400 次 `ScreenPointToRay`**（精确 3:1），命中缓存 **~13,000 次 `Display/Screen` + ~2,000 次 `Platform`**，并批处理去重 **~15,000 次光标视觉属性写入**；
+3. 歌曲结束后立即精准捕获并干净回收了泄漏的音频时钟线程及 FMOD 句柄（`reaped AudioThreads=1 (handles=1)`）。
+
+```text
+[01:42:25.257] [OK] GameAssembly.dll @ 0x6fffe12f0000 (size=0x38e9000)
+[01:42:25.634] [OK] Resolved ifapp.Game.Input.InputManager::Update(0) -> 0x6fffe17c88f0 (RVA 0x4d88f0)
+[01:42:25.634] [OK] Resolved ifapp.Game.Input.InputManager::OnInputSystemEvent(2) -> 0x6fffe17c65c0 (RVA 0x4d65c0)
+[01:42:25.635] [OK] Resolved UnityEngine.Physics::SyncTransforms(0) -> 0x6fffe359d300 (RVA 0x22ad300)
+[01:42:25.635] [OK] Resolved UnityEngine.Physics::RaycastNonAlloc(UnityEngine.Ray, ...) -> 0x6fffe359ba60 (RVA 0x22aba60)
+[01:42:25.635] [OK] Resolved UnityEngine.Transform::get_position(0) -> 0x6fffe35271f0 (RVA 0x22371f0)
+[01:42:25.635] [OK] Resolved UnityEngine.Material::SetFloat(System.Int32, ...) -> 0x6fffe349f3c0 (RVA 0x21af3c0)
+[01:42:25.635] [OK] Resolved UnityEngine.Material::SetTextureOffset(System.Int32, ...) -> 0x6fffe34a0f50 (RVA 0x21b0f50)
+[01:42:25.635] [OK] Resolved UnityEngine.Material::set_color(1) -> 0x6fffe34a27f0 (RVA 0x21b27f0)
+[01:42:25.635] [OK] Resolved ifapp.Game.Scenes.GameScene::OnDestroy(0) -> 0x6fffe19f4540 (RVA 0x704540)
+[01:42:25.635] [INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
+[01:42:25.637] [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
+[01:42:25.658] [READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
+...
+[01:43:27.977] [STATS 10s] skipped: SyncTransforms=1801, Raycast=1801, ScreenToRay=5403, CursorVis=1796, CursorLock=1796 | cached: Display/Screen=12530, Platform=1724 | batched Visual=14038 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
+[01:43:37.979] [STATS 10s] skipped: SyncTransforms=1808, Raycast=1808, ScreenToRay=5424, CursorVis=1798, CursorLock=1798 | cached: Display/Screen=12946, Platform=2098 | batched Visual=13880 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
+[01:43:47.980] [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
+[01:43:57.981] [STATS 10s] skipped: SyncTransforms=1774, Raycast=1774, ScreenToRay=5322, CursorVis=1753, CursorLock=1753 | cached: Display/Screen=12698, Platform=2054 | batched Visual=15531 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
+[01:44:09.394] [OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)
+[01:44:17.985] [STATS 10s] skipped: SyncTransforms=37, Raycast=0, ScreenToRay=0, CursorVis=0, CursorLock=0 | cached: Display/Screen=3030, Platform=74 | batched Visual=0 | coalesced menu=0 | reaped AudioThreads=1 (handles=1)
+```
+
+> **标准 A/B 对比方法**：在 `infalsus_perf_fix.ini` 中将 `enabled=0` 与 `enabled=1` 切换对比，并可将 `log_hitch_ms=20` 打开以逐帧记录卡顿拆分，即可在自己的 Windows / Linux / Steam Deck / macOS 机器上获取可复现的 A/B 帧率与线程数对比数据。
+
+---
+
+## 四、判定零改动边界说明
+
+为确保音游成绩与判定逻辑 100% 等价于原版，补丁严格限定只拦截纯引擎侧冗余操作，**绝对不触碰任何玩法与判定数据通路**：
+
+| 数据 / 调用路径 | 补丁行为 | 证明依据 |
+| --- | --- | --- |
+| 打歌态 `RingBuffer<InputEvent>` 队列 | **100% 原始直通（永不合包/丢包）** | `Layer 4` 仅在 `CursorLockMode != Locked` 时运行 |
+| `InputEvent.StopwatchTime` / `DeltaVector2Value` | **零修改** | 所有原始时间戳与增量原样送达 `Gameplay.OnMouseMove` |
+| `FlickWindow` 反向清空与 `EvaluateChart()` | **零修改、零 Hook** | 20 个 Hook 中不含任何谱面、判定、分数或存档方法 |
+| `Physics.SyncTransforms` / `RaycastNonAlloc` 跳过 | 仅限 `CursorMode.Locked` 打歌态 | `Gameplay.OnMouseMove`（`0x5f6180`）不读取射线结果；菜单态完整保留射线检测 |
+| `Transform` / `Material` 视觉批处理 | 帧内去重 + `get_position` 写后读自动局部同步 + 渲染前完整 Flush | 视觉表现与原版每帧最终画面一致，且不参与判定计算 |
+| `AudioClockTracker` 线程回收 | 仅在 `GameScene::OnDestroy()` **后置执行** | 此时旧场景已卸载，绝不触碰活跃曲目；若官方未来修复，因 `isRunning` 已为 `false` 将自动无操作 |

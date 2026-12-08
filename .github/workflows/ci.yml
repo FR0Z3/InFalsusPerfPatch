@@ -1,0 +1,127 @@
+name: Build & Verify
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests-and-build:
+    name: Unit Tests & MinGW-w64 x86_64 Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (MinGW-w64, Clang, CMake, zip)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            clang \
+            mingw-w64 \
+            zip
+
+      - name: Run host unit tests (-Wall -Wextra -Werror)
+        run: |
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_ring_coalesce.cpp -o /tmp/test_ring_coalesce && /tmp/test_ring_coalesce
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -o /tmp/test_visual_batch && /tmp/test_visual_batch
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix
+
+      - name: Syntax-check static verifier script
+        run: |
+          python3 -m py_compile scripts/verify_bugs.py
+          python3 scripts/verify_bugs.py --help
+
+      - name: Cross-compile winhttp.dll and package release archive
+        run: ./scripts/build.sh
+
+      - name: Verify PE32+ exports (all 49 winhttp.dll symbols) & static linking
+        run: |
+          python3 - <<'EOF'
+          import struct, sys
+
+          with open("src/winhttp_exports.txt", "r", encoding="utf-8") as f:
+              expected = [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
+
+          with open("build/winhttp.dll", "rb") as f:
+              data = f.read()
+
+          assert data[:2] == b"MZ", "Missing MZ header"
+          e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[e_lfanew:e_lfanew + 4] == b"PE\x00\x00", "Missing PE signature"
+          machine, num_sec = struct.unpack_from("<HH", data, e_lfanew + 4)
+          assert machine == 0x8664, f"Expected x86-64 (0x8664), got 0x{machine:04x}"
+          opt_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+          opt_off = e_lfanew + 24
+          magic = struct.unpack_from("<H", data, opt_off)[0]
+          assert magic == 0x20B, f"Expected PE32+ (0x20b), got 0x{magic:04x}"
+
+          dd_off = opt_off + 112
+          exp_rva, exp_sz = struct.unpack_from("<II", data, dd_off)
+          imp_rva, imp_sz = struct.unpack_from("<II", data, dd_off + 8)
+
+          secs = []
+          sec_off = opt_off + opt_size
+          for i in range(num_sec):
+              s = sec_off + i * 40
+              vsize, vaddr, rsize, roff = struct.unpack_from("<IIII", data, s + 8)
+              secs.append((vaddr, max(vsize, rsize), roff))
+
+          def rva_to_off(rva):
+              for vaddr, span, roff in secs:
+                  if vaddr <= rva < vaddr + span:
+                      return roff + (rva - vaddr)
+              raise ValueError(f"Unmapped RVA 0x{rva:x}")
+
+          def read_cstr(rva):
+              off = rva_to_off(rva)
+              end = data.index(b"\x00", off)
+              return data[off:end].decode("ascii")
+
+          # Check Export Directory
+          eo = rva_to_off(exp_rva)
+          num_names = struct.unpack_from("<I", data, eo + 24)[0]
+          names_rva = struct.unpack_from("<I", data, eo + 32)[0]
+          no = rva_to_off(names_rva)
+          exports = [read_cstr(struct.unpack_from("<I", data, no + 4 * i)[0]) for i in range(num_names)]
+
+          missing = sorted(set(expected) - set(exports))
+          extra = sorted(set(exports) - set(expected))
+          print(f"Exports verified: {len(exports)} symbols (expected {len(expected)})")
+          assert not missing and not extra, f"Export mismatch! missing={missing}, extra={extra}"
+
+          # Check Import Directory (must not depend on MinGW runtime DLLs)
+          imports = []
+          io = rva_to_off(imp_rva)
+          while True:
+              name_rva = struct.unpack_from("<I", data, io + 12)[0]
+              if name_rva == 0:
+                  break
+              imports.append(read_cstr(name_rva))
+              io += 20
+          print(f"Imported DLLs: {imports}")
+          forbidden = [d for d in imports if any(k in d.lower() for k in ("libstdc++", "libgcc", "winpthread"))]
+          assert not forbidden, f"Non-static MinGW runtime dependencies found: {forbidden}"
+          EOF
+
+      - name: Print SHA-256 checksums
+        run: |
+          sha256sum build/winhttp.dll dist/InFalsusPerfPatch/winhttp.dll dist/InFalsusPerfPatch.zip
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: InFalsusPerfPatch-win64
+          path: |
+            dist/InFalsusPerfPatch/winhttp.dll
+            dist/InFalsusPerfPatch/infalsus_perf_fix.ini
+            dist/InFalsusPerfPatch.zip
+          retention-days: 30

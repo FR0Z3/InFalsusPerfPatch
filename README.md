@@ -1,6 +1,8 @@
 # In Falsus Performance Patch (`winhttp.dll`)
 
-**语言 / Language**: 简体中文 | [English](README.en.md)
+[![Build & Verify](https://github.com/Nanagokyuu/InFalsusPerfPatch/actions/workflows/ci.yml/badge.svg)](https://github.com/Nanagokyuu/InFalsusPerfPatch/actions/workflows/ci.yml)
+
+**语言 / Language**: 简体中文 | [English](README.en.md) | [技术实证与反汇编报告](docs/TECHNICAL_ANALYSIS.md) | [人话吐槽科普版](docs/PLAIN_EXPLAINER.md)
 
 > 根治《In Falsus》（Unity 6000 / IL2CPP）两大核心性能缺陷的轻量级运行时性能补丁（Patch）：  
 > 1. **一动鼠标帧率暴跌**（高回报率鼠标 / 轻薄本 / 掌机 / Wine 合成器卡顿）  
@@ -20,55 +22,67 @@
 
 ---
 
-## 官方源码级“鞭尸”现场：六大性能缺陷反汇编实证
+## 技术复盘：`GameAssembly.dll` 六大性能缺陷实证
 
-通过对 `GameAssembly.dll`（v1.0.7b，Unity `6000.3.9f1` / IL2CPP）中 `Game.Input.dll`、`Game.dll` 与 `Game.Audio.dll` 的反汇编分析，以下六个缺陷直接构成了游戏的主要 CPU 与帧率杀手：
+> 完整二进制指纹（Steam BuildID `26151514` / SHA-256）、逐行原始 x86-64 反汇编、全文件 Xref 交叉引用统计与官方修复建议详见 [docs/TECHNICAL_ANALYSIS.md](docs/TECHNICAL_ANALYSIS.md)；如果想看面向普通玩家的通俗解释，请看 [docs/PLAIN_EXPLAINER.md](docs/PLAIN_EXPLAINER.md)。
 
-### 罪状一：反转布尔 Bug —— 打歌时每一帧疯狂轰炸系统光标 API
-位于 `ifapp.Game.Input.InputManager.Update()` 末尾（`RVA 0x4d8f50 .. 0x4d9019`）：
-```csharp
-// 本意: if (visible || lockState != CursorLockMode.Locked)
-// 实际写成: if (!visible || lockState != CursorLockMode.Locked) !!
-// 打歌时 visible 原本就是 false -> !visible 恒为 true -> 100% 每一帧重复重锁光标！
-if (!visible || lockState != UnityEngine.CursorLockMode.Locked)
-{
-    UnityEngine.Cursor.visible = false;
-    UnityEngine.Cursor.lockState = UnityEngine.CursorLockMode.Locked;
-}
+通过对 `GameAssembly.dll`（`v1.0.7b`，Unity `6000.3.9f1` / IL2CPP，SHA-256 `0314adae...`）中 `Game.Input.dll`、`Game.dll` 与 `Game.Audio.dll` 的静态反汇编与运行时遥测分析，以下六个缺陷直接构成了游戏的主要 CPU 与帧率瓶颈：
+
+### 缺陷一：反转布尔条件 —— 打歌时每一帧重复调用系统光标 API
+位于 `ifapp.Game.Input.InputManager.Update()` 末尾（`RVA 0x4d8f50 .. 0x4d9019`）。对照正常逻辑 `CursorMode == 0` 与打歌态 `CursorMode == 2` 的原始汇编可见明显的复制粘贴反转：
+```asm
+; CursorMode == 0 (菜单态，逻辑正确): if (!visible || lockState != None) -> 设为 visible=true
+1804d8f7a: 84 db 74 04          test bl, bl ; je 0x1804d8f82
+
+; CursorMode == 2 (打歌态，反转 Bug): if (!visible || lockState != Locked) -> 设为 visible=false !
+1804d9000: 84 db 74 05          test bl, bl ; je 0x1804d9009   ; 应为 jne (75 05)!
+1804d9004: 83 fa 01 74 8b       cmp edx, 1  ; je skip          ; 打歌时 visible==false -> 100% 每帧落入 setter!
+1804d900d: e8 2e 23 d1 01       call Cursor::set_visible(false)
+1804d9019: e9 71 ff ff ff       jmp  Cursor::set_lockState(Locked)
 ```
-更糟的是，队列为空时 `InputManager.Update()` 开头（`RVA 0x4d8a50 .. 0x4d8aed`）会自动回放 `lastMouseMoveEvent`（`IsReplayed = true`），导致即便鼠标完全静止，打歌期间每一帧都会触发系统光标重设与至少一次无用的 PhysX 同步/射线检测。
+同时，队列为空时 `InputManager.Update()` 开头（`RVA 0x4d8a50 .. 0x4d8ae9`）会自动回放 `lastMouseMoveEvent`（`IsReplayed = true`），导致即便鼠标完全静止，打歌期间每一帧都会触发系统光标重设与至少一次无用的 PhysX 同步/射线检测。
 
-### 罪状二：每个原始鼠标包都全场景同步 PhysX + 构造 3 次 3D 射线 + 射线检测
-位于 `InputManager.Update()` 消费循环（`RVA 0x4d8b90 .. 0x4d8da2`）与 `ProcessEventOnInputReceiver`（`RVA 0x4d77e2`）：
-- 每个原始 `MousePosition` 数据包都会执行 `Physics.SyncTransforms()` + **3 次** `Camera.ScreenPointToRay()` + `Physics.RaycastNonAlloc()`——哪怕正在打歌锁光标（`CursorMode.Locked`）、屏幕根本没有 UI 按钮、且打歌处理器完全不读取射线结果。
-- 8000 Hz 鼠标在 60 FPS 下单帧积压 ~133 个包 → 单帧串行跑 **133 次全场景 PhysX 同步 + 399 次射线构造 + 133 次物理射线检测**，直接引发帧率死亡螺旋。
+### 缺陷二：每个原始鼠标包执行全场景 `Physics.SyncTransforms` + 3 次 `ScreenPointToRay` + `RaycastNonAlloc`
+位于 `InputManager.Update()` 消费循环（`RVA 0x4d8b90 .. 0x4d8da2`）与 `ProcessEventOnInputReceiver`（`RVA 0x4d72e0 .. 0x4d7980`）：
+- 全文件 Xref 扫描确认 `0x4d8cab` 与 `0x4d8d9d` 是整个 56 MB `GameAssembly.dll` 中 `Physics.SyncTransforms` 和 `Physics.RaycastNonAlloc` 的**唯一调用点**。
+- 每个原始 `MousePosition` 数据包都会执行 `Physics.SyncTransforms()` + **3 次** `Camera.ScreenPointToRay()` + `Physics.RaycastNonAlloc()`——即便正在打歌锁光标（`CursorMode.Locked`）、屏幕没有 3D UI 按钮、且 `Gameplay.OnMouseMove` 完全不读取射线结果。
+- 8000 Hz 鼠标在 60 FPS 下单帧积压 ~133 个包 → 单帧串行跑 **133 次全场景 PhysX 同步 + 399 次射线构造 + 133 次物理射线检测**，迅速引发帧率下降循环。
 
-### 罪状三：1000–8000 Hz 底层输入回调里疯狂查询显示器分辨率与运行平台
-位于 `InputManager.OnInputSystemEvent()`（`RVA 0x4d6a86 .. 0x4d6e80`）：每个原始鼠标包跨托管/原生边界重复查询 `Display.main.systemWidth/Height`、`Screen.width/height` 以及进程生命周期内恒定不变的 `Application.platform`（每包 6–8 次，8000 Hz 下高达 48,000+ 次/秒）。
+### 缺陷三：高频输入回调内重复查询显示器分辨率与运行平台
+位于 `InputManager.OnInputSystemEvent()`（`RVA 0x4d65c0 .. 0x4d72d5`）：函数内包含 12 处跨托管/原生边界查询（`Display.main` ×4、`systemWidth/Height` ×4、`Screen.width/height` ×2、以及进程生命周期恒定不变的 `Application.platform` ×2），8000 Hz 下可达 **48,000+ 次/秒**。
 
-### 罪状四：菜单界面环形队列不做鼠标移动合包
-菜单内每帧堆积的所有原始 `MousePosition` 逐条派发给 `UIManager`，反复重算 UI 悬停状态。
+### 缺陷四：菜单界面环形队列不做鼠标移动合包
+菜单内每帧堆积的所有原始 `MousePosition`（`RingBuffer<InputEvent>(512)`，单元素 48 字节）逐条派发给 `UIManager`，反复重算 UI 悬停状态。
 
-### 罪状五：打歌时每个原始鼠标包同步刷爆 ~30 次轨道光标 `Transform` / `Material` 属性
-位于 `Gameplay.OnMouseMove`（`RVA 0x5f6180`）→ `SetGhostCursorPos` / `SetSkyCursorPos` / `UpdateSkyCursorMaterial`：一帧只渲染一次画面，但高回报率鼠标同一帧内的前 132 个包全都会同步刷写光标 `Transform.localPosition` 与十余个 `Material` Float / TextureOffset 属性，旋即被第 133 个包覆盖。
+### 缺陷五：打歌时每个原始鼠标包同步刷写光标 `Transform` 与 `Material` 属性
+位于 `Gameplay.OnMouseMove`（`RVA 0x5f6180`）→ `SetGhostCursorPos`（`0x676b50`）与 `UpdateSkyCursorMat`（`0x6740d0`，含 4× `SetTextureOffset(int, Vector2)`、4× `SetFloat(int, float)`、2× `set_color`）：Unity 每帧仅渲染一次画面，但高回报率鼠标同一帧内的前序包全都会同步刷写视觉属性并旋即被末尾包覆盖。
 
-### 罪状六：史诗级线程与音频资源泄漏 —— `GameScene::OnDestroy()` 忘记停止 1000 Hz 音频时钟线程！
+### 缺陷六：`GameScene::OnDestroy()` 遗漏释放 1000 Hz 音频时钟线程与 FMOD 句柄
 位于 `Game.dll::ifapp.Game.Scenes.GameScene::OnDestroy()`（`RVA 0x704540 .. 0x7047f1`）与 `Game.Audio.dll::_J._Dg`（`RVA 0x43d590 .. 0x43e033`）：
-```csharp
-// 每局歌曲开始时 (RVA 0x7095d0 -> 0x43d610)，创建一条未命名后台线程无限循环：
-while (this.isRunning) // 字段 +0x28
-{
-    UpdateAudioClock();
-    if (!this.mre.IsSet)
-        this.mre.Wait(TimeSpan.FromMilliseconds(1.0)); // 1000 Hz 自旋 + 超时等待！
-    this.mre.Reset();
-}
+- 每局歌曲启动时创建一条未命名后台线程，循环执行 `while (this.isRunning)` + `ManualResetEventSlim.Wait(TimeSpan.FromMilliseconds(1.0))`（`RVA 0x2609110` 处 `.rdata` 常量实测为 `double 1.0`）。
+- 开发者已实现完整的停止/释放方法 `0x43d590`（`isRunning=false` → `mre.Set()` → `thread.Join()` → 释放 FMOD 句柄），但全文件 Xref 扫描证实其仅在场景内替换对象时被调用 1 次（`0x70960f`）；**`GameScene::OnDestroy()` 清理了其他 7 个音频字段（`+0x170`..`+0x1c0`），唯独遗漏了 `+0x1e8`**。
+- 因运行中线程的 `ThreadStart` 委托强引用了 `this`，GC 永远无法回收该对象及底层 FMOD 句柄。连续游玩 2 小时 47 分钟（~140 次开局/重开）后，进程内永久残留 **~140 条僵尸空转线程**，在 14 核 M4 Pro 上实测系统 Load Average 升至 **`112.92`**、内核态 CPU **`38%`**、整机空闲仅 **`0.54%`**，内存由 2.4 GB 增至 3.8 GB。
 
-// 但 GameScene::OnDestroy() (RVA 0x704720 .. 0x7047b1) 清理了其他 7 个音频对象，
-// 唯独漏掉了 this.audioClockTracker (+0x1e8) 的停止/释放调用 (RVA 0x43d590)！
-// 由于运行中的 ThreadStart 委托强引用了 this，GC 永远无法回收该对象及其内部 FMOD 句柄！
-```
-**实机后果**：连续打 2 小时 47 分钟（~140 次开局/重开）后，进程内永久残留 **~140 条 `0T` 僵尸空转线程**，每秒疯狂触发上百万次 `SpinWait` / `NtYieldExecution` 调度争抢，在 14 核 M4 Pro 上直接把系统 **Load Average 顶到 `112.92`**、内核态 CPU 顶到 **`38%`**、整机 CPU 空闲只剩 **`0.54%`**，内存从 2.4 GB 涨到 3.8 GB，开 OBS 录屏时帧率从 178 FPS 跌至 59–143 FPS。
+---
+
+## 零信任独立验证（无需安装本补丁）
+
+任何玩家或开发者都可以不运行本项目的任何二进制文件，直接验证上述全部结论：
+
+1. **60 秒原版复现线程泄漏（仅需任务管理器）**：
+   - 在 **100% 原版未打补丁**状态下启动游戏，打开 Windows 任务管理器（详细信息 → 添加「线程数」列）或 macOS 活动监视器（显示 → 栏 → 线程），观察 `infalsus.exe`。
+   - 进入任意曲目，连续点击 **重开（Retry）10 次** → 线程数将精确且永久地 **`+10`**，即使退回主菜单静置数分钟也不会回落。
+2. **2 秒只读机器码核验（纯 Python 3 标准库，绝不修改游戏文件）**：
+   ```bash
+   python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
+   ```
+   将自动校验 SHA-256、PE 节区、`0x4d9000` 反转指令字节（`84 db 74 05`）、全局 `0xE8` 交叉引用与 `GameScene::OnDestroy()` 缺失 `+0x1e8`，在 `v1.0.7b` 上输出 `Summary: 6/6 checks verified against binary.`。
+3. **真实 `v1.0.1` 实机遥测（10 秒打歌窗口 + 退局回收）**：
+   ```text
+   [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
+   [OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)
+   ```
+   *(实测 `ScreenToRay / SyncTransforms = 5436 / 1812 = 3.000`，完整日志与更多证据见 [docs/TECHNICAL_ANALYSIS.md](docs/TECHNICAL_ANALYSIS.md#三零信任独立验证方法无需安装本补丁))。*
 
 ---
 

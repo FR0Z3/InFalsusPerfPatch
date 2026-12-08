@@ -1,0 +1,345 @@
+# In Falsus — Technical Forensics & Disassembly Analysis
+
+**Language / 语言**: [简体中文](TECHNICAL_ANALYSIS.md) | English | [Plain-Language Explainer (ZH)](PLAIN_EXPLAINER.md) | [Back to README](../README.en.md)
+
+> This document provides **complete x86-64 disassembly evidence, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the six performance defects found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
+>
+> No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py)) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
+
+---
+
+## 1. Binary Fingerprints (Chain of Custody)
+
+All virtual addresses (VAs), relative virtual addresses (RVAs), raw machine-code bytes, and cross-references below were verified against an unmodified Steam installation:
+
+| Field | Value |
+| --- | --- |
+| Title / Version | **In Falsus** `v1.0.7b` |
+| Steam App ID / Depot / BuildID | App `3971950` / Depot `3971951` / BuildID `26151514` |
+| Depot Manifest ID | `5701068522419632017` |
+| Engine / Scripting Backend | Unity `6000.3.9f1` (IL2CPP x86-64 / PE32+) |
+| `GameAssembly.dll` Size | `56,802,816` bytes |
+| `GameAssembly.dll` SHA-256 | `0314adaedf482bb9c3d8d300b69e1fa47235aaf618033c03bd631ade567ab98f` |
+| `UnityPlayer.dll` SHA-256 | `e957f46a61b444f8a6f9bc11b1fbcda5d0c81aaf24206b23f73093cf44a7d528` |
+| `global-metadata.dat` SHA-256 | `6232b6f50ed7fa3962bb2f69203f05e4ac919aed1441a0c5c412b69a3749bbb0` |
+
+### PE Section Mapping (`ImageBase = 0x180000000`)
+
+| Section | Virtual Address (RVA) | Virtual Size | Raw File Offset | Conversion (RVA → File Offset) |
+| --- | --- | --- | --- | --- |
+| `.text` | `0x00001000` | `0x0040b3ac` | `0x00000400` | `file_off = rva - 0xC00` |
+| `il2cpp` | `0x0040d000` | `0x021f992e` | `0x0040b800` | `file_off = rva - 0x1800` |
+
+Every instruction quoted below can be checked directly in IDA Pro, Ghidra, Binary Ninja, or `x86_64-w64-mingw32-objdump -d -M intel`.
+
+---
+
+## 2. Disassembly Evidence for All Six Defects
+
+### Defect #1: Inverted Boolean Check in `InputManager.Update()` + Empty-Queue Event Replay
+
+- **Method**: `Game.Input.dll::ifapp.Game.Input.InputManager::Update()`
+- **Location**: Entry `RVA 0x4d88f0`; empty-queue replay `RVA 0x4d8a49..0x4d8ae9`; cursor sync `RVA 0x4d8f50..0x4d9019`
+- **Native Targets**:
+  - `UnityEngine.Cursor::get_visible` = `RVA 0x21eb2d0`
+  - `UnityEngine.Cursor::get_lockState` = `RVA 0x21eb2a0`
+  - `UnityEngine.Cursor::set_visible` = `RVA 0x21eb340`
+  - `UnityEngine.Cursor::set_lockState` = `RVA 0x21eb300`
+
+#### Raw x86-64 Side-by-Side (Mode 0 Correct vs. Mode 2 Inverted Bug)
+
+```asm
+; Query OS cursor state: bl = Cursor.visible, eax/edx = Cursor.lockState
+1804d8f50: 33 c9                xor    ecx, ecx
+1804d8f52: e8 79 23 d1 01       call   0x1821eb2d0          ; Cursor::get_visible() -> al
+1804d8f57: 33 c9                xor    ecx, ecx
+1804d8f59: 0f b6 d8             movzx  ebx, al              ; bl = visible (bool)
+1804d8f5c: e8 3f 23 d1 01       call   0x1821eb2a0          ; Cursor::get_lockState() -> eax
+1804d8f68: 8b d0                mov    edx, eax             ; edx = lockState (0=None, 1=Locked)
+
+; --- Branch A: CursorMode == 0 (Unlocked / Menus — Correct) ---
+1804d8f71: 83 39 00             cmp    DWORD PTR [rcx], 0x0
+1804d8f74: 0f 85 76 00 00 00    jne    0x1804d8ff0
+1804d8f7a: 84 db                test   bl, bl               ; if (!visible) -> set visible=true
+1804d8f7c: 74 04                je     0x1804d8f82          ; bytes: 84 db 74 04
+1804d8f7e: 85 c0                test   eax, eax             ; if (lockState != None)
+1804d8f80: 74 6e                je     0x1804d8ff0          ; already matches -> skip setters
+1804d8f82: 33 d2                xor    edx, edx
+1804d8f84: b1 01                mov    cl, 0x1              ; visible = true
+1804d8f86: e8 b5 23 d1 01       call   0x1821eb340          ; Cursor::set_visible(true)
+1804d8f8b: 33 d2                xor    edx, edx
+1804d8f8d: 33 c9                xor    ecx, ecx             ; lockState = None (0)
+1804d8f8f: e8 6c 23 d1 01       call   0x1821eb300          ; Cursor::set_lockState(None)
+
+; --- Branch C: CursorMode == 2 (Locked / Gameplay — Copy-Paste Inverted Boolean Bug) ---
+1804d8ffb: 83 39 02             cmp    DWORD PTR [rcx], 0x2
+1804d8ffe: 75 94                jne    0x1804d8f94
+1804d9000: 84 db                test   bl, bl               ; [BUG] branches to setter when visible == false!
+1804d9002: 74 05                je     0x1804d9009          ; bytes: 84 db 74 05 (should be jne / 75 05)
+1804d9004: 83 fa 01             cmp    edx, 0x1             ; skips ONLY when visible==true && lockState==Locked!
+1804d9007: 74 8b                je     0x1804d8f94          ; return (skip)
+1804d9009: 33 d2                xor    edx, edx
+1804d900b: 33 c9                xor    ecx, ecx             ; visible = false
+1804d900d: e8 2e 23 d1 01       call   0x1821eb340          ; Cursor::set_visible(false)
+1804d9012: 33 d2                xor    edx, edx
+1804d9014: b9 01 00 00 00       mov    ecx, 0x1             ; lockState = Locked (1)
+1804d9019: e9 71 ff ff ff       jmp    0x1804d8f8f          ; -> Cursor::set_lockState(Locked)
+```
+
+In addition, when the input ring buffer is empty, `InputManager.Update()` (`0x4d8a49..0x4d8ae9`) re-enqueues `lastMouseMoveEvent` with `IsReplayed = true` (`1804d8ae9: c6 40 28 01` → `mov BYTE PTR [rax+0x28], 0x1`), forcing the `[rbp+0x30]` "had mouse event" flag to `1` on every frame. Consequently, **even when the mouse is completely stationary**, gameplay calls `Cursor.set_visible(false)` and `Cursor.set_lockState(Locked)` on 100% of frames.
+
+#### Reconstructed C# & Suggested Upstream Fix
+
+```csharp
+// Actual binary behavior (0x4d8ffb .. 0x4d9019)
+if (cursorMode == CursorMode.Locked)
+{
+    if (!visible || lockState != CursorLockMode.Locked) // BUG: stray '!'
+    {
+        Cursor.visible = false;
+        Cursor.lockState = CursorLockMode.Locked;
+    }
+}
+
+// One-character upstream fix:
+if (visible || lockState != CursorLockMode.Locked)
+```
+
+---
+
+### Defect #2: Per-Packet `Physics.SyncTransforms()` + 3× `ScreenPointToRay()` + `RaycastNonAlloc()`
+
+- **Methods**: `InputManager::Update()` dispatch loop (`RVA 0x4d8c3f..0x4d8da2`) and `InputManager::ProcessEventOnInputReceiver()` (`RVA 0x4d72e0..0x4d7980`)
+- **Whole-Binary Xref Counts**:
+  - `Physics::SyncTransforms` (`RVA 0x22ad300`): **1** direct `0xE8` caller in the entire 56 MB binary — `RVA 0x4d8cab`.
+  - `Physics::RaycastNonAlloc` (`RVA 0x22aba60`): **1** direct `0xE8` caller in the entire binary — `RVA 0x4d8d9d`.
+  - `Camera::ScreenPointToRay` (`RVA 0x217f4f0`): called once in `Update` (`0x4d8cdf`) and across 4 branches in `ProcessEventOnInputReceiver` (`0x4d7476`, `0x4d75ac`, `0x4d76a6`, `0x4d77e2`). During gameplay, 2 active receivers trigger it once each, totaling **exactly 3× per raw mouse packet** (confirmed in live telemetry: `5436 / 1812 = 3.000`).
+
+#### Raw x86-64 Excerpt (`MousePosition` Case inside `InputManager::Update`)
+
+```asm
+1804d8c5c: e8 df e2 cd 01       call   0x1821b6f40          ; Screen::get_width()
+1804d8c71: e8 9a e1 cd 01       call   0x1821b6e10          ; Screen::get_height()
+1804d8ca9: 33 c9                xor    ecx, ecx
+1804d8cab: e8 50 46 dd 01       call   0x1822ad300          ; Physics::SyncTransforms()   <-- SOLE caller in binary
+1804d8cb0: 48 8b 53 28          mov    rdx, QWORD PTR [rbx+0x28] ; mainCamera
+...
+1804d8cdf: e8 0c 68 ca 01       call   0x18217f4f0          ; Camera::ScreenPointToRay(pos)
+...
+1804d8d9d: e8 be 2c dd 01       call   0x1822aba60          ; Physics::RaycastNonAlloc()  <-- SOLE caller in binary
+1804d8da2: 89 83 a8 00 00 00    mov    DWORD PTR [rbx+0xa8], eax ; this.raycastHitCount = count
+```
+
+At 8000 Hz and 60 FPS (~133 packets/frame), this executes **133 full-scene PhysX transform syncs, 399 ray constructions, and 133 raycasts in a single frame** — even during locked-cursor gameplay where `Gameplay.OnMouseMove` (`RVA 0x5f6180`) only consumes mouse delta and `StopwatchTime` and never reads the raycast hit buffer.
+
+#### Suggested Upstream Fix
+
+1. Run `Physics.SyncTransforms()` at most once per frame in unlocked menu mode rather than per packet.
+2. Skip `SyncTransforms`, `ScreenPointToRay`, and `RaycastNonAlloc` when `CursorLockMode == CursorMode.Locked`.
+
+---
+
+### Defect #3: Per-Packet Display / Screen / Platform Queries in `OnInputSystemEvent()`
+
+- **Method**: `InputManager::OnInputSystemEvent(InputEventPtr, InputDevice)` (`RVA 0x4d65c0..0x4d72d5`)
+
+Static scan confirms **12** native boundary queries inside the raw OS input callback:
+
+| Call Site RVAs | Target Method | Target RVA | Count | Mutability |
+| --- | --- | --- | --- | --- |
+| `0x4d6a86`, `0x4d6aa2`, `0x4d70b1`, `0x4d70cd` | `Display::get_main` | `0x21998e0` | 4 | Rare (display change) |
+| `0x4d6a99`, `0x4d70c4` | `Display::get_systemWidth` | `0x2199b20` | 2 | Rare (resolution change) |
+| `0x4d6acb`, `0x4d70e6` | `Display::get_systemHeight` | `0x2199aa0` | 2 | Rare (resolution change) |
+| `0x4d6c0b` / `0x4d6c1e` | `Screen::get_width` / `get_height` | `0x21b6f40` / `0x21b6e10` | 2 | Rare (window resize) |
+| `0x4d6e4e`, `0x4d6e72` | `Application::get_platform` | `0x2178d70` | 2 | **Process-lifetime constant** |
+
+At 8000 Hz this produces **48,000+ redundant native boundary calls/sec**; live 10-second gameplay logs measure **13,450 Display/Screen** and **2,578 Platform** calls per 10 seconds even at moderate movement rates.
+
+---
+
+### Defect #4: Non-Coalesced Menu Queue & `RingBuffer<InputEvent>` Layout
+
+- **Locations**: `InputManager::.ctor` (`RVA 0x4d9090`) and `InputManager::Update` (`RVA 0x4d8b90`)
+
+```asm
+; RingBuffer<InputEvent> capacity = 512 (0x200)
+1804d911a: ba 00 02 00 00       mov    edx, 0x200           ; bytes: ba 00 02 00 00
+1804d9125: e8 d6 73 ca 00       call   0x181180500          ; RingBuffer<InputEvent>::.ctor(512)
+
+; sizeof(InputEvent) == 48 (i * 3 * 16)
+1804d8b98: 4c 8d 3c 40          lea    r15, [rax+rax*2]     ; bytes: 4c 8d 3c 40
+1804d8b9c: 49 c1 e7 04          shl    r15, 0x4             ; bytes: 49 c1 e7 04
+```
+
+Every raw `MousePosition` packet in unlocked menus is dispatched individually to `UIManager` hover code. *(Note: `UIManager` also invokes `ReplayLastMouseMove` at `RVA 0x4d80f0` with `IsReplayed = 1`, which explains why idle menus show `coalesced menu=0` while still skipping redundant `SyncTransforms`.)*
+
+---
+
+### Defect #5: Per-Packet Gameplay Cursor `Transform` & `Material` Write Storm
+
+- **Call Chain**: `Gameplay::OnMouseMove` (`RVA 0x5f6180`) → `SetGhostCursorPos` (`RVA 0x676b50`) & `UpdateSkyCursorMat` (`RVA 0x6740d0`)
+
+1. **`SetGhostCursorPos` (`RVA 0x676b50..0x676ce0`)**:
+   - `0x676c21`: `Transform::set_localPosition` (`RVA 0x2237ba0`, writes `this+0x170`)
+   - `0x676c41`: immediately calls `Transform::get_position` (`RVA 0x22371f0`, reads world position of `this+0x170` to compute `this+0x1a8`)
+   - `0x676c76`: `Transform::set_localPosition` (`RVA 0x2237ba0`, writes `this+0x1a8`)
+   *(Because `0x676c21 → 0x676c41` is a read-after-write dependency, the `v1.0.1` patch hooks `Transform::get_position` and flushes any pending `localPosition` for that specific transform on demand.)*
+
+2. **`UpdateSkyCursorMat` (`RVA 0x6740d0..0x674ee0`)**:
+   - **4×** `Material::SetTextureOffset(int, Vector2)` (`RVA 0x21b0f50` at `0x6745ff`, `0x674634`, `0x674669`, `0x67469e`; private `SetTextureOffsetImpl` `0x21b0dd0` is inlined with 0 callers)
+   - **4×** `Material::SetFloat(int, float)` (`RVA 0x21af3c0` at `0x6746de`, `0x67470a`, `0x674996`, `0x6749e0`)
+   - **2×** `Material::set_color(Color)` (`RVA 0x21b27f0` at `0x674c5b`, `0x674db9`)
+
+Live 10-second gameplay telemetry measures **~15,500 redundant Transform/Material writes per 10 seconds** eliminated by batching until frame render. Moving visual cursor/material updates to `LateUpdate()` fixes this cleanly upstream.
+
+---
+
+### Defect #6: Permanent 1000 Hz Audio Clock Thread & FMOD Handle Leak in `GameScene::OnDestroy()`
+
+#### Proof A: `GameScene::OnDestroy()` Disposes 7 Audio Fields, Omitting `+0x1e8`
+
+`Game.dll::ifapp.Game.Scenes.GameScene::OnDestroy()` (`RVA 0x704540..0x7047f1`):
+
+```asm
+; Disposes 3 managed audio components (0x180447500)
+180704720: 48 8b 8b 70 01 00 00 mov    rcx, QWORD PTR [rbx+0x170]
+180704732: e8 c9 2d d4 ff       call   0x180447500
+180704737: 48 8b 8b 80 01 00 00 mov    rcx, QWORD PTR [rbx+0x180]
+180704749: e8 b2 2d d4 ff       call   0x180447500
+18070474e: 48 8b 8b 78 01 00 00 mov    rcx, QWORD PTR [rbx+0x178]
+180704760: e8 9b 2d d4 ff       call   0x180447500
+
+; Disposes 4 native audio handles (0x18043cea0)
+180704765: 48 8b 8b a0 01 00 00 mov    rcx, QWORD PTR [rbx+0x1a0]
+180704773: e8 28 87 d3 ff       call   0x18043cea0
+180704778: 48 8b 8b 90 01 00 00 mov    rcx, QWORD PTR [rbx+0x190]
+180704786: e8 15 87 d3 ff       call   0x18043cea0
+18070478b: 48 8b 8b b0 01 00 00 mov    rcx, QWORD PTR [rbx+0x1b0]
+180704799: e8 02 87 d3 ff       call   0x18043cea0
+18070479e: 48 8b 8b c0 01 00 00 mov    rcx, QWORD PTR [rbx+0x1c0]
+1807047ac: e8 ef 86 d3 ff       call   0x18043cea0
+
+; Returns without EVER touching [rbx+0x1e8] (AudioClockTracker)!
+1807047f1: c3                   ret
+```
+
+#### Proof B: The Developers Wrote `StopAndDispose` (`0x43d590`), But Only Called It on Mid-Scene Replacement
+
+```asm
+18043d590: 40 53                push   rbx
+18043d592: 48 83 ec 20          sub    rsp, 0x20
+18043d596: 48 8b d9             mov    rbx, rcx
+18043d599: c6 41 28 00          mov    BYTE PTR [rcx+0x28], 0x0   ; this.isRunning = false
+18043d59d: 48 8b 49 20          mov    rcx, QWORD PTR [rcx+0x20]  ; this.mre
+18043d5ad: e8 6e 9d 52 01       call   0x181967320                ; mre.Set()
+18043d5b2: 48 8b 4b 18          mov    rcx, QWORD PTR [rbx+0x18]  ; this.thread
+18043d5bd: e8 de 1d 53 01       call   0x18196f3a0                ; thread.Join()
+18043d5c2: 48 8b 7b 10          mov    rdi, QWORD PTR [rbx+0x10]  ; this.innerWrapper
+18043d5d3: 48 8b 4f 10          mov    rcx, QWORD PTR [rdi+0x10]  ; innerWrapper.audioHandle
+18043d5de: e8 bd f8 ff ff       call   0x18043cea0                ; Dispose FMOD handle
+18043d5fd: c3                   ret
+```
+
+Whole-binary `0xE8` xref scan results:
+- `AudioClockTracker::.ctor` (`0x43d610`) has **2** callers: `0x709949` (scene init) and `0x70962c` (replacement).
+- `AudioClockTracker::StopAndDispose` (`0x43d590`) has **exactly 1** caller: `0x70960f` (just before overwriting `this+0x1e8` inside `0x7095d0`).
+- **`GameScene::OnDestroy()` never calls `0x43d590`**, permanently leaking the final `AudioClockTracker` on every song completion, exit, or retry.
+
+#### Proof C: Unstoppable 1000 Hz Background Spin-Wait Loop (`0x43da50..0x43e033`)
+
+```asm
+; 0x43db2c loads IEEE-754 double 1.0 from RVA 0x2609110 into xmm9
+18043dfcc: 48 8b 4d 20          mov    rcx, QWORD PTR [rbp+0x20]  ; this.mre
+18043dfdb: e8 d0 a4 52 01       call   0x1819684b0                ; mre.get_IsSet()
+18043dfe2: 75 3b                jne    0x18043e01f
+18043dfff: 41 0f 28 c1          movaps xmm0, xmm9                 ; 1.0 ms
+18043e003: e8 c8 d5 4d 01       call   0x18191b5d0                ; TimeSpan::FromMilliseconds(1.0)
+18043e01a: e8 11 98 52 01       call   0x181967830                ; mre.Wait(1ms) -> 1000 Hz spin + timed wait!
+18043e01f: 48 8b 4d 20          mov    rcx, QWORD PTR [rbp+0x20]
+18043e02a: e8 f1 91 52 01       call   0x181967220                ; mre.Reset()
+18043e02f: 80 7d 28 00          cmp    BYTE PTR [rbp+0x28], 0x0   ; while (this.isRunning)
+18043e033: 0f 85 27 fb ff ff    jne    0x18043db60
+```
+
+Because the running thread's `ThreadStart` delegate holds a strong reference to `this`, the GC can never reclaim the tracker or its FMOD handle. After ~140 song plays/retries (~2h 47m), **~140 permanent zombie threads** hammer the scheduler simultaneously (measured `Load Avg: 112.92`, `38%` kernel CPU, `0.54%` idle CPU on a 14-core Apple M4 Pro; memory grew from 2.4 GB to 3.8 GB).
+
+#### Suggested Upstream Fix
+
+```csharp
+// Add inside GameScene::OnDestroy():
+this.audioClockTracker?.Dispose();
+this.audioClockTracker = null;
+```
+
+---
+
+## 3. Zero-Trust Independent Verification (No Patch Required)
+
+### Method A: 60-Second Vanilla Repro (Task Manager Only)
+
+1. Launch an **unmodified** copy of *In Falsus*.
+2. Open **Task Manager → Details → Select Columns → Threads** (Windows) or **Activity Monitor → View → Columns → Threads** (macOS), and watch `infalsus.exe`.
+3. Start any song, note the thread count, and click **Retry 10 times**.
+4. **Result**: Thread count permanently increases by **+10** and never drops even after returning to the title screen and waiting several minutes.
+
+### Method B: 2-Second Read-Only Static Verifier
+
+Run the standard-library-only Python verifier [`scripts/verify_bugs.py`](../scripts/verify_bugs.py) against your own Steam copy:
+
+```bash
+python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
+```
+
+Verified output against official `v1.0.7b` (BuildID `26151514`):
+
+```text
+[PASS] Bug #1: Inverted !visible check in CursorMode.Locked + empty-queue replay
+       mode0_check_0x4d8f7a: 84db740485c0746e
+       mode2_check_0x4d9000: 84db740583fa01748b
+[PASS] Bug #2: Per-packet Physics.SyncTransforms & RaycastNonAlloc (sole callers in binary)
+       Physics::SyncTransforms_global_callers: ['0x4d8cab']
+       Physics::RaycastNonAlloc_global_callers: ['0x4d8d9d']
+[PASS] Bug #3: Per-packet Display / Screen / Application.platform queries in OnInputSystemEvent
+[PASS] Bug #4: RingBuffer<InputEvent>(512) & 48-byte InputEvent stride (no menu coalescing)
+[PASS] Bug #5: Per-packet Transform (write->read->write) & Material writes in Gameplay
+[PASS] Bug #6: GameScene::OnDestroy() omits AudioClockTracker (+0x1e8) 1000 Hz thread stop
+       OnDestroy_disposed_field_offsets: ['0x170', '0x180', '0x178', '0x1a0', '0x190', '0x1b0', '0x1c0']
+       OnDestroy_touches_0x1e8: False
+       StopAndDispose_0x43d590_global_callers: ['0x70960f']
+Summary: 6/6 checks verified against binary.
+```
+
+### Method C: Unedited Live Telemetry (`v1.0.1` `infalsus_perf_fix.log`)
+
+Every RVA dynamically resolved via public IL2CPP reflection matches the static disassembly 1-to-1, and live 10-second gameplay stats confirm the exact call ratios:
+
+```text
+[01:42:25.634] [OK] Resolved ifapp.Game.Input.InputManager::Update(0) -> 0x6fffe17c88f0 (RVA 0x4d88f0)
+[01:42:25.635] [OK] Resolved UnityEngine.Physics::SyncTransforms(0) -> 0x6fffe359d300 (RVA 0x22ad300)
+[01:42:25.635] [OK] Resolved UnityEngine.Physics::RaycastNonAlloc(UnityEngine.Ray, ...) -> 0x6fffe359ba60 (RVA 0x22aba60)
+[01:42:25.635] [OK] Resolved UnityEngine.Transform::get_position(0) -> 0x6fffe35271f0 (RVA 0x22371f0)
+[01:42:25.635] [OK] Resolved UnityEngine.Material::SetFloat(System.Int32, ...) -> 0x6fffe349f3c0 (RVA 0x21af3c0)
+[01:42:25.635] [OK] Resolved UnityEngine.Material::SetTextureOffset(System.Int32, ...) -> 0x6fffe34a0f50 (RVA 0x21b0f50)
+[01:42:25.635] [OK] Resolved UnityEngine.Material::set_color(1) -> 0x6fffe34a27f0 (RVA 0x21b27f0)
+[01:42:25.635] [OK] Resolved ifapp.Game.Scenes.GameScene::OnDestroy(0) -> 0x6fffe19f4540 (RVA 0x704540)
+[01:42:25.637] [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
+[01:42:25.658] [READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
+...
+[01:43:47.980] [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
+[01:43:57.981] [STATS 10s] skipped: SyncTransforms=1774, Raycast=1774, ScreenToRay=5322, CursorVis=1753, CursorLock=1753 | cached: Display/Screen=12698, Platform=2054 | batched Visual=15531 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
+[01:44:09.394] [OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)
+[01:44:17.985] [STATS 10s] skipped: SyncTransforms=37, Raycast=0, ScreenToRay=0, CursorVis=0, CursorLock=0 | cached: Display/Screen=3030, Platform=74 | batched Visual=0 | coalesced menu=0 | reaped AudioThreads=1 (handles=1)
+```
+
+---
+
+## 4. Proof of 100% Vanilla Gameplay Judgment Preservation
+
+| Path / Component | Patch Behavior | Guarantee |
+| --- | --- | --- |
+| Gameplay `RingBuffer<InputEvent>` | **100% raw pass-through** | Layer 4 only runs when `CursorLockMode != Locked` |
+| `StopwatchTime` & `DeltaVector2Value` | **Untouched** | Delivered bit-for-bit identically to `Gameplay.OnMouseMove` |
+| `FlickWindow` & `EvaluateChart()` | **Zero hooks, zero edits** | None of the 20 hooks touch charting, timing, scoring, or save data |
+| `Physics` / `Raycast` skips | Restricted to `CursorMode.Locked` | `Gameplay.OnMouseMove` ignores raycast hits; menus keep full raycasting |
+| Visual `Transform` / `Material` batching | Per-frame dedup + on-demand `get_position` sync + pre-render flush | Final rendered frame matches vanilla with zero judgment impact |
+| `AudioClockTracker` cleanup | **Post-hook** on `GameScene::OnDestroy()` only | Runs only after scene teardown; becomes a silent no-op if fixed upstream |

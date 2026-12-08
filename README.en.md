@@ -1,6 +1,8 @@
 # In Falsus Performance Patch (`winhttp.dll`)
 
-**Language / 语言**: [简体中文](README.md) | English
+[![Build & Verify](https://github.com/Nanagokyuu/InFalsusPerfPatch/actions/workflows/ci.yml/badge.svg)](https://github.com/Nanagokyuu/InFalsusPerfPatch/actions/workflows/ci.yml)
+
+**Language / 语言**: [简体中文](README.md) | English | [Technical Forensics](docs/TECHNICAL_ANALYSIS.en.md) | [Plain-Language Explainer (ZH)](docs/PLAIN_EXPLAINER.md)
 
 > A lightweight standalone runtime performance patch for **In Falsus** (Unity 6000 / IL2CPP) that eliminates two major official performance bugs:  
 > 1. **Severe FPS drops whenever moving the mouse** (high-polling-rate gaming mice, thin-and-light laptops/handhelds, Wine/CrossOver compositors)  
@@ -18,19 +20,49 @@
 
 ---
 
-## Technical Post-Mortem: Six Compounding Bugs Found in `GameAssembly.dll`
+## Technical Post-Mortem: Six Performance Defects Verified in `GameAssembly.dll`
 
-Disassembly of `Game.Input.dll`, `Game.dll`, and `Game.Audio.dll` inside `GameAssembly.dll` (v1.0.7b, Unity `6000.3.9f1` / IL2CPP) identifies six distinct root causes:
+> Full binary fingerprints (Steam BuildID `26151514` / SHA-256), annotated x86-64 disassembly excerpts, whole-binary xref counts, and suggested 1–5 line upstream fixes are documented in [docs/TECHNICAL_ANALYSIS.en.md](docs/TECHNICAL_ANALYSIS.en.md).
 
-1. **Bug #1 — Inverted Boolean Cursor Spam** (`InputManager.Update()` tail, `RVA 0x4d8f50 .. 0x4d9019`): checks `if (!visible || lockState != Locked)` instead of `if (visible || lockState != Locked)`. Because `visible` is already `false` during gameplay, `!visible` is *always* `true` — spamming `Cursor.set_visible(false)` and `Cursor.set_lockState(Locked)` on 100% of frames (even when stationary due to empty-queue event replay at `RVA 0x4d8a50 .. 0x4d8aed`).
-2. **Bug #2 — Per-Packet Full-Scene PhysX Sync & 3× `ScreenPointToRay` + `RaycastNonAlloc`** (`RVA 0x4d8b90 .. 0x4d8da2`, `0x4d77e2`): every raw mouse packet runs `Physics.SyncTransforms()`, **3×** `Camera.ScreenPointToRay()`, and `Physics.RaycastNonAlloc()` — even during locked-cursor gameplay where no UI buttons exist and the gameplay handler ignores the ray completely.
-3. **Bug #3 — Per-Packet Display / Screen / Platform Queries** (`InputManager.OnInputSystemEvent`, `RVA 0x4d6a86 .. 0x4d6e80`): queries `Display.main.systemWidth/Height`, `Screen.width/height`, and the process-constant `Application.platform` 6–8 times on every raw OS packet (48,000+ calls/sec at 8000 Hz).
-4. **Bug #4 — Zero Menu Mouse-Move Coalescing**: forwards every raw `MousePosition` packet in unlocked menus individually to UI hover logic.
-5. **Bug #5 — Per-Packet ~30-iCall Cursor `Transform` / `Material` Storm** (`Gameplay.OnMouseMove`, `RVA 0x5f6180`): synchronously writes cursor `Transform.localPosition` and a dozen `Material` float/texture-offset properties on *every* raw mouse packet within a frame, even though Unity only renders once per frame.
-6. **Bug #6 — Permanent 1000 Hz Audio Clock Thread & FMOD Handle Leak in `GameScene::OnDestroy()`** (`RVA 0x704540 .. 0x7047f1` & `Game.Audio.dll::_J._Dg`, `RVA 0x43d590 .. 0x43e033`):
-   - Each song play/retry spawns an unnamed background `Thread` looping `while (this.isRunning)` with `ManualResetEventSlim.Wait(TimeSpan.FromMilliseconds(1.0))` (1000 Hz spin-wait + timed wait).
-   - `GameScene::OnDestroy()` disposes 7 other audio objects (`+0x170`..`+0x1c0`) but **completely forgets** to stop/dispose field `+0x1e8` (`AudioClockTracker`, `RVA 0x43d590`).
-   - Because the running thread's `ThreadStart` delegate holds a strong reference to `this`, the GC can never collect the tracker or its nested FMOD audio handle. After ~140 song plays/retries (~2.8 hours), **~140 zombie threads** hammer the OS scheduler simultaneously (measured `Load Avg: 112.92`, `38%` kernel CPU, `0.54%` idle CPU on a 14-core Apple M4 Pro), tanking FPS and starving OBS recording.
+Static disassembly and runtime telemetry of `Game.Input.dll`, `Game.dll`, and `Game.Audio.dll` inside `GameAssembly.dll` (`v1.0.7b`, Unity `6000.3.9f1` / IL2CPP, SHA-256 `0314adae...`) identify six root causes:
+
+1. **Defect #1 — Inverted Boolean Cursor Check + Empty-Queue Replay** (`InputManager.Update()`, `RVA 0x4d8f50 .. 0x4d9019`): compares `CursorMode == 0` vs `CursorMode == 2` side-by-side and reveals a copy-paste inversion:
+   ```asm
+   ; CursorMode == 0 (Menus — correct):   if (!visible || lockState != None)   -> set visible=true
+   1804d8f7a: 84 db 74 04          test bl, bl ; je 0x1804d8f82
+   ; CursorMode == 2 (Gameplay — bug):    if (!visible || lockState != Locked) -> set visible=false!
+   1804d9000: 84 db 74 05          test bl, bl ; je 0x1804d9009   ; should be jne (75 05)
+   ```
+   Because `visible` is already `false` during gameplay (and empty-queue event replay at `0x4d8a50..0x4d8ae9` forces the flag active even when stationary), `Cursor.set_visible(false)` and `Cursor.set_lockState(Locked)` fire on 100% of frames.
+2. **Defect #2 — Per-Packet Full-Scene `Physics.SyncTransforms` & 3× `ScreenPointToRay` + `RaycastNonAlloc`** (`RVA 0x4d8b90 .. 0x4d8da2`, `0x4d72e0 .. 0x4d7980`): whole-binary xref scans confirm `0x4d8cab` and `0x4d8d9d` are the **sole callers** of `Physics.SyncTransforms` and `Physics.RaycastNonAlloc` in the entire 56 MB DLL. Every raw mouse packet runs full-scene PhysX sync + 3× ray construction + raycasting even during locked-cursor gameplay where `Gameplay.OnMouseMove` ignores raycast hits.
+3. **Defect #3 — Per-Packet Display / Screen / Platform Queries** (`InputManager.OnInputSystemEvent`, `RVA 0x4d65c0 .. 0x4d72d5`): 12 native-boundary calls inside the raw OS callback (`Display.main` ×4, `systemWidth/Height` ×4, `Screen.width/height` ×2, and process-constant `Application.platform` ×2 — 48,000+ calls/sec at 8000 Hz).
+4. **Defect #4 — No Menu Mouse-Move Coalescing**: forwards every raw 48-byte `InputEvent` in `RingBuffer<InputEvent>(512)` individually to UI hover logic in unlocked menus.
+5. **Defect #5 — Per-Packet Cursor `Transform` / `Material` Write Storm** (`Gameplay.OnMouseMove`, `RVA 0x5f6180` → `SetGhostCursorPos` `0x676b50` & `UpdateSkyCursorMat` `0x6740d0`): synchronously writes `Transform.localPosition`, 4× `Material.SetTextureOffset(int, Vector2)`, 4× `Material.SetFloat(int, float)`, and 2× `Material.set_color` on every raw packet even though Unity renders once per frame.
+6. **Defect #6 — Permanent 1000 Hz Audio Clock Thread & FMOD Handle Leak in `GameScene::OnDestroy()`** (`RVA 0x704540 .. 0x7047f1` & `Game.Audio.dll::_J._Dg`, `RVA 0x43d590 .. 0x43e033`):
+   - Each song spawns an unnamed background `Thread` looping `while (this.isRunning)` with `ManualResetEventSlim.Wait(TimeSpan.FromMilliseconds(1.0))` (`.rdata` constant `double 1.0` at `RVA 0x2609110`).
+   - A complete stop/dispose method (`0x43d590`) exists, but whole-binary xref scanning confirms it has **only 1 caller** (`0x70960f`, mid-scene replacement). `GameScene::OnDestroy()` disposes 7 other audio fields (`+0x170`..`+0x1c0`) and **omits `+0x1e8`**.
+   - Because the running `ThreadStart` delegate pins `this` as a GC root, neither the thread nor its FMOD handle is ever reclaimed. After ~140 plays/retries (~2h 47m), ~140 permanent zombie threads hammer the OS scheduler (`Load Avg: 112.92`, `38%` kernel CPU, `0.54%` idle on a 14-core M4 Pro; memory grew from 2.4 GB to 3.8 GB).
+
+---
+
+## Independent Verification (No Patch Required)
+
+You can verify all claims directly against your own unmodified Steam installation without running any binary from this project:
+
+1. **60-Second Vanilla Thread-Leak Repro (Task Manager Only)**:
+   - Launch an **unmodified** copy of *In Falsus*. Open Windows **Task Manager → Details → Select Columns → Threads** (or macOS **Activity Monitor → View → Columns → Threads**) and watch `infalsus.exe`.
+   - Start any song and click **Retry 10 times** → the thread count permanently rises by **+10** and never drops even after returning to the title screen.
+2. **2-Second Read-Only Binary Check (Python 3 stdlib only, zero game edits)**:
+   ```bash
+   python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
+   ```
+   Independently verifies SHA-256, PE sections, `0x4d9000` inverted branch bytes (`84 db 74 05`), whole-binary `0xE8` xrefs, and the missing `+0x1e8` cleanup in `GameScene::OnDestroy()` (`Summary: 6/6 checks verified against binary.`).
+3. **Unedited Live `v1.0.1` Telemetry (10-Second Gameplay Window + Scene Exit)**:
+   ```text
+   [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
+   [OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)
+   ```
+   *(Exact 3:1 ratio `5436 / 1812 = 3.000`; full log & methodology in [docs/TECHNICAL_ANALYSIS.en.md](docs/TECHNICAL_ANALYSIS.en.md#3-zero-trust-independent-verification-no-patch-required)).*
 
 ---
 
