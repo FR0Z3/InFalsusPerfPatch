@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 
+using mousefix::Color4;
 using mousefix::Vec3;
 using mousefix::VisualBatch;
 
@@ -47,7 +48,8 @@ void TestTransformCoalesceAndReadBack() {
     batch.Flush(
         [&](void*, const Vec3&, void*) { ++posFlushes; },
         [](void*, int32_t, float, void*) {},
-        [](void*, int32_t, uint64_t, void*) {});
+        [](void*, int32_t, uint64_t, void*) {},
+        [](void*, const Color4&, void*) {});
     CHECK(posFlushes == 0);
     CHECK(batch.Empty());
 
@@ -71,7 +73,8 @@ void TestTransformCoalesceAndReadBack() {
     batch.Flush(
         [&](void* t, const Vec3& p, void* m) { flushedPos.push_back({t, p, m}); },
         [](void*, int32_t, float, void*) {},
-        [](void*, int32_t, uint64_t, void*) {});
+        [](void*, int32_t, uint64_t, void*) {},
+        [](void*, const Color4&, void*) {});
 
     CHECK(batch.Empty());
     CHECK(flushedPos.size() == 2);
@@ -110,7 +113,8 @@ void TestMaterialFloatAndTexOffsetCoalesce() {
     batch.Flush(
         [](void*, const Vec3&, void*) {},
         [&](void* m, int32_t id, float v, void*) { fOut.push_back({m, id, v}); },
-        [&](void* m, int32_t id, uint64_t v, void*) { tOut.push_back({m, id, v}); });
+        [&](void* m, int32_t id, uint64_t v, void*) { tOut.push_back({m, id, v}); },
+        [](void*, const Color4&, void*) {});
 
     CHECK(batch.Empty());
     CHECK(fOut.size() == 3);
@@ -143,6 +147,131 @@ void TestOverflowFallsThroughCleanly() {
     CHECK(!batch.DeferSetLocalPos(nullptr, Vec3{0, 0, 0}, elim));
     CHECK(!batch.DeferSetMatFloat(nullptr, 1, 1.0f, elim));
     CHECK(!batch.DeferSetMatTexOffset(nullptr, 1, 0, elim));
+    CHECK(!batch.DeferSetMatColor(nullptr, Color4{1, 1, 1, 1}, elim));
+}
+
+void TestSetGhostCursorPosReadAfterWriteCoherency() {
+    VisualBatch batch;
+    void* tGhostA = reinterpret_cast<void*>(0x4001);
+    void* tGhostB = reinterpret_cast<void*>(0x4002);
+    void* tSky = reinterpret_cast<void*>(0x4003);
+
+    // Simulated Unity native state with non-trivial parent transform (scale=2, offset=+10 on X)
+    Vec3 nativeLocalA{0.0f, 1.0f, 2.0f};
+    Vec3 nativeLocalB{10.5f, 1.0f, 2.0f};
+    Vec3 nativeLocalSky{0.0f, 3.0f, 4.0f};
+    auto toWorldA = [&]() { return Vec3{nativeLocalA.x * 2.0f + 10.0f, nativeLocalA.y, nativeLocalA.z}; };
+
+    int nativeSetA = 0, nativeSetB = 0, nativeSetSky = 0, nativeGetWorldA = 0;
+    auto applyNativeSet = [&](void* tr, const Vec3& p, void*) {
+        if (tr == tGhostA) { nativeLocalA = p; ++nativeSetA; }
+        else if (tr == tGhostB) { nativeLocalB = p; ++nativeSetB; }
+        else if (tr == tSky) { nativeLocalSky = p; ++nativeSetSky; }
+    };
+
+    // Simulate 133 raw mouse packets in one frame matching SetGhostCursorPos + SetSkyCursorPos
+    bool elim = false;
+    for (int i = 1; i <= 133; ++i) {
+        Vec3 curA{}, curB{}, curSky{};
+        if (!batch.TryGetLocalPos(tGhostA, curA)) { curA = nativeLocalA; batch.CacheCleanLocalPos(tGhostA, curA); }
+        if (!batch.TryGetLocalPos(tGhostB, curB)) { curB = nativeLocalB; batch.CacheCleanLocalPos(tGhostB, curB); }
+
+        // SetGhostCursorPos writes ghostA.localPosition, then reads ghostA.position!
+        CHECK(batch.DeferSetLocalPos(tGhostA, Vec3{static_cast<float>(i), curA.y, curA.z}, elim));
+
+        Vec3 worldA{};
+        if (!batch.TryGetWorldPos(tGhostA, worldA)) {
+            batch.FlushSingleLocalPos(tGhostA, applyNativeSet);
+            worldA = toWorldA();
+            ++nativeGetWorldA;
+            batch.CacheCleanWorldPos(tGhostA, worldA);
+        }
+        // Must NEVER lag by 1 frame: worldA.x must reflect packet i immediately!
+        CHECK(worldA.BitEquals(Vec3{static_cast<float>(i) * 2.0f + 10.0f, 1.0f, 2.0f}));
+
+        // Set ghostB from fresh worldA.x + 0.5f, and SkyCursor independently
+        CHECK(batch.DeferSetLocalPos(tGhostB, Vec3{worldA.x + 0.5f, curB.y, curB.z}, elim));
+        if (!batch.TryGetLocalPos(tSky, curSky)) { curSky = nativeLocalSky; batch.CacheCleanLocalPos(tSky, curSky); }
+        CHECK(batch.DeferSetLocalPos(tSky, Vec3{static_cast<float>(i) * 0.25f, curSky.y, curSky.z}, elim));
+    }
+
+    // Before end-of-frame flush: ghostA flushed on read, while ghostB & sky stayed batched (0 native writes so far!)
+    CHECK(nativeSetA == 133);
+    CHECK(nativeGetWorldA == 133);
+    CHECK(nativeSetB == 0);
+    CHECK(nativeSetSky == 0);
+
+    batch.Flush(
+        applyNativeSet,
+        [](void*, int32_t, float, void*) {},
+        [](void*, int32_t, uint64_t, void*) {},
+        [](void*, const Color4&, void*) {});
+
+    // End-of-frame: ghostA was already clean (no duplicate flush), ghostB & sky flushed exactly once with packet 133 values
+    CHECK(nativeSetA == 133);
+    CHECK(nativeSetB == 1);
+    CHECK(nativeSetSky == 1);
+    CHECK(nativeLocalA.BitEquals(Vec3{133.0f, 1.0f, 2.0f}));
+    CHECK(nativeLocalB.BitEquals(Vec3{133.0f * 2.0f + 10.0f + 0.5f, 1.0f, 2.0f}));
+    CHECK(nativeLocalSky.BitEquals(Vec3{133.0f * 0.25f, 3.0f, 4.0f}));
+
+    // Stationary replay frame: repeated writes of identical localPosition keep worldPos cached!
+    nativeSetA = 0; nativeGetWorldA = 0;
+    batch.CacheCleanLocalPos(tGhostA, nativeLocalA);
+    Vec3 wCheck{};
+    CHECK(!batch.TryGetWorldPos(tGhostA, wCheck));
+    batch.CacheCleanWorldPos(tGhostA, toWorldA());
+    for (int i = 0; i < 10; ++i) {
+        CHECK(batch.DeferSetLocalPos(tGhostA, nativeLocalA, elim));
+        CHECK(elim == true);
+        CHECK(batch.TryGetWorldPos(tGhostA, wCheck));
+        CHECK(wCheck.BitEquals(toWorldA()));
+    }
+    CHECK(nativeSetA == 0 && nativeGetWorldA == 0);
+
+    // Mutating ANY other transform invalidates cached worldPos (defensive against parent-child hierarchies)
+    CHECK(batch.DeferSetLocalPos(tSky, Vec3{99.0f, 3.0f, 4.0f}, elim));
+    CHECK(!batch.TryGetWorldPos(tGhostA, wCheck));
+}
+
+void TestMaterialColorCoalesceAndOverflow() {
+    VisualBatch batch;
+    void* matA = reinterpret_cast<void*>(0x5001);
+    void* matB = reinterpret_cast<void*>(0x5002);
+
+    bool elim = false;
+    int elimCount = 0;
+    for (int i = 0; i < 40; ++i) {
+        Color4 cA{static_cast<float>(i) * 0.01f, 0.5f, 0.25f, 1.0f};
+        Color4 cB{1.0f, static_cast<float>(i) * 0.02f, 0.0f, 0.75f};
+        CHECK(batch.DeferSetMatColor(matA, cA, elim));
+        if (elim) ++elimCount;
+        CHECK(batch.DeferSetMatColor(matB, cB, elim));
+        if (elim) ++elimCount;
+    }
+    CHECK(elimCount == 39 * 2);
+
+    struct CRec { void* m; Color4 c; };
+    std::vector<CRec> cOut;
+    batch.Flush(
+        [](void*, const Vec3&, void*) {},
+        [](void*, int32_t, float, void*) {},
+        [](void*, int32_t, uint64_t, void*) {},
+        [&](void* m, const Color4& c, void*) { cOut.push_back({m, c}); });
+
+    CHECK(batch.Empty());
+    CHECK(cOut.size() == 2);
+    CHECK(cOut[0].m == matA && cOut[0].c.BitEquals(Color4{0.39f, 0.5f, 0.25f, 1.0f}));
+    CHECK(cOut[1].m == matB && cOut[1].c.BitEquals(Color4{1.0f, 0.78f, 0.0f, 0.75f}));
+
+    // Overflow beyond kMaxMatColorEntries returns false cleanly
+    for (size_t i = 0; i < VisualBatch::kMaxMatColorEntries; ++i) {
+        void* m = reinterpret_cast<void*>(0x6000 + i * 8);
+        CHECK(batch.DeferSetMatColor(m, Color4{1, 0, 0, 1}, elim));
+        CHECK(!elim);
+    }
+    CHECK(!batch.DeferSetMatColor(reinterpret_cast<void*>(0x9999), Color4{0, 1, 0, 1}, elim));
+    CHECK(!elim);
 }
 
 } // namespace
@@ -151,6 +280,8 @@ int main() {
     TestTransformCoalesceAndReadBack();
     TestMaterialFloatAndTexOffsetCoalesce();
     TestOverflowFallsThroughCleanly();
-    std::printf("ALL 3 visual_batch unit tests PASSED\n");
+    TestSetGhostCursorPosReadAfterWriteCoherency();
+    TestMaterialColorCoalesceAndOverflow();
+    std::printf("ALL 5 visual_batch unit tests PASSED\n");
     return 0;
 }

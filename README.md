@@ -72,7 +72,7 @@ while (this.isRunning) // 字段 +0x28
 
 ---
 
-## 六层修复架构（18 个 Hook，100% 零判定改变）
+## 六层修复架构（20 个 Hook，100% 零判定改变）
 
 ```mermaid
 flowchart LR
@@ -90,7 +90,7 @@ flowchart LR
 ### 为什么 100% 不影响原版判定与成绩合法性？
 - **打歌输入流绝对零篡改**：永不合并、丢弃或改写打歌期间（`CursorMode.Locked`）的任何原始 `MousePosition` 数据包，每一个包的 `StopwatchTime`、`DeltaVector2Value`、方向反转触发的 `FlickWindow.Clear()`、音频时钟同步与逐包 `EvaluateChart()` 均与原版 **bit-for-bit 完全一致**。
 - **Layer 6 仅在销毁旧场景时运行**：`GameScene::OnDestroy()` 只在歌曲结束/退出/重开卸载场景后执行，**绝不触碰当前正在游玩曲目的活跃音频时钟线程**；且后置执行，若未来官方修复了该泄漏，本 Hook 会自动识别并静默无操作。
-- **零硬编码偏移、零混淆符号名、零后台线程**：全部 18 个 Hook、IL2CPP ABI 头尺寸、枚举常量、`InputEvent` / `RingBuffer<T>` 及 `GameScene` 音频追踪器布局均通过未混淆公开符号在运行时动态结构反射；初始化线程完成后立即退出（**0 常驻后台线程**），不修改任何游戏原文件或存档。
+- **零硬编码偏移、零混淆符号名、零后台线程**：全部 20 个 Hook、IL2CPP ABI 头尺寸、枚举常量、`InputEvent` / `RingBuffer<T>` 及 `GameScene` 音频追踪器布局均通过未混淆公开符号在运行时动态结构反射；初始化线程完成后立即退出（**0 常驻后台线程**），不修改任何游戏原文件或存档。
 
 ---
 
@@ -131,11 +131,11 @@ flowchart LR
 启动游戏并游玩一小段后，检查游戏目录下的 `infalsus_perf_fix.log`，看到以下关键行即表示全部 6 层修复与动态反射均已激活：
 
 ```text
-[INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20
+[INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 18 optimization hooks. Init thread exiting (0 background threads).
+[READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
 ```
 
 每结束或重开一局歌曲后，日志中还会确认回收了泄漏线程：`[OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)`，并在 `[STATS 10s]` 中持续统计 `reaped AudioThreads`。
@@ -151,7 +151,7 @@ flowchart LR
 | `cache_display_metrics` | `1` | Layer 3：缓存 `Display.systemWidth/Height`、`Screen.width/height` 与 `Application.platform` |
 | `display_cache_refresh_ms` | `500` | `Display` 缓存定时刷新间隔（ms，窗口缩放时立即刷新） |
 | `coalesce_menu_mouse` | `1` | Layer 4：仅在非锁光标菜单内合并单帧连续 `MousePosition`（打歌永不合并） |
-| `batch_gameplay_visuals` | `1` | Layer 5：打歌期间对单帧内重复触发的光标 `Transform.localPosition` 与 `Material` 属性写入批处理去重 |
+| `batch_gameplay_visuals` | `1` | Layer 5：打歌期间对单帧内重复触发的光标 `Transform`（含 `get_position` 读前局部同步）与 `Material`（`SetFloat` / `SetTextureOffset` / `set_color`）属性写入批处理去重 |
 | `fix_audio_thread_leak` | `1` | Layer 6：修复 `GameScene::OnDestroy()` 泄漏 1000 Hz 音频时钟线程与 FMOD 句柄的官方 Bug |
 | `il2cpp_init_grace_ms` | `300` | IL2CPP 运行时就绪后的启动宽限时间（ms） |
 | `init_timeout_sec` | `60` | 等待 `GameAssembly.dll` 与程序集就绪的最大超时（秒） |

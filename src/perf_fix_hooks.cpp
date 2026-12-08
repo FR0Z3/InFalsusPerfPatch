@@ -86,18 +86,24 @@ struct ReflectionAnchors {
     const char* clsCamera = "Camera";
     const char* mtdScreenPointToRay = "ScreenPointToRay";
 
+    const char* clsUnityObject = "Object";
+    const char* fldCachedPtr = "m_CachedPtr";
+
     const char* clsTransform = "Transform";
+    const char* mtdGetPosition = "get_position";
     const char* mtdGetLocalPosition = "get_localPosition";
     const char* mtdSetLocalPosition = "set_localPosition";
 
     const char* clsMaterial = "Material";
-    const char* mtdSetFloatImpl = "SetFloatImpl";
-    const char* mtdSetTextureOffsetImpl = "SetTextureOffsetImpl";
+    const char* mtdSetFloat = "SetFloat";
+    const char* mtdSetTextureOffset = "SetTextureOffset";
+    const char* mtdSetColor = "set_color";
 };
 
 constexpr ReflectionAnchors kAnchors{};
 constexpr DWORD kPollIntervalMs = 50;
 constexpr DWORD kHookMutexTimeoutMs = 15000;
+constexpr DWORD kOptionalGameImgGraceMs = 2000;
 constexpr uint32_t kMaxReasonableRingCapacity = 1u << 20;
 constexpr int32_t kAudioThreadJoinTimeoutMs = 500;
 
@@ -125,10 +131,12 @@ using FnDisplayGetDim = int32_t (*)(void* self, void* method);
 using FnScreenGetDim = int32_t (*)(void* method);
 using FnApplicationGetPlatform = int32_t (*)(void* method);
 using FnApplicationGetIsFocused = uint8_t (*)(void* method);
+using FnTransformGetPos = mousefix::Vec3* (*)(mousefix::Vec3* retBuf, void* self, void* method);
 using FnTransformGetLocalPos = mousefix::Vec3* (*)(mousefix::Vec3* retBuf, void* self, void* method);
 using FnTransformSetLocalPos = void (*)(void* self, const mousefix::Vec3* value, void* method);
-using FnMaterialSetFloatImpl = void (*)(void* self, int32_t nameId, float value, void* method);
-using FnMaterialSetTexOffsetImpl = void (*)(void* self, int32_t nameId, uint64_t vec2Packed, void* method);
+using FnMaterialSetFloat = void (*)(void* self, int32_t nameId, float value, void* method);
+using FnMaterialSetTexOffset = void (*)(void* self, int32_t nameId, uint64_t vec2Packed, void* method);
+using FnMaterialSetColor = void (*)(void* self, const mousefix::Color4* value, void* method);
 using FnGameSceneOnDestroy = void (*)(void* self, void* method);
 using FnMreSlimSet = void (*)(void* self, void* method);
 using FnThreadJoinMs = uint8_t (*)(void* self, int32_t msTimeout, void* method);
@@ -154,10 +162,12 @@ FnScreenGetDim g_orig_screen_get_width = nullptr;
 FnScreenGetDim g_orig_screen_get_height = nullptr;
 FnApplicationGetPlatform g_orig_app_get_platform = nullptr;
 FnApplicationGetIsFocused g_fn_app_get_is_focused = nullptr;
+FnTransformGetPos g_orig_transform_get_pos = nullptr;
 FnTransformGetLocalPos g_orig_transform_get_local_pos = nullptr;
 FnTransformSetLocalPos g_orig_transform_set_local_pos = nullptr;
-FnMaterialSetFloatImpl g_orig_material_set_float = nullptr;
-FnMaterialSetTexOffsetImpl g_orig_material_set_tex_offset = nullptr;
+FnMaterialSetFloat g_orig_material_set_float = nullptr;
+FnMaterialSetTexOffset g_orig_material_set_tex_offset = nullptr;
+FnMaterialSetColor g_orig_material_set_color = nullptr;
 FnGameSceneOnDestroy g_orig_gamescene_ondestroy = nullptr;
 FnMreSlimSet g_fn_mre_set = nullptr;
 FnThreadJoinMs g_fn_thread_join_ms = nullptr;
@@ -166,6 +176,7 @@ FnThreadJoinMs g_fn_thread_join_ms = nullptr;
 int32_t g_cursor_mode_locked = -1;
 bool g_cursor_mode_locked_valid = false;
 int32_t g_array_header_size = -1;
+int32_t g_unity_obj_cached_ptr_offset = -1;
 int32_t g_ring_buffer_field_offset = -1;
 RingBufferFields g_ring_fields{};
 mousefix::InputEventLayout g_event_layout{};
@@ -183,6 +194,7 @@ thread_local bool g_physics_synced_this_frame = false;
 thread_local mousefix::VisualBatch g_visual_batch{};
 
 // Cached Display / Screen / RuntimePlatform metrics
+std::atomic<void*> g_cached_main_display{nullptr};
 std::atomic<int32_t> g_cached_screen_w{0};
 std::atomic<int32_t> g_cached_screen_h{0};
 std::atomic<int32_t> g_cached_sys_w{0};
@@ -201,6 +213,10 @@ struct FrameProfileSnapshot {
     int64_t refreshQpc = 0;
     int64_t imUpdateQpc = 0;
     int64_t flushQpc = 0;
+    int64_t inputSysQpc = 0;
+    int64_t cursorQpc = 0;
+    uint32_t cursorRealCalls = 0;
+    uint32_t mouseEvents = 0;
     bool locked = false;
     int focused = -1;
 };
@@ -246,6 +262,31 @@ ULONGLONG g_last_stats_log_ms = 0;
 std::atomic<bool> g_minhook_initialized{false};
 std::atomic<bool> g_stop_init{false};
 HANDLE g_init_thread = nullptr;
+
+template <typename Fn>
+class ScopeExit {
+public:
+    explicit ScopeExit(Fn&& fn) : fn_(static_cast<Fn&&>(fn)) {}
+    ~ScopeExit() { fn_(); }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+
+private:
+    Fn fn_;
+};
+
+template <typename Fn>
+ScopeExit<Fn> MakeScopeExit(Fn&& fn) {
+    return ScopeExit<Fn>(static_cast<Fn&&>(fn));
+}
+
+inline bool IsUnityObjectAlive(void* obj) {
+    if (!obj) return false;
+    if (g_unity_obj_cached_ptr_offset < 0) return true;
+    void* nativePtr = nullptr;
+    std::memcpy(&nativePtr, reinterpret_cast<const uint8_t*>(obj) + g_unity_obj_cached_ptr_offset, sizeof(nativePtr));
+    return nativePtr != nullptr;
+}
 
 class ScopedIl2CppThread {
 public:
@@ -320,6 +361,7 @@ void RefreshDisplayAndScreenCache() {
         if (g_orig_display_get_main && g_orig_display_get_sys_width && g_orig_display_get_sys_height) {
             void* mainDisp = g_orig_display_get_main(nullptr);
             if (mainDisp) {
+                g_cached_main_display.store(mainDisp, std::memory_order_relaxed);
                 const int32_t dw = g_orig_display_get_sys_width(mainDisp, nullptr);
                 const int32_t dh = g_orig_display_get_sys_height(mainDisp, nullptr);
                 if (dw > 0 && dh > 0) {
@@ -410,18 +452,23 @@ void FlushGameplayVisualBatch() {
     if (g_visual_batch.Empty()) return;
     g_visual_batch.Flush(
         [](void* tr, const mousefix::Vec3& pos, void* method) {
-            if (g_orig_transform_set_local_pos) {
+            if (g_orig_transform_set_local_pos && IsUnityObjectAlive(tr)) {
                 g_orig_transform_set_local_pos(tr, &pos, method);
             }
         },
         [](void* mat, int32_t nameId, float val, void* method) {
-            if (g_orig_material_set_float) {
+            if (g_orig_material_set_float && IsUnityObjectAlive(mat)) {
                 g_orig_material_set_float(mat, nameId, val, method);
             }
         },
         [](void* mat, int32_t nameId, uint64_t vec2Packed, void* method) {
-            if (g_orig_material_set_tex_offset) {
+            if (g_orig_material_set_tex_offset && IsUnityObjectAlive(mat)) {
                 g_orig_material_set_tex_offset(mat, nameId, vec2Packed, method);
+            }
+        },
+        [](void* mat, const mousefix::Color4& color, void* method) {
+            if (g_orig_material_set_color && IsUnityObjectAlive(mat)) {
+                g_orig_material_set_color(mat, &color, method);
             }
         });
 }
@@ -496,24 +543,19 @@ void Hook_InputManager_Update(void* self, void* method) {
                 if (g_cfg.log_enabled && g_window_hitch_logged < kMaxHitchLogsPerWindow) {
                     ++g_window_hitch_logged;
                     const double imUpdateMs = QpcTicksToMs(g_prev_frame.imUpdateQpc);
-                    const double inputSysMs = QpcTicksToMs(g_frame_input_sys_qpc);
+                    const double inputSysMs = QpcTicksToMs(g_prev_frame.inputSysQpc);
                     const double refreshMs = QpcTicksToMs(g_prev_frame.refreshQpc);
                     const double flushMs = QpcTicksToMs(g_prev_frame.flushQpc);
-                    const double cursorMs = QpcTicksToMs(g_frame_cursor_qpc);
+                    const double cursorMs = QpcTicksToMs(g_prev_frame.cursorQpc);
                     const double outsideMs = QpcTicksToMs(t0 - g_prev_frame.endQpc);
                     PerfFixLog("[HITCH] frame=%.1fms (imUpdate=%.2fms [inputSys=%.2fms], refresh=%.2fms, "
                                "flush=%.2fms, outside=%.1fms, cursor=%.2fms/%u) | pkts=%u, locked=%d, focused=%d",
                                frameMs, imUpdateMs, inputSysMs, refreshMs, flushMs, outsideMs,
-                               cursorMs, g_frame_cursor_real_calls, g_frame_mouse_events,
+                               cursorMs, g_prev_frame.cursorRealCalls, g_prev_frame.mouseEvents,
                                g_prev_frame.locked ? 1 : 0, g_prev_frame.focused);
                 }
             }
         }
-
-        g_frame_input_sys_qpc = 0;
-        g_frame_cursor_qpc = 0;
-        g_frame_cursor_real_calls = 0;
-        g_frame_mouse_events = 0;
 
         if (curFocused >= 0 && curFocused != g_last_is_focused) {
             if (g_last_is_focused >= 0) {
@@ -535,12 +577,29 @@ void Hook_InputManager_Update(void* self, void* method) {
     RefreshDisplayAndScreenCache();
     const int64_t t1 = profileFrame ? QueryQpcNow() : 0;
 
+    void* prevInputManager = g_current_input_manager;
     g_current_input_manager = self;
-    g_physics_synced_this_frame = false;
+    if (g_in_input_update == 0) {
+        g_physics_synced_this_frame = false;
+    }
 
     ++g_in_input_update;
-    g_orig_im_update(self, method);
-    --g_in_input_update;
+    bool completedNormally = false;
+    {
+        auto updateGuard = MakeScopeExit([&]() {
+            --g_in_input_update;
+            if (!completedNormally && g_in_input_update == 0) {
+                // Drop buffered visual writes on abnormal unwind to avoid stale cross-frame state.
+                g_visual_batch.Clear();
+            }
+            if (g_in_input_update == 0) {
+                g_current_input_manager = prevInputManager;
+            }
+        });
+
+        g_orig_im_update(self, method);
+        completedNormally = true;
+    }
 
     const int64_t t2 = profileFrame ? QueryQpcNow() : 0;
 
@@ -556,11 +615,19 @@ void Hook_InputManager_Update(void* self, void* method) {
         g_prev_frame.refreshQpc = t1 - t0;
         g_prev_frame.imUpdateQpc = t2 - t1;
         g_prev_frame.flushQpc = t3 - t2;
+        g_prev_frame.inputSysQpc = g_frame_input_sys_qpc;
+        g_prev_frame.cursorQpc = g_frame_cursor_qpc;
+        g_prev_frame.cursorRealCalls = g_frame_cursor_real_calls;
+        g_prev_frame.mouseEvents = g_frame_mouse_events;
         g_prev_frame.locked = curLocked;
         g_prev_frame.focused = curFocused;
+
+        g_frame_input_sys_qpc = 0;
+        g_frame_cursor_qpc = 0;
+        g_frame_cursor_real_calls = 0;
+        g_frame_mouse_events = 0;
     }
 
-    g_current_input_manager = nullptr;
     MaybeLogPeriodicStats();
 }
 
@@ -604,8 +671,10 @@ void Hook_OnInputSystemEvent(void* self, void* eventPtr, void* device, void* met
     }
 
     ++g_in_input_event;
-    g_orig_on_input_event(self, eventPtr, device, method);
-    --g_in_input_event;
+    {
+        auto eventGuard = MakeScopeExit([]() { --g_in_input_event; });
+        g_orig_on_input_event(self, eventPtr, device, method);
+    }
 
     if (shouldProbeCursors && probeRb) {
         int32_t afterA = 0;
@@ -707,7 +776,9 @@ void Hook_Cursor_set_lockState(int32_t value, void* method) {
 }
 
 int32_t Hook_Display_get_systemWidth(void* self, void* method) {
-    if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+    void* mainDisp = g_cached_main_display.load(std::memory_order_relaxed);
+    const bool isMainDisplay = (mainDisp != nullptr && self == mainDisp);
+    if (g_cfg.enabled && g_cfg.cache_display_metrics && isMainDisplay &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_sys_w.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -716,12 +787,19 @@ int32_t Hook_Display_get_systemWidth(void* self, void* method) {
         }
     }
     const int32_t val = g_orig_display_get_sys_width(self, method);
-    if (val > 0) g_cached_sys_w.store(val, std::memory_order_relaxed);
+    if (val > 0 && (isMainDisplay || mainDisp == nullptr)) {
+        if (mainDisp == nullptr && self != nullptr) {
+            g_cached_main_display.store(self, std::memory_order_relaxed);
+        }
+        g_cached_sys_w.store(val, std::memory_order_relaxed);
+    }
     return val;
 }
 
 int32_t Hook_Display_get_systemHeight(void* self, void* method) {
-    if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+    void* mainDisp = g_cached_main_display.load(std::memory_order_relaxed);
+    const bool isMainDisplay = (mainDisp != nullptr && self == mainDisp);
+    if (g_cfg.enabled && g_cfg.cache_display_metrics && isMainDisplay &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_sys_h.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -730,7 +808,12 @@ int32_t Hook_Display_get_systemHeight(void* self, void* method) {
         }
     }
     const int32_t val = g_orig_display_get_sys_height(self, method);
-    if (val > 0) g_cached_sys_h.store(val, std::memory_order_relaxed);
+    if (val > 0 && (isMainDisplay || mainDisp == nullptr)) {
+        if (mainDisp == nullptr && self != nullptr) {
+            g_cached_main_display.store(self, std::memory_order_relaxed);
+        }
+        g_cached_sys_h.store(val, std::memory_order_relaxed);
+    }
     return val;
 }
 
@@ -776,6 +859,36 @@ int32_t Hook_Application_get_platform(void* method) {
     return val;
 }
 
+mousefix::Vec3* Hook_Transform_get_position(mousefix::Vec3* retBuf, void* self, void* method) {
+    if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self && retBuf) {
+        if (IsGameplayCursorLocked()) {
+            mousefix::Vec3 cached{};
+            if (g_visual_batch.TryGetWorldPos(self, cached)) {
+                *retBuf = cached;
+                g_stat_visual_batched.fetch_add(1, std::memory_order_relaxed);
+                return retBuf;
+            }
+            // Ensure read-after-write coherence (e.g. SetGhostCursorPos calling get_position
+            // immediately after set_localPosition on the same transform) without flushing
+            // unrelated transforms/materials in the batch.
+            g_visual_batch.FlushSingleLocalPos(
+                self,
+                [](void* tr, const mousefix::Vec3& pos, void* mtd) {
+                    if (g_orig_transform_set_local_pos && IsUnityObjectAlive(tr)) {
+                        g_orig_transform_set_local_pos(tr, &pos, mtd);
+                    }
+                });
+            mousefix::Vec3* res = g_orig_transform_get_pos(retBuf, self, method);
+            g_visual_batch.CacheCleanWorldPos(self, *retBuf);
+            return res;
+        }
+        if (!g_visual_batch.Empty()) {
+            FlushGameplayVisualBatch();
+        }
+    }
+    return g_orig_transform_get_pos(retBuf, self, method);
+}
+
 mousefix::Vec3* Hook_Transform_get_localPosition(mousefix::Vec3* retBuf, void* self, void* method) {
     if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self && retBuf) {
         if (IsGameplayCursorLocked()) {
@@ -813,7 +926,7 @@ void Hook_Transform_set_localPosition(void* self, const mousefix::Vec3* value, v
     g_orig_transform_set_local_pos(self, value, method);
 }
 
-void Hook_Material_SetFloatImpl(void* self, int32_t nameId, float value, void* method) {
+void Hook_Material_SetFloat(void* self, int32_t nameId, float value, void* method) {
     if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self) {
         if (IsGameplayCursorLocked()) {
             bool eliminated = false;
@@ -830,7 +943,7 @@ void Hook_Material_SetFloatImpl(void* self, int32_t nameId, float value, void* m
     g_orig_material_set_float(self, nameId, value, method);
 }
 
-void Hook_Material_SetTextureOffsetImpl(void* self, int32_t nameId, uint64_t vec2Packed, void* method) {
+void Hook_Material_SetTextureOffset(void* self, int32_t nameId, uint64_t vec2Packed, void* method) {
     if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self) {
         if (IsGameplayCursorLocked()) {
             bool eliminated = false;
@@ -845,6 +958,23 @@ void Hook_Material_SetTextureOffsetImpl(void* self, int32_t nameId, uint64_t vec
         }
     }
     g_orig_material_set_tex_offset(self, nameId, vec2Packed, method);
+}
+
+void Hook_Material_set_color(void* self, const mousefix::Color4* value, void* method) {
+    if (g_cfg.enabled && g_cfg.batch_gameplay_visuals && g_in_input_update > 0 && self && value) {
+        if (IsGameplayCursorLocked()) {
+            bool eliminated = false;
+            if (g_visual_batch.DeferSetMatColor(self, *value, eliminated, method)) {
+                if (eliminated) {
+                    g_stat_visual_batched.fetch_add(1, std::memory_order_relaxed);
+                }
+                return;
+            }
+        } else if (!g_visual_batch.Empty()) {
+            FlushGameplayVisualBatch();
+        }
+    }
+    g_orig_material_set_color(self, value, method);
 }
 
 void Hook_GameScene_OnDestroy(void* self, void* method) {
@@ -898,13 +1028,23 @@ bool TryCreateHook(const char* label, void* target, void* detour, void** origOut
 }
 
 void DiscoverDynamicLayouts(const Il2CppReflect& il2cpp,
+                            const Il2CppImage* coreImg,
                             const Il2CppImage* gameImg,
                             const Il2CppImage* gameInputImg,
                             const MethodInfo* miGetCursorLockMode) {
     const int32_t objHdr = il2cpp.GetObjectHeaderSize();
     const int32_t arrHdr = il2cpp.GetArrayHeaderSize();
     g_array_header_size = arrHdr;
-    PerfFixLog("[INFO] Reflected IL2CPP ABI: objectHeader=0x%X, arrayHeader=0x%X", objHdr, arrHdr);
+
+    if (coreImg) {
+        Il2CppClass* unityObjClass = il2cpp.FindClass(coreImg, kAnchors.nsUnity, kAnchors.clsUnityObject);
+        const int32_t cachedPtrOff = il2cpp.ResolveFieldOffset(unityObjClass, kAnchors.fldCachedPtr);
+        if (cachedPtrOff >= objHdr) {
+            g_unity_obj_cached_ptr_offset = cachedPtrOff;
+        }
+    }
+    PerfFixLog("[INFO] Reflected IL2CPP ABI: objectHeader=0x%X, arrayHeader=0x%X, unityCachedPtr=0x%X",
+               objHdr, arrHdr, g_unity_obj_cached_ptr_offset);
 
     // 1. Dynamically resolve CursorMode.Locked enum integer from get_CursorLockMode return type
     Il2CppClass* cursorModeClass = il2cpp.GetMethodReturnClass(miGetCursorLockMode);
@@ -1143,21 +1283,25 @@ DWORD WINAPI InitThreadProc(LPVOID) {
     void* fnScreenW = nullptr;
     void* fnScreenH = nullptr;
     void* fnAppGetPlatform = nullptr;
+    void* fnTransformGetPos = nullptr;
     void* fnTransformGetLocalPos = nullptr;
     void* fnTransformSetLocalPos = nullptr;
-    void* fnMatSetFloatImpl = nullptr;
-    void* fnMatSetTexOffsetImpl = nullptr;
+    void* fnMatSetFloat = nullptr;
+    void* fnMatSetTexOffset = nullptr;
+    void* fnMatSetColor = nullptr;
     void* fnGameSceneOnDestroy = nullptr;
 
     {
         ScopedIl2CppThread il2cppThreadGuard(g_il2cpp);
 
-        // 3. Wait for required unobfuscated assemblies
+        // 3. Wait for required unobfuscated assemblies (optional Game.dll gets a short bounded grace)
         const Il2CppImage* gameImg = nullptr;
         const Il2CppImage* gameInputImg = nullptr;
         const Il2CppImage* coreImg = nullptr;
         const Il2CppImage* physicsImg = nullptr;
         const Il2CppImage* inputSysImg = nullptr;
+        const int maxOptionalGameWaitIters = static_cast<int>(kOptionalGameImgGraceMs / kPollIntervalMs);
+        int requiredReadyIters = 0;
         for (int i = 0; i < maxWaitIterations; ++i) {
             if (g_stop_init.load(std::memory_order_acquire)) return 0;
             gameImg = g_il2cpp.FindImage(kAnchors.imgGame);
@@ -1165,7 +1309,12 @@ DWORD WINAPI InitThreadProc(LPVOID) {
             coreImg = g_il2cpp.FindImage(kAnchors.imgCore);
             physicsImg = g_il2cpp.FindImage(kAnchors.imgPhysics);
             inputSysImg = g_il2cpp.FindImage(kAnchors.imgInputSystem);
-            if (gameImg && gameInputImg && coreImg && physicsImg && inputSysImg) break;
+            if (gameInputImg && coreImg && physicsImg && inputSysImg) {
+                if (gameImg || requiredReadyIters >= maxOptionalGameWaitIters) {
+                    break;
+                }
+                ++requiredReadyIters;
+            }
             if (!SleepInterruptible(kPollIntervalMs)) return 0;
         }
         if (!gameInputImg || !coreImg || !physicsImg || !inputSysImg) {
@@ -1217,21 +1366,25 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         fnCameraScreenToRay = g_il2cpp.ResolveMethodPointer(
             coreImg, kAnchors.nsUnity, kAnchors.clsCamera, kAnchors.mtdScreenPointToRay, 1);
 
+        fnTransformGetPos = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsTransform, kAnchors.mtdGetPosition, 0);
         fnTransformGetLocalPos = g_il2cpp.ResolveMethodPointer(
             coreImg, kAnchors.nsUnity, kAnchors.clsTransform, kAnchors.mtdGetLocalPosition, 0);
         fnTransformSetLocalPos = g_il2cpp.ResolveMethodPointer(
             coreImg, kAnchors.nsUnity, kAnchors.clsTransform, kAnchors.mtdSetLocalPosition, 1);
-        fnMatSetFloatImpl = g_il2cpp.ResolveMethodPointer(
-            coreImg, kAnchors.nsUnity, kAnchors.clsMaterial, kAnchors.mtdSetFloatImpl, 2);
-        fnMatSetTexOffsetImpl = g_il2cpp.ResolveMethodPointer(
-            coreImg, kAnchors.nsUnity, kAnchors.clsMaterial, kAnchors.mtdSetTextureOffsetImpl, 2);
+        fnMatSetFloat = g_il2cpp.ResolveMethodByFirstParamType(
+            coreImg, kAnchors.nsUnity, kAnchors.clsMaterial, kAnchors.mtdSetFloat, 2, kAnchors.typeInt32);
+        fnMatSetTexOffset = g_il2cpp.ResolveMethodByFirstParamType(
+            coreImg, kAnchors.nsUnity, kAnchors.clsMaterial, kAnchors.mtdSetTextureOffset, 2, kAnchors.typeInt32);
+        fnMatSetColor = g_il2cpp.ResolveMethodPointer(
+            coreImg, kAnchors.nsUnity, kAnchors.clsMaterial, kAnchors.mtdSetColor, 1);
 
         if (gameImg) {
             fnGameSceneOnDestroy = g_il2cpp.ResolveMethodPointer(
                 gameImg, kAnchors.nsGameScenes, kAnchors.clsGameScene, kAnchors.mtdOnDestroy, 0);
         }
 
-        DiscoverDynamicLayouts(g_il2cpp, gameImg, gameInputImg, miGetCursorLockMode);
+        DiscoverDynamicLayouts(g_il2cpp, coreImg, gameImg, gameInputImg, miGetCursorLockMode);
     }
 
     if (g_stop_init.load(std::memory_order_acquire)) {
@@ -1327,18 +1480,24 @@ DWORD WINAPI InitThreadProc(LPVOID) {
     }
 
     if (g_cfg.batch_gameplay_visuals) {
+        if (TryCreateHook("Transform.get_position", fnTransformGetPos,
+                          reinterpret_cast<void*>(&Hook_Transform_get_position),
+                          reinterpret_cast<void**>(&g_orig_transform_get_pos))) ++installed;
         if (TryCreateHook("Transform.get_localPosition", fnTransformGetLocalPos,
                           reinterpret_cast<void*>(&Hook_Transform_get_localPosition),
                           reinterpret_cast<void**>(&g_orig_transform_get_local_pos))) ++installed;
         if (TryCreateHook("Transform.set_localPosition", fnTransformSetLocalPos,
                           reinterpret_cast<void*>(&Hook_Transform_set_localPosition),
                           reinterpret_cast<void**>(&g_orig_transform_set_local_pos))) ++installed;
-        if (TryCreateHook("Material.SetFloatImpl", fnMatSetFloatImpl,
-                          reinterpret_cast<void*>(&Hook_Material_SetFloatImpl),
+        if (TryCreateHook("Material.SetFloat(int,float)", fnMatSetFloat,
+                          reinterpret_cast<void*>(&Hook_Material_SetFloat),
                           reinterpret_cast<void**>(&g_orig_material_set_float))) ++installed;
-        if (TryCreateHook("Material.SetTextureOffsetImpl", fnMatSetTexOffsetImpl,
-                          reinterpret_cast<void*>(&Hook_Material_SetTextureOffsetImpl),
+        if (TryCreateHook("Material.SetTextureOffset(int,Vector2)", fnMatSetTexOffset,
+                          reinterpret_cast<void*>(&Hook_Material_SetTextureOffset),
                           reinterpret_cast<void**>(&g_orig_material_set_tex_offset))) ++installed;
+        if (TryCreateHook("Material.set_color", fnMatSetColor,
+                          reinterpret_cast<void*>(&Hook_Material_set_color),
+                          reinterpret_cast<void**>(&g_orig_material_set_color))) ++installed;
     }
 
     if (g_cfg.fix_audio_thread_leak && g_audio_tracker_ready && fnGameSceneOnDestroy) {

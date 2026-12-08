@@ -76,8 +76,8 @@ CROSSOVER_WINE="$(detect_crossover_wine)"
 auto_detect_game
 
 DLL_SRC="$ROOT_DIR/build/winhttp.dll"
-if [[ ! -f "$DLL_SRC" && -f "$ROOT_DIR/dist/InFalsusPerfFix/winhttp.dll" ]]; then
-    DLL_SRC="$ROOT_DIR/dist/InFalsusPerfFix/winhttp.dll"
+if [[ ! -f "$DLL_SRC" && -f "$ROOT_DIR/dist/InFalsusPerfPatch/winhttp.dll" ]]; then
+    DLL_SRC="$ROOT_DIR/dist/InFalsusPerfPatch/winhttp.dll"
 fi
 INI_SRC="$ROOT_DIR/config/infalsus_perf_fix.ini"
 DLL_DST="$GAME_DIR/winhttp.dll"

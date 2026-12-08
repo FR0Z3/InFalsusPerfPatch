@@ -49,18 +49,33 @@ void EnsureRealWinHttpLoaded() {
     });
 }
 
-// Pure in-memory check safe inside DllMain: skip UnityCrashHandler helper processes;
-// full Unity IL2CPP host verification (GameAssembly.dll presence / optional target_process)
-// runs cleanly in the init thread.
+// Pure stack-only check safe inside DllMain (zero heap allocation): skip UnityCrashHandler
+// helper processes; full Unity IL2CPP host verification (GameAssembly.dll presence /
+// optional target_process) runs cleanly in the init thread.
 bool ShouldStartInitThread() {
     wchar_t buf[MAX_PATH * 4]{};
     DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0) return false;
-    std::wstring path(buf, len);
-    size_t sep = path.find_last_of(L"\\/");
-    std::wstring exeName = (sep == std::wstring::npos) ? path : path.substr(sep + 1);
-    for (auto& ch : exeName) ch = static_cast<wchar_t>(std::towlower(ch));
-    return exeName.find(L"unitycrashhandler") == std::wstring::npos;
+    if (len == 0 || len >= static_cast<DWORD>(std::size(buf))) return false;
+    buf[len] = L'\0';
+
+    const wchar_t* exeName = buf;
+    for (DWORD i = 0; i < len; ++i) {
+        if (buf[i] == L'\\' || buf[i] == L'/') {
+            exeName = buf + i + 1;
+        }
+    }
+
+    constexpr wchar_t kNeedle[] = L"unitycrashhandler";
+    constexpr size_t kNeedleLen = (sizeof(kNeedle) / sizeof(kNeedle[0])) - 1;
+    for (const wchar_t* p = exeName; *p; ++p) {
+        size_t i = 0;
+        while (i < kNeedleLen && p[i] &&
+               static_cast<wchar_t>(std::towlower(p[i])) == kNeedle[i]) {
+            ++i;
+        }
+        if (i == kNeedleLen) return false;
+    }
+    return true;
 }
 
 } // namespace

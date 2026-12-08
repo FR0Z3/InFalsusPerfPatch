@@ -34,7 +34,7 @@ Disassembly of `Game.Input.dll`, `Game.dll`, and `Game.Audio.dll` inside `GameAs
 
 ---
 
-## 6-Layer Fix Architecture (18 Hooks, 100% Judgment-Preserving)
+## 6-Layer Fix Architecture (20 Hooks, 100% Judgment-Preserving)
 
 ```mermaid
 flowchart LR
@@ -52,13 +52,13 @@ flowchart LR
 ### Guaranteed 100% Vanilla Gameplay Judgment
 - **Zero Alteration to Gameplay Input**: Gameplay `MousePosition` packets (`CursorMode.Locked`) are **never coalesced, dropped, delayed, or modified** — every raw packet, exact `StopwatchTime`, `DeltaVector2Value`, Flick direction reversal (`FlickWindow.Clear()`), and `EvaluateChart()` tick executes identically to vanilla.
 - **Layer 6 Only Runs on Scene Teardown**: Runs *after* vanilla `GameScene::OnDestroy()` when leaving or reloading a song — never touches the active song's audio clock thread, and automatically becomes a no-op if a future official patch fixes the leak itself.
-- **Zero Hardcoded Offsets / Zero Obfuscated Symbols / Zero Background Threads**: All 18 hooks and runtime struct/field/enum layouts are discovered dynamically via public IL2CPP reflection; the init thread exits immediately after attaching hooks.
+- **Zero Hardcoded Offsets / Zero Obfuscated Symbols / Zero Background Threads**: All 20 hooks and runtime struct/field/enum layouts are discovered dynamically via public IL2CPP reflection; the init thread exits immediately after attaching hooks.
 
 ---
 
 ## Installation
 
-Grab `winhttp.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfFix.zip` (or `dist/InFalsusPerfFix/`):
+Grab `winhttp.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfPatch.zip` (or `dist/InFalsusPerfPatch/`):
 
 ### Windows (Drop-In)
 1. Steam → right-click **In Falsus** → **Manage** → **Browse local files**.
@@ -91,11 +91,11 @@ Grab `winhttp.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfFix.zip` (
 After launching the game, confirm `infalsus_perf_fix.log` contains:
 
 ```text
-[INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20
+[INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 18 optimization hooks. Init thread exiting (0 background threads).
+[READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
 ```
 
 ### `infalsus_perf_fix.ini` Settings
@@ -109,7 +109,7 @@ After launching the game, confirm `infalsus_perf_fix.log` contains:
 | `cache_display_metrics` | `1` | Layer 3: cache `Display.systemWidth/Height`, `Screen.width/height`, and `Application.platform` |
 | `display_cache_refresh_ms` | `500` | Periodic `Display` cache refresh interval in ms (always refreshes immediately on resize) |
 | `coalesce_menu_mouse` | `1` | Layer 4: coalesce consecutive `MousePosition` events per frame in unlocked menus only (gameplay never coalesced) |
-| `batch_gameplay_visuals` | `1` | Layer 5: batch/deduplicate redundant per-packet cursor `Transform.localPosition` and `Material` property writes during gameplay |
+| `batch_gameplay_visuals` | `1` | Layer 5: batch/deduplicate redundant per-packet cursor `Transform` (with read-after-write `get_position` coherence) and `Material` (`SetFloat` / `SetTextureOffset` / `set_color`) writes during gameplay |
 | `fix_audio_thread_leak` | `1` | Layer 6: stop leaked 1000 Hz audio clock thread & dispose FMOD handle in `GameScene::OnDestroy()` |
 | `il2cpp_init_grace_ms` | `300` | Grace delay (ms) after IL2CPP runtime signals ready |
 | `init_timeout_sec` | `60` | Startup timeout (seconds) waiting for `GameAssembly.dll` and assemblies |

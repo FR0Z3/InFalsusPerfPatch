@@ -18,10 +18,27 @@ struct Vec3 {
 };
 static_assert(sizeof(Vec3) == 12, "UnityEngine.Vector3 must be 12 bytes");
 
+// Exact 16-byte layout of UnityEngine.Color
+struct Color4 {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+    float a = 0.0f;
+
+    bool BitEquals(const Color4& other) const {
+        return std::memcmp(this, &other, sizeof(Color4)) == 0;
+    }
+};
+static_assert(sizeof(Color4) == 16, "UnityEngine.Color must be 16 bytes");
+
 // Fixed-capacity, zero-allocation per-frame visual setter coalescer.
 // Buffers redundant Transform.localPosition and Material shader property writes
 // triggered on every raw mouse packet inside InputManager.Update() during locked-cursor
 // gameplay, then flushes the final value for each target object once before rendering.
+//
+// Read-after-write coherence: if gameplay reads Transform.position on a dirty Transform
+// (e.g. SetGhostCursorPos), FlushSingleLocalPos flushes just that Transform beforehand
+// while keeping all other Transforms/Materials batched.
 //
 // Zero effect on gameplay judgment: never modifies input events, timestamps, or game state.
 class VisualBatch {
@@ -29,12 +46,15 @@ public:
     static constexpr size_t kMaxTransformEntries = 16;
     static constexpr size_t kMaxMatFloatEntries = 32;
     static constexpr size_t kMaxMatTexOffsetEntries = 16;
+    static constexpr size_t kMaxMatColorEntries = 16;
 
     struct TransformEntry {
         void* transform = nullptr;
         Vec3 pos{};
+        Vec3 worldPos{};
         void* method = nullptr;
         bool dirty = false;
+        bool hasWorldPos = false;
     };
 
     struct MatFloatEntry {
@@ -51,14 +71,22 @@ public:
         void* method = nullptr;
     };
 
+    struct MatColorEntry {
+        void* material = nullptr;
+        Color4 color{};
+        void* method = nullptr;
+    };
+
     bool Empty() const {
-        return transformCount_ == 0 && matFloatCount_ == 0 && matTexOffsetCount_ == 0;
+        return transformCount_ == 0 && matFloatCount_ == 0 &&
+               matTexOffsetCount_ == 0 && matColorCount_ == 0;
     }
 
     void Clear() {
         transformCount_ = 0;
         matFloatCount_ = 0;
         matTexOffsetCount_ = 0;
+        matColorCount_ = 0;
     }
 
     // Lookup cached localPosition (avoids redundant native Transform::get_localPosition icall).
@@ -68,6 +96,22 @@ public:
             if (transforms_[i].transform == transform) {
                 outPos = transforms_[i].pos;
                 return true;
+            }
+        }
+        return false;
+    }
+
+    // Lookup cached clean world position (valid only when transform is not dirty and no
+    // transform in the batch was mutated since the world position was sampled).
+    bool TryGetWorldPos(void* transform, Vec3& outWorldPos) const {
+        if (!transform) return false;
+        for (size_t i = 0; i < transformCount_; ++i) {
+            if (transforms_[i].transform == transform) {
+                if (!transforms_[i].dirty && transforms_[i].hasWorldPos) {
+                    outWorldPos = transforms_[i].worldPos;
+                    return true;
+                }
+                return false;
             }
         }
         return false;
@@ -85,8 +129,46 @@ public:
             }
         }
         if (transformCount_ < kMaxTransformEntries) {
-            transforms_[transformCount_++] = TransformEntry{transform, pos, nullptr, false};
+            transforms_[transformCount_++] = TransformEntry{transform, pos, Vec3{}, nullptr, false, false};
         }
+    }
+
+    // Cache a freshly read clean world position from Unity (only when not dirty).
+    void CacheCleanWorldPos(void* transform, const Vec3& worldPos) {
+        if (!transform) return;
+        for (size_t i = 0; i < transformCount_; ++i) {
+            if (transforms_[i].transform == transform) {
+                if (!transforms_[i].dirty) {
+                    transforms_[i].worldPos = worldPos;
+                    transforms_[i].hasWorldPos = true;
+                }
+                return;
+            }
+        }
+        // Only attach worldPos to an already-tracked transform entry so we never
+        // fabricate a fake localPos (0,0,0) for an untracked transform.
+    }
+
+    // Flush a single dirty transform's deferred localPosition before a world-space read
+    // (e.g. Transform::get_position). Keeps the clean localPosition cached and leaves
+    // all other transforms/materials batched.
+    template <typename FnSetPos>
+    bool FlushSingleLocalPos(void* transform, FnSetPos&& onSetPos) {
+        if (!transform) return false;
+        for (size_t i = 0; i < transformCount_; ++i) {
+            if (transforms_[i].transform == transform) {
+                if (!transforms_[i].dirty) {
+                    return false;
+                }
+                const Vec3 pos = transforms_[i].pos;
+                void* method = transforms_[i].method;
+                transforms_[i].dirty = false;
+                transforms_[i].hasWorldPos = false;
+                onSetPos(transform, pos, method);
+                return true;
+            }
+        }
+        return false;
     }
 
     // Defer a Transform::set_localPosition call.
@@ -106,6 +188,7 @@ public:
                 if (transforms_[i].dirty) {
                     eliminated = true;
                 }
+                InvalidateAllWorldPos();
                 transforms_[i].pos = pos;
                 transforms_[i].method = method;
                 transforms_[i].dirty = true;
@@ -113,13 +196,15 @@ public:
             }
         }
         if (transformCount_ < kMaxTransformEntries) {
-            transforms_[transformCount_++] = TransformEntry{transform, pos, method, true};
+            InvalidateAllWorldPos();
+            transforms_[transformCount_++] = TransformEntry{transform, pos, Vec3{}, method, true, false};
             return true;
         }
+        InvalidateAllWorldPos();
         return false;
     }
 
-    // Defer a Material::SetFloatImpl(material, nameId, value) call.
+    // Defer a Material::SetFloat(int nameId, float value) call.
     bool DeferSetMatFloat(void* material, int32_t nameId, float value, bool& eliminated, void* method = nullptr) {
         eliminated = false;
         if (!material) return false;
@@ -138,7 +223,7 @@ public:
         return false;
     }
 
-    // Defer a Material::SetTextureOffsetImpl(material, nameId, vec2Packed) call.
+    // Defer a Material::SetTextureOffset(int nameId, Vector2 value) call.
     bool DeferSetMatTexOffset(void* material, int32_t nameId, uint64_t vec2Packed, bool& eliminated, void* method = nullptr) {
         eliminated = false;
         if (!material) return false;
@@ -157,9 +242,31 @@ public:
         return false;
     }
 
+    // Defer a Material::set_color(Color value) call.
+    bool DeferSetMatColor(void* material, const Color4& color, bool& eliminated, void* method = nullptr) {
+        eliminated = false;
+        if (!material) return false;
+        for (size_t i = 0; i < matColorCount_; ++i) {
+            if (matColors_[i].material == material) {
+                matColors_[i].color = color;
+                matColors_[i].method = method;
+                eliminated = true;
+                return true;
+            }
+        }
+        if (matColorCount_ < kMaxMatColorEntries) {
+            matColors_[matColorCount_++] = MatColorEntry{material, color, method};
+            return true;
+        }
+        return false;
+    }
+
     // Flush all dirty/deferred entries once, resetting internal state before invoking callbacks.
-    template <typename FnSetPos, typename FnSetFloat, typename FnSetTexOffset>
-    void Flush(FnSetPos&& onSetPos, FnSetFloat&& onSetFloat, FnSetTexOffset&& onSetTexOffset) {
+    template <typename FnSetPos, typename FnSetFloat, typename FnSetTexOffset, typename FnSetColor>
+    void Flush(FnSetPos&& onSetPos,
+               FnSetFloat&& onSetFloat,
+               FnSetTexOffset&& onSetTexOffset,
+               FnSetColor&& onSetColor) {
         if (Empty()) return;
         const VisualBatch snapshot = *this;
         Clear();
@@ -183,9 +290,20 @@ public:
                            snapshot.matTexOffsets_[i].vec2Packed,
                            snapshot.matTexOffsets_[i].method);
         }
+        for (size_t i = 0; i < snapshot.matColorCount_; ++i) {
+            onSetColor(snapshot.matColors_[i].material,
+                       snapshot.matColors_[i].color,
+                       snapshot.matColors_[i].method);
+        }
     }
 
 private:
+    void InvalidateAllWorldPos() {
+        for (size_t i = 0; i < transformCount_; ++i) {
+            transforms_[i].hasWorldPos = false;
+        }
+    }
+
     TransformEntry transforms_[kMaxTransformEntries]{};
     size_t transformCount_ = 0;
 
@@ -194,6 +312,9 @@ private:
 
     MatTexOffsetEntry matTexOffsets_[kMaxMatTexOffsetEntries]{};
     size_t matTexOffsetCount_ = 0;
+
+    MatColorEntry matColors_[kMaxMatColorEntries]{};
+    size_t matColorCount_ = 0;
 };
 
 } // namespace mousefix
