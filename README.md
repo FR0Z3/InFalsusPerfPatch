@@ -48,8 +48,9 @@
 - 每个原始 `MousePosition` 数据包都会执行 `Physics.SyncTransforms()` + **3 次** `Camera.ScreenPointToRay()` + `Physics.RaycastNonAlloc()`——即便正在打歌锁光标（`CursorMode.Locked`）、屏幕没有 3D UI 按钮、且 `Gameplay.OnMouseMove` 完全不读取射线结果。
 - 8000 Hz 鼠标在 60 FPS 下单帧积压 ~133 个包 → 单帧串行跑 **133 次全场景 PhysX 同步 + 399 次射线构造 + 133 次物理射线检测**，迅速引发帧率下降循环。
 
-### 缺陷三：高频输入回调内重复查询显示器分辨率与运行平台
+### 缺陷三：高频输入回调内重复查询显示器分辨率与运行平台（含死代码 macOS 滚轮反转）
 位于 `InputManager.OnInputSystemEvent()`（`RVA 0x4d65c0 .. 0x4d72d5`）：函数内包含 12 处跨托管/原生边界查询（`Display.main` ×4、`systemWidth/Height` ×4、`Screen.width/height` ×2、以及进程生命周期恒定不变的 `Application.platform` ×2），8000 Hz 下可达 **48,000+ 次/秒**。
+- 反汇编 `0x4d6e4e..0x4d6ecc` 进一步证实，这两次 `Application.platform` 查询意在检测 `OSXEditor (0)` / `OSXPlayer (1)` 以反转 macOS 滚轮方向，但未先判 `scroll.y != 0` 且未用编译期宏（本作仅发 Windows 版，所有玩家命中率恒为 `0%`、每次必走完两次查询）；更讽刺的是，即便在开发者自己的 macOS 编辑器命中 `true` 并取负存入 `xmm9`，最终入队写回的仍是未取负的原版 `xmm6`（`scroll.y`），整段逻辑为 100% 空气死代码。
 
 ### 缺陷四：菜单界面环形队列不做鼠标移动合包
 菜单内每帧堆积的所有原始 `MousePosition`（`RingBuffer<InputEvent>(512)`，单元素 48 字节）逐条派发给 `UIManager`，反复重算 UI 悬停状态。

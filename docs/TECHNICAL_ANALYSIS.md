@@ -209,8 +209,8 @@ if (scrollY != 0f)
 ```
 
 1. **未先判 `scroll.y != 0f`**：即使纯移动鼠标没有滚动滚轮，每个鼠标包仍会进入该分支；
-2. **未用编译期宏**（`#if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX`），且 Windows 客户端（`WindowsPlayer == 2`）无法被 `||` 短路，导致每次必调两遍 `Application::get_platform()`；
-3. **入队传错变量**：取反结果 `xmm9` 仅参与了与 `0.0f` 的比较，真正入队的是未取反的 `xmm6`（`scroll.y`），使整段平台判断与取反逻辑成为 100% 无效的死代码。
+2. **未用编译期宏**（`#if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX`），且本作仅发售 Windows 版（无论原生 Windows、Proton 还是 macOS CrossOver/虚拟机，运行时均返回 `WindowsPlayer == 2`），导致所有玩家命中率恒为 `0%`、每次都无法短路并必调两遍 `Application::get_platform()`——该 `true` 分支在现实中仅能在开发者的 macOS Unity 编辑器（`OSXEditor == 0`）中被触达；
+3. **入队传错变量**：即便真在 `OSXEditor` 命中 `true`，取反结果 `xmm9` 也仅参与了与 `0.0f` 的比较，真正入队的是未取反的 `xmm6`（`scroll.y`），使整段平台判断与取反逻辑连在开发者本机上都是 100% 无效的死代码。
 
 #### 建议官方修复
 

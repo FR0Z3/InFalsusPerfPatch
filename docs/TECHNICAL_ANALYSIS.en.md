@@ -206,7 +206,7 @@ if (scrollY != 0f)
 }
 ```
 
-Because `scroll.y != 0f` is not checked first, `#if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX` is not used, Windows (`WindowsPlayer == 2`) never short-circuits the `||`, and the enqueued event writes the original `xmm6` (`scroll.y`) instead of the negated `xmm9`, both per-packet `Application.platform` queries and the sign flip are **100% dead work** on Windows and macOS alike.
+Because `scroll.y != 0f` is not checked first, `#if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX` is not used, and *In Falsus* ships exclusively as a Windows binary (so every end user — whether on native Windows, Linux/Proton, or macOS CrossOver/VMs — always evaluates `WindowsPlayer == 2` and fails to short-circuit `||`), the `true` branch has a **0% hit rate for players** and is only reachable inside the developers' own macOS Unity Editor (`OSXEditor == 0`). Worse still, because the enqueued event writes the original un-negated `xmm6` (`scroll.y`) instead of `xmm9`, the sign flip has **zero effect even on the developers' own Macs**, making the entire check 100% dead work.
 
 ---
 
