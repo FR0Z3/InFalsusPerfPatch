@@ -157,9 +157,64 @@ if (visible || lockState != CursorLockMode.Locked)
 
 在实机 10 秒游玩统计中（见第三节实测日志），仅这几个查询就被触发了 **13,450 次 `Display/Screen` + 2,578 次 `Application.platform`**（8000 Hz 下可达 **48,000+ 次/秒**）。
 
+#### 为什么每包要查两次 `Application.platform`？（附：实锤死代码 macOS 滚轮反转 Bug）
+
+反汇编 `0x4d6e25..0x4d6f12` 可以看到，这两次 `Application::get_platform` 位于所有鼠标事件都会经过的滚轮读取路径末尾——代码原本打算在 macOS 上反转自然滚轮方向，却同时踩了三个坑：
+
+```asm
+; 读取 Mouse.scroll 并归一化 (0x1821f4510 = Vector2::get_normalized)，将 scroll.y 拆到 xmm6
+1804d6e31: 66 4c 0f 6e d0          movq   xmm10, rax
+1804d6e3d: 41 0f 28 f2             movaps xmm6, xmm10
+1804d6e41: 0f c6 f6 55             shufps xmm6, xmm6, 0x55              ; xmm6 = scroll.y
+
+; 第 1 次查平台: RuntimePlatform.OSXEditor == 0
+1804d6e4e: e8 1d 1f ca 01          call   0x182178d70                   ; Application::get_platform()
+1804d6e53: 85 c0                   test   eax, eax                      ; 字节: 85 c0 74 25
+1804d6e55: 74 25                   je     0x1804d6e7c                   ; if (platform == OSXEditor) -> 取反
+
+; 第 2 次查平台: RuntimePlatform.OSXPlayer == 1（WindowsPlayer == 2 永远走完两次查询）
+1804d6e72: e8 f9 1e ca 01          call   0x182178d70                   ; Application::get_platform()
+1804d6e77: 83 f8 01                cmp    eax, 0x1                      ; 字节: 83 f8 01 75 0c
+1804d6e7a: 75 0c                   jne    0x1804d6e88
+
+; macOS 分支：将 scroll.y 取负存入 xmm9 (.rdata 0x2608470 = 0x80000000 符号位掩码)
+1804d6e7c: 44 0f 28 ce             movaps xmm9, xmm6
+1804d6e80: 44 0f 57 0d e8 15 13 02 xorps  xmm9, XMMWORD PTR [0x182608470] ; xmm9 = -scroll.y
+
+; 用取负后的 xmm9 与 0.0f (.rdata 0x26093c0) 比较（-y != 0 与 y != 0 数学等价）
+1804d6e88: 44 0f 2e 0d 30 25 13 02 ucomiss xmm9, DWORD PTR [0x1826093c0]
+1804d6e92: 74 51                   je     0x1804d6ee5                   ; == 0 则直接跳转退栈
+
+; 不为 0 时写入 RingBuffer (MouseScroll, type = 5)
+1804d6ec6: f3 44 0f 11 53 18       movss  DWORD PTR [rbx+0x18], xmm10   ; event.x = scroll.x
+1804d6ecc: f3 0f 11 73 1c          movss  DWORD PTR [rbx+0x1c], xmm6    ; [BUG] 写入的是未取负的 xmm6，而非 xmm9！
+1804d6ed1: c7 43 10 05 00 00 00    mov    DWORD PTR [rbx+0x10], 0x5     ; event.type = 5 (MouseScroll)
+...
+; 函数尾声直接恢复被调用者保存的 xmm9，计算出的 -scroll.y 从头到尾未被写入任何地方
+1804d6f12: 44 0f 28 8c 24 30 01 00 00 movaps xmm9, XMMWORD PTR [rsp+0x130]
+```
+
+还原为等价 C#：
+
+```csharp
+Vector2 scroll = mouse.scroll.ReadValueFromEvent(eventPtr).normalized;
+float scrollY = (Application.platform == RuntimePlatform.OSXEditor ||
+                 Application.platform == RuntimePlatform.OSXPlayer)
+                ? -scroll.y
+                : scroll.y;
+if (scrollY != 0f)
+{
+    EnqueueScroll(scroll.x, scroll.y); // BUG: 传入了原始 scroll.y，未传入取负后的 scrollY
+}
+```
+
+1. **未先判 `scroll.y != 0f`**：即使纯移动鼠标没有滚动滚轮，每个鼠标包仍会进入该分支；
+2. **未用编译期宏**（`#if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX`），且 Windows 客户端（`WindowsPlayer == 2`）无法被 `||` 短路，导致每次必调两遍 `Application::get_platform()`；
+3. **入队传错变量**：取反结果 `xmm9` 仅参与了与 `0.0f` 的比较，真正入队的是未取反的 `xmm6`（`scroll.y`），使整段平台判断与取反逻辑成为 100% 无效的死代码。
+
 #### 建议官方修复
 
-在 `Awake()` / `Start()` 缓存 `Application.platform`，并在窗口分辨率变化或每帧首部缓存一次 `Screen` / `Display` 尺寸，而非在 `OnInputSystemEvent` 内逐包查询。
+使用 `#if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX` 替换运行期平台检查（并修正入队参数为取反后的 `scrollY`，且先判断 `scroll.y != 0f`）；同时在窗口分辨率变化或每帧首部缓存 `Screen` / `Display` 尺寸，避免在 `OnInputSystemEvent` 内逐包查询。
 
 ---
 

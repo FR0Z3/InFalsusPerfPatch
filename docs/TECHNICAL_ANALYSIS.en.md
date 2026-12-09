@@ -155,6 +155,59 @@ Static scan confirms **12** native boundary queries inside the raw OS input call
 
 At 8000 Hz this produces **48,000+ redundant native boundary calls/sec**; live 10-second gameplay logs measure **13,450 Display/Screen** and **2,578 Platform** calls per 10 seconds even at moderate movement rates.
 
+#### Why `Application.platform` Is Queried Twice per Packet (Dead macOS Scroll-Inversion Logic)
+
+Disassembling `0x4d6e25..0x4d6f12` reveals that both `Application::get_platform` calls sit in the scroll-reading tail executed on every mouse event, intended to invert macOS natural scrolling — but broken in three ways at once:
+
+```asm
+; Read normalized Mouse.scroll (0x1821f4510 = Vector2::get_normalized), extract scroll.y into xmm6
+1804d6e31: 66 4c 0f 6e d0          movq   xmm10, rax
+1804d6e3d: 41 0f 28 f2             movaps xmm6, xmm10
+1804d6e41: 0f c6 f6 55             shufps xmm6, xmm6, 0x55              ; xmm6 = scroll.y
+
+; Check #1: RuntimePlatform.OSXEditor == 0
+1804d6e4e: e8 1d 1f ca 01          call   0x182178d70                   ; Application::get_platform()
+1804d6e53: 85 c0                   test   eax, eax                      ; bytes: 85 c0 74 25
+1804d6e55: 74 25                   je     0x1804d6e7c
+
+; Check #2: RuntimePlatform.OSXPlayer == 1 (WindowsPlayer == 2 always evaluates both)
+1804d6e72: e8 f9 1e ca 01          call   0x182178d70                   ; Application::get_platform()
+1804d6e77: 83 f8 01                cmp    eax, 0x1                      ; bytes: 83 f8 01 75 0c
+1804d6e7a: 75 0c                   jne    0x1804d6e88
+
+; macOS branch: flip sign bit of scroll.y into xmm9 (.rdata 0x2608470 = 0x80000000)
+1804d6e7c: 44 0f 28 ce             movaps xmm9, xmm6
+1804d6e80: 44 0f 57 0d e8 15 13 02 xorps  xmm9, XMMWORD PTR [0x182608470] ; xmm9 = -scroll.y
+
+; Only compares xmm9 against 0.0f (.rdata 0x26093c0) — identical to comparing scroll.y != 0.0f
+1804d6e88: 44 0f 2e 0d 30 25 13 02 ucomiss xmm9, DWORD PTR [0x1826093c0]
+1804d6e92: 74 51                   je     0x1804d6ee5
+
+; Enqueue MouseScroll (type = 5): writes ORIGINAL un-negated xmm6 instead of xmm9!
+1804d6ec6: f3 44 0f 11 53 18       movss  DWORD PTR [rbx+0x18], xmm10   ; event.x = scroll.x
+1804d6ecc: f3 0f 11 73 1c          movss  DWORD PTR [rbx+0x1c], xmm6    ; [BUG] stores xmm6, NOT xmm9
+1804d6ed1: c7 43 10 05 00 00 00    mov    DWORD PTR [rbx+0x10], 0x5
+...
+; Epilogue restores xmm9 without ever reading the negated value again
+1804d6f12: 44 0f 28 8c 24 30 01 00 00 movaps xmm9, XMMWORD PTR [rsp+0x130]
+```
+
+Reconstructed C#:
+
+```csharp
+Vector2 scroll = mouse.scroll.ReadValueFromEvent(eventPtr).normalized;
+float scrollY = (Application.platform == RuntimePlatform.OSXEditor ||
+                 Application.platform == RuntimePlatform.OSXPlayer)
+                ? -scroll.y
+                : scroll.y;
+if (scrollY != 0f)
+{
+    EnqueueScroll(scroll.x, scroll.y); // BUG: passes un-negated scroll.y instead of scrollY
+}
+```
+
+Because `scroll.y != 0f` is not checked first, `#if UNITY_EDITOR_OSX || UNITY_STANDALONE_OSX` is not used, Windows (`WindowsPlayer == 2`) never short-circuits the `||`, and the enqueued event writes the original `xmm6` (`scroll.y`) instead of the negated `xmm9`, both per-packet `Application.platform` queries and the sign flip are **100% dead work** on Windows and macOS alike.
+
 ---
 
 ### Defect #4: Non-Coalesced Menu Queue & `RingBuffer<InputEvent>` Layout

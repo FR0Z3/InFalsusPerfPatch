@@ -272,6 +272,23 @@ def verify_all(pe: PE64Image) -> Dict:
     counts: Dict[str, int] = {}
     for _, name, _ in on_ev_hits:
         counts[name] = counts.get(name, 0) + 1
+    # Also verify the dead macOS scroll-inversion block at 0x4d6e4e..0x4d6ecc:
+    # checks OSXEditor (0) & OSXPlayer (1), negates scroll.y into xmm9, compares xmm9 != 0,
+    # then enqueues ORIGINAL un-negated xmm6 (scroll.y) at 0x4d6ecc!
+    osx_ed_check = pe.read_bytes(0x4D6E53, 4)    # test eax,eax (85 c0); je +0x25 (74 25)
+    osx_pl_check = pe.read_bytes(0x4D6E77, 5)    # cmp eax,1 (83 f8 01); jne +0x0c (75 0c)
+    neg_xmm9_bytes = pe.read_bytes(0x4D6E7C, 12) # movaps xmm9,xmm6; xorps xmm9,[0x182608470]
+    store_xmm6_bytes = pe.read_bytes(0x4D6ECC, 5) # movss DWORD PTR [rbx+0x1c], xmm6 (NOT xmm9!)
+    sign_mask_u32 = struct.unpack("<I", pe.read_bytes(0x2608470, 4))[0]
+    zero_f32 = struct.unpack("<f", pe.read_bytes(0x26093C0, 4))[0]
+    dead_osx_scroll_ok = (
+        osx_ed_check == bytes.fromhex("85c07425")
+        and osx_pl_check == bytes.fromhex("83f801750c")
+        and neg_xmm9_bytes == bytes.fromhex("440f28ce440f570de8151302")
+        and store_xmm6_bytes == bytes.fromhex("f30f11731c")
+        and sign_mask_u32 == 0x80000000
+        and zero_f32 == 0.0
+    )
     bug3_ok = (
         counts.get("Display::get_main", 0) >= 4
         and counts.get("Display::get_systemWidth", 0) >= 2
@@ -279,15 +296,21 @@ def verify_all(pe: PE64Image) -> Dict:
         and counts.get("Screen::get_width", 0) >= 1
         and counts.get("Screen::get_height", 0) >= 1
         and counts.get("Application::get_platform", 0) >= 2
+        and dead_osx_scroll_ok
     )
     report["checks"].append(
         {
             "id": "bug3_on_input_event_metrics_storm",
-            "title": "Bug #3: Per-packet Display / Screen / Application.platform queries in OnInputSystemEvent",
+            "title": "Bug #3: Per-packet Display / Screen / Application.platform queries (+ dead macOS scroll flip)",
             "passed": bug3_ok,
             "evidence": {
                 "call_counts_in_OnInputSystemEvent": counts,
                 "call_sites": [{hex(r): n} for r, n, _ in on_ev_hits],
+                "dead_osx_scroll_check_0x4d6e53_osxEditor0": osx_ed_check.hex(),
+                "dead_osx_scroll_check_0x4d6e77_osxPlayer1": osx_pl_check.hex(),
+                "dead_osx_scroll_negate_xmm9_0x4d6e7c": neg_xmm9_bytes.hex(),
+                "dead_osx_scroll_stores_unnegated_xmm6_0x4d6ecc": store_xmm6_bytes.hex(),
+                "rdata_sign_mask_0x2608470": hex(sign_mask_u32),
             },
         }
     )
