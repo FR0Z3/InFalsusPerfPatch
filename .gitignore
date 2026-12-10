@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 bepinex-loader/bin/
 bepinex-loader/obj/
+.idea/
+skills/
