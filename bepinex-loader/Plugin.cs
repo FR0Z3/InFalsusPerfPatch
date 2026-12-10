@@ -14,7 +14,7 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.nanagokyuu.infalsusperfpatch";
     public const string PluginName = "In Falsus Performance Patch";
-    public const string PluginVersion = "1.4.0";
+    public const string PluginVersion = "1.4.1";
 
     private const uint NativeApiVersion = 3;
     private const int InitStarted = 0;

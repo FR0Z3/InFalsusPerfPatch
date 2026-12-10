@@ -10,10 +10,6 @@
 #include <mutex>
 #include <string>
 
-#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
-#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
-#endif
-
 #ifndef INFALSUS_PROXY_NONE
 // Single source of truth generated from src/<proxy>_exports.txt
 #include "proxy_exports.inc"
@@ -29,31 +25,67 @@ constexpr char kProxyModeLabel[] = "standalone InFalsusPerfPatch.dll";
 
 namespace {
 
+HMODULE g_self_module = nullptr;
+
 #ifndef INFALSUS_PROXY_NONE
 std::once_flag g_load_once;
 HMODULE g_real_proxy_dll = nullptr;
 
+bool IsPointerInsideSelfModule(void* ptr) {
+    if (!ptr || !g_self_module) return false;
+    HMODULE owner = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(ptr),
+            &owner)) {
+        return owner == g_self_module;
+    }
+    return false;
+}
+
+HMODULE LoadRealSystemProxyDll() {
+    // CRITICAL: Always pass the FULL System32 path (e.g. C:\Windows\System32\hid.dll).
+    // Passing a bare filename like L"hid.dll" — even with LOAD_LIBRARY_SEARCH_SYSTEM32 —
+    // matches the already-loaded local proxy DLL in Windows/Wine's LdrLoadDll module list
+    // and returns our own HMODULE, causing every proxy thunk to jump back to itself forever.
+    wchar_t sysDir[MAX_PATH]{};
+    UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return nullptr;
+    }
+
+    std::wstring fullPath(sysDir, len);
+    if (!fullPath.empty() && fullPath.back() != L'\\' && fullPath.back() != L'/') {
+        fullPath += L'\\';
+    }
+    fullPath += kProxyDllNameW;
+
+    HMODULE mod = LoadLibraryW(fullPath.c_str());
+    if (mod && mod == g_self_module) {
+        FreeLibrary(mod);
+        mod = nullptr;
+    }
+    if (!mod) {
+        mod = LoadLibraryExW(fullPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (mod && mod == g_self_module) {
+            FreeLibrary(mod);
+            mod = nullptr;
+        }
+    }
+    return mod;
+}
+
 void EnsureRealProxyLoaded() {
     std::call_once(g_load_once, []() {
-        // Preferred: Windows native System32-only loader flag (no hardcoded drive letter or path)
-        g_real_proxy_dll = LoadLibraryExW(kProxyDllNameW, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-
-        // Fallback for older Wine environments without LOAD_LIBRARY_SEARCH_SYSTEM32 support
-        if (!g_real_proxy_dll) {
-            wchar_t sysDir[MAX_PATH]{};
-            UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
-            if (len > 0 && len < MAX_PATH) {
-                std::wstring path(sysDir, len);
-                path += L"\\";
-                path += kProxyDllNameW;
-                g_real_proxy_dll = LoadLibraryW(path.c_str());
-            }
-        }
+        g_real_proxy_dll = LoadRealSystemProxyDll();
         if (!g_real_proxy_dll) return;
 
         for (size_t i = 0; i < kProxyExportCount; ++i) {
-            g_proxy_procs[i] = reinterpret_cast<void*>(
+            void* proc = reinterpret_cast<void*>(
                 GetProcAddress(g_real_proxy_dll, kProxyExportNames[i]));
+            if (proc && !IsPointerInsideSelfModule(proc)) {
+                g_proxy_procs[i] = proc;
+            }
         }
     });
 }
@@ -132,6 +164,7 @@ __declspec(dllexport) void PerfFix_Shutdown() {
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     switch (fdwReason) {
         case DLL_PROCESS_ATTACH:
+            g_self_module = hinstDLL;
             DisableThreadLibraryCalls(hinstDLL);
 #ifndef INFALSUS_PROXY_NONE
             // Proxy builds (hid.dll / winhttp.dll) auto-start on load.

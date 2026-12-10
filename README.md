@@ -195,7 +195,7 @@ flowchart LR
 启动游戏并游玩一小段后，检查游戏目录下的 `infalsus_perf_fix.log`，看到以下关键行即表示全部优化层与动态反射均已激活：
 
 ```text
-In Falsus Performance Patch v1.4.0 starting (hid.dll proxy)
+In Falsus Performance Patch v1.4.1 starting (hid.dll proxy)
 [INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active

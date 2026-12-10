@@ -83,29 +83,31 @@ public:
             return KeywordAction::Executed;
         }
 
+        if (scope_depth_ <= 0) {
+            // Outside GameScene::Update(): always execute natively so unrelated startup/menu/URP
+            // materials are never cached across arbitrary scene lifetimes, while keeping any
+            // already-tracked Boss material entry coherent.
+            call_disable(mat_obj, kw);
+            UpdateTrackedStateIfPresent(native_mat, kw.space_info, kw.index, KeywordState::Disabled);
+            return KeywordAction::Executed;
+        }
+
         KeywordState st = GetCommittedState(native_mat, kw.space_info, kw.index);
         if (st == KeywordState::Disabled) {
             // Already known disabled — no pending disable should exist, skip native call.
             return KeywordAction::SkippedRedundant;
         }
 
-        if (scope_depth_ > 0) {
-            // Inside GameScene::Update(): defer DisableKeyword until either EnableKeyword cancels it
-            // or EndScope() flushes unmatched disables before rendering.
-            if (FindPending(native_mat, kw.space_info, kw.index) < pending_count_) {
-                return KeywordAction::SkippedRedundant;
-            }
-            if (pending_count_ >= kMaxPending) {
-                FlushAllPending(call_disable);
-            }
-            pending_[pending_count_++] = PendingDisable{mat_obj, native_mat, kw};
-            return KeywordAction::Deferred;
+        // Inside GameScene::Update(): defer DisableKeyword until either EnableKeyword cancels it
+        // or EndScope() flushes unmatched disables before rendering.
+        if (FindPending(native_mat, kw.space_info, kw.index) < pending_count_) {
+            return KeywordAction::SkippedRedundant;
         }
-
-        // Outside GameScene::Update(): execute immediately and record committed state.
-        call_disable(mat_obj, kw);
-        SetCommittedState(native_mat, kw.space_info, kw.index, KeywordState::Disabled);
-        return KeywordAction::Executed;
+        if (pending_count_ >= kMaxPending) {
+            FlushAllPending(call_disable);
+        }
+        pending_[pending_count_++] = PendingDisable{mat_obj, native_mat, kw};
+        return KeywordAction::Deferred;
     }
 
     template <typename EnableFn>
@@ -115,6 +117,13 @@ public:
                                   EnableFn&& call_enable) {
         if (!mat_obj || native_mat == 0) {
             call_enable(mat_obj, kw);
+            return KeywordAction::Executed;
+        }
+
+        if (scope_depth_ <= 0) {
+            // Outside GameScene::Update(): pass through natively and keep tracked entries coherent.
+            call_enable(mat_obj, kw);
+            UpdateTrackedStateIfPresent(native_mat, kw.space_info, kw.index, KeywordState::Enabled);
             return KeywordAction::Executed;
         }
 
@@ -231,6 +240,18 @@ private:
             }
         }
         return KeywordState::Unknown;
+    }
+
+    void UpdateTrackedStateIfPresent(uintptr_t native_mat, uint64_t space_info, uint32_t index, KeywordState st) {
+        for (size_t i = 0; i < committed_count_; ++i) {
+            if (committed_[i].native_mat == native_mat &&
+                committed_[i].space_info == space_info &&
+                committed_[i].index == index) {
+                committed_[i].state = st;
+                committed_[i].last_tick = ++tick_;
+                return;
+            }
+        }
     }
 
     void SetCommittedState(uintptr_t native_mat, uint64_t space_info, uint32_t index, KeywordState st) {

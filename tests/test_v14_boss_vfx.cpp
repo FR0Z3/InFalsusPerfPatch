@@ -82,9 +82,11 @@ static void TestKeywordGuardReadConsistencyAndInvalidation() {
     auto doDisable = [&](void*, const LocalKeywordABI&) { ++realDisables; };
     auto doEnable = [&](void*, const LocalKeywordABI&) { ++realEnables; };
 
-    // Put kw in Enabled state outside scope
+    // Put kw in Enabled state inside GameScene::Update() scope
+    guard.BeginScope();
     assert(guard.OnEnableKeyword(&matA, nativeA, kw, doEnable) == KeywordAction::Executed);
     assert(realEnables == 1);
+    assert(guard.EndScope(doDisable) == 0);
 
     // Inside scope: defer disable, then IsKeywordEnabled queries -> FlushKey must execute Disable immediately!
     guard.BeginScope();
@@ -95,9 +97,10 @@ static void TestKeywordGuardReadConsistencyAndInvalidation() {
     assert(guard.FlushKey(nativeA, kw.space_info, kw.index, doDisable) == false);
     assert(guard.EndScope(doDisable) == 0);
 
-    // set_shader invalidation: must flush pending disables AND forget committed state
+    // Outside scope, toggling an already-tracked Boss material executes natively AND keeps cache coherent
     assert(guard.OnEnableKeyword(&matA, nativeA, kw, doEnable) == KeywordAction::Executed);
     assert(realEnables == 2);
+    // set_shader invalidation: must flush pending disables AND forget committed state
     guard.BeginScope();
     assert(guard.OnDisableKeyword(&matA, nativeA, kw, doDisable) == KeywordAction::Deferred);
     guard.InvalidateMaterial(nativeA, doDisable);
@@ -131,14 +134,16 @@ static void TestKeywordGuardOutsideScopeAndNullSafety() {
     assert(guard.OnEnableKeyword(&matA, 0, kw, doEnable) == KeywordAction::Executed);
     assert(realDisables == 1 && realEnables == 1);
 
-    // Outside scope (scope_depth == 0), Disable executes immediately instead of deferring
+    // Outside GameScene::Update() scope (scope_depth == 0), unrelated startup/menu/URP materials
+    // always pass through natively and are NEVER cached across arbitrary scene lifetimes.
     const uintptr_t nativeA = 0x30003000;
     assert(guard.OnDisableKeyword(&matA, nativeA, kw, doDisable) == KeywordAction::Executed);
     assert(realDisables == 2);
     assert(guard.PendingCount() == 0);
-    // Repeated Disable outside scope is still deduplicated safely
-    assert(guard.OnDisableKeyword(&matA, nativeA, kw, doDisable) == KeywordAction::SkippedRedundant);
-    assert(realDisables == 2);
+    assert(guard.CommittedCount() == 0);
+    assert(guard.OnDisableKeyword(&matA, nativeA, kw, doDisable) == KeywordAction::Executed);
+    assert(realDisables == 3);
+    assert(guard.CommittedCount() == 0);
 }
 
 static void TestKeywordGuardOverflowAndLruEviction() {
@@ -158,10 +163,12 @@ static void TestKeywordGuardOverflowAndLruEviction() {
     assert(guard.EndScope(doDisable) == 10);
     assert(realDisables == static_cast<int>(MaterialKeywordGuard::kMaxPending + 10));
 
-    // Exceed kMaxCommitted (128) -> LRU eviction stays bounded
+    // Exceed kMaxCommitted (128) inside scope -> LRU eviction stays bounded
+    guard.BeginScope();
     for (uint32_t i = 0; i < MaterialKeywordGuard::kMaxCommitted + 32; ++i) {
         guard.OnDisableKeyword(&matA, nativeA + i, MakeKw(0xEE, i), doDisable);
     }
+    guard.EndScope(doDisable);
     assert(guard.CommittedCount() == MaterialKeywordGuard::kMaxCommitted);
 }
 

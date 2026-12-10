@@ -1844,7 +1844,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         g_cfg.init_timeout_sec, g_cfg.bepinex_init_timeout_sec, bepinexDetected);
 
     PerfFixLog("========================================================");
-    PerfFixLog("In Falsus Performance Patch v1.4.0 starting (%s)", GetPerfFixLoaderLabel());
+    PerfFixLog("In Falsus Performance Patch v1.4.1 starting (%s)", GetPerfFixLoaderLabel());
     PerfFixLog("Config: enabled=%d, L1_physics=%d, L2_cursor=%d, L3_display=%d (refresh=%dms), "
                "L4_menu_coalesce=%d, L5_visual_batch=%d, L6_audio_leak=%d, "
                "L7_video=%d (cap_screen=%d, max_h=%d, reduce_blur=%d), L8_rt_leak=%d, "

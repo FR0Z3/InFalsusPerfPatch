@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.1
+- **Critical Startup Fix (`hid.dll` Proxy Self-Recursion Hang)**:
+  - Fixed a bug in `src/dll_proxy.cpp` where passing bare `L"hid.dll"` to `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` matched the already-loaded local proxy DLL in Windows/Wine's `LdrLoadDll` module list, causing `HidD_GetHidGuid` during `<RI> Initializing input.` to jump back to itself forever and hang game startup.
+  - `LoadRealSystemProxyDll()` now always resolves the full `System32` path via `GetSystemDirectoryW` and enforces double self-module/self-address guards (`g_self_module` + `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)`) so proxy thunks can never recurse into themselves.
+- **Layer 10 Hardening (`MaterialKeywordGuard`)**:
+  - Restricted `Material.DisableKeyword` / `EnableKeyword` caching strictly to inside `GameScene::Update()` scope; calls outside `GameScene::Update()` (startup, menus, URP init) now always pass through natively while keeping any already-tracked Boss material entries coherent.
+
 ## 1.4.0
 - **Layer 10 (Boss VFX Material Keyword Thrash Fix — Default ON, 100% Lossless)**:
   - Fixed a separate Boss VFX bug independent of Boss CG videos: all 12 Boss `SpecialScene_*.Update()` controllers unconditionally call `Material.DisableKeyword(in LocalKeyword)` 3–11 times per frame (79 call sites) and immediately re-call `EnableKeyword` (78 call sites) 5 instructions later — up to 22 redundant native keyword mutations/frame (`ON → OFF → ON`) even during steady-state effects.

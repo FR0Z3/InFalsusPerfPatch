@@ -4,7 +4,7 @@ schemaVersion = "0.0.1"
 [package]
 namespace = "Nanagokyuu"
 name = "InFalsusPerfPatch"
-versionNumber = "1.4.0"
+versionNumber = "1.4.1"
 description = "Fixes mouse/BongoCat FPS drops (L1-L5), audio thread/RT leaks (L6,L8), 2K VP8 Boss CGs (L7), Boss VFX keyword thrashing & RenderGraph scaling (L10-L11), and CrossOver audio (L9). 100% vanilla judgment."
 websiteUrl = "https://github.com/Nanagokyuu/InFalsusPerfPatch"
 containsNsfwContent = false
