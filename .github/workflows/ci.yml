@@ -13,14 +13,19 @@ permissions:
 
 jobs:
   unit-tests-and-build:
-    name: Unit Tests & MinGW-w64 x86_64 Build
+    name: Unit Tests, MinGW-w64 & Thunderstore Build
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install toolchain (MinGW-w64, Clang, CMake, zip)
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install native toolchain (MinGW-w64, Clang, CMake, zip)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -41,9 +46,10 @@ jobs:
           python3 -m py_compile scripts/verify_bugs.py
           python3 scripts/verify_bugs.py --help
           bash -n scripts/build.sh
+          bash -n scripts/build_thunderstore.sh
           bash -n scripts/perfctl.sh
 
-      - name: Cross-compile hid.dll and package release archive
+      - name: Cross-compile hid.dll and package standalone release archive
         run: ./scripts/build.sh
 
       - name: Verify PE32+ exports (all 46 hid.dll symbols) & static linking
@@ -117,21 +123,20 @@ jobs:
           assert not forbidden, f"Non-static MinGW runtime dependencies found: {forbidden}"
           EOF
 
-      - name: Smoke-test optional CMake proxy modes (winhttp & none)
+      - name: Build and verify Thunderstore package (BepInEx 6 IL2CPP loader + native core)
+        run: ./scripts/build_thunderstore.sh
+
+      - name: Smoke-test legacy winhttp CMake proxy mode
         run: |
           cmake -S . -B /tmp/build_winhttp -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_BUILD_TYPE=Release -DINFALSUS_PROXY_DLL=winhttp
           cmake --build /tmp/build_winhttp -j
           test -f /tmp/build_winhttp/winhttp.dll
 
-          cmake -S . -B /tmp/build_none -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_BUILD_TYPE=Release -DINFALSUS_PROXY_DLL=none
-          cmake --build /tmp/build_none -j
-          test -f /tmp/build_none/InFalsusPerfPatch.dll
-
       - name: Print SHA-256 checksums
         run: |
-          sha256sum build/hid.dll dist/InFalsusPerfPatch/hid.dll dist/InFalsusPerfPatch.zip
+          sha256sum build/hid.dll dist/InFalsusPerfPatch/hid.dll dist/InFalsusPerfPatch.zip dist/InFalsusPerfPatch-Thunderstore.zip
 
-      - name: Upload build artifacts
+      - name: Upload standalone build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: InFalsusPerfPatch-win64
@@ -139,4 +144,12 @@ jobs:
             dist/InFalsusPerfPatch/hid.dll
             dist/InFalsusPerfPatch/infalsus_perf_fix.ini
             dist/InFalsusPerfPatch.zip
+          retention-days: 30
+
+      - name: Upload Thunderstore package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: InFalsusPerfPatch-Thunderstore
+          path: |
+            dist/InFalsusPerfPatch-Thunderstore.zip
           retention-days: 30

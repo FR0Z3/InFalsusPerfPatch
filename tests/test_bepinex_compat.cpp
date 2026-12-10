@@ -1,4 +1,5 @@
 #include "bepinex_compat.h"
+#include "perf_fix_api.h"
 
 #include <cassert>
 #include <cstdint>
@@ -135,6 +136,47 @@ static void TestPrologueClassification() {
     assert(std::strcmp(PrologueStateLabel(PrologueState::AbsJmpRipFF25), "FF 25 RIP-relative abs jmp") == 0);
 }
 
+static void TestExternalConfigAbiAndClamping() {
+    static_assert(sizeof(PerfFixExternalConfig) == 80, "ABI struct size mismatch");
+
+    PerfFixExternalConfig cfg{};
+    cfg.struct_size = sizeof(PerfFixExternalConfig);
+    cfg.api_version = kPerfFixApiVersion;
+    assert(IsValidExternalConfigHeader(&cfg) == true);
+
+    assert(IsValidExternalConfigHeader(nullptr) == false);
+
+    PerfFixExternalConfig badSize = cfg;
+    badSize.struct_size = 64;
+    assert(IsValidExternalConfigHeader(&badSize) == false);
+
+    PerfFixExternalConfig badVer = cfg;
+    badVer.api_version = 999;
+    assert(IsValidExternalConfigHeader(&badVer) == false);
+
+    assert(ClampDisplayRefreshMs(10) == 50);
+    assert(ClampDisplayRefreshMs(500) == 500);
+    assert(ClampDisplayRefreshMs(99999) == 10000);
+
+    assert(ClampBepInExTimeoutSec(5) == 30);
+    assert(ClampBepInExTimeoutSec(180) == 180);
+    assert(ClampBepInExTimeoutSec(1200) == 600);
+
+    assert(ClampBepInExPostWindowGraceMs(-10) == 0);
+    assert(ClampBepInExPostWindowGraceMs(1500) == 1500);
+    assert(ClampBepInExPostWindowGraceMs(50000) == 15000);
+
+    assert(ClampNonNegative(-5) == 0);
+    assert(ClampNonNegative(0) == 0);
+    assert(ClampNonNegative(10) == 10);
+
+    assert(ClassifyLogLevel("[ERROR] boom") == kPerfFixLogError);
+    assert(ClassifyLogLevel("[WARN] heads up") == kPerfFixLogWarn);
+    assert(ClassifyLogLevel("[OK] ready") == kPerfFixLogInfo);
+    assert(ClassifyLogLevel("[INFO] hello") == kPerfFixLogInfo);
+    assert(ClassifyLogLevel(nullptr) == kPerfFixLogInfo);
+}
+
 int main() {
     TestDoorstopV4Enabled();
     TestDoorstopV4Disabled();
@@ -143,6 +185,7 @@ int main() {
     TestDoorstopOverrideLastWins();
     TestCompatModeParsingAndTimeout();
     TestPrologueClassification();
-    std::printf("All BepInEx compatibility tests passed!\n");
+    TestExternalConfigAbiAndClamping();
+    std::printf("All BepInEx compatibility & C-ABI tests passed!\n");
     return 0;
 }

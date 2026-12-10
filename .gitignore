@@ -1,6 +1,9 @@
 build/
+build-core/
 dist/
 *.log
 .DS_Store
 __pycache__/
 *.pyc
+bepinex-loader/bin/
+bepinex-loader/obj/

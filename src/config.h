@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bepinex_compat.h"
+#include "perf_fix_api.h"
 
 #include <cstdint>
 #include <string>
@@ -17,6 +18,9 @@ struct PerfFixConfig {
     bool fix_audio_thread_leak = true;
     bool legacy_gameplay_coalesce_ignored = false;
     bool loaded_legacy_config_file = false;
+    bool managed_by_host = false;
+    bool write_file_log = true;
+    std::wstring custom_log_dir;
     int il2cpp_init_grace_ms = 300;
     int init_timeout_sec = 60;
     mousefix::BepInExCompatMode bepinex_compat_mode = mousefix::BepInExCompatMode::Auto;
@@ -32,6 +36,9 @@ extern PerfFixConfig g_cfg;
 std::wstring GetExecutableDirectory();
 std::wstring GetExecutableFileName();
 void LoadPerfFixConfig(const std::wstring& exeDir);
+void ApplyExternalPerfFixConfig(const PerfFixExternalConfig& cfg, bool initialLoad);
+void SetPerfFixLogCallback(PerfFixLogCallback cb);
+void ClearPerfFixLogCallback();
 void InitPerfFixLog(const std::wstring& exeDir);
 void PerfFixLog(const char* fmt, ...);
 void ClosePerfFixLog();

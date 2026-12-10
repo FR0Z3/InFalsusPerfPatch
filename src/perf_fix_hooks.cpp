@@ -1269,20 +1269,25 @@ void DiscoverDynamicLayouts(const Il2CppReflect& il2cpp,
 DWORD WINAPI InitThreadProc(LPVOID) {
     const std::wstring exeDir = GetExecutableDirectory();
     const std::wstring exeName = GetExecutableFileName();
-    LoadPerfFixConfig(exeDir);
+    if (!g_cfg.managed_by_host) {
+        LoadPerfFixConfig(exeDir);
+    }
 
     // Process validation: respect optional target_process override; otherwise require Unity IL2CPP host
-    if (!g_cfg.target_process.empty()) {
-        if (!EqualsIgnoreCaseW(exeName, g_cfg.target_process)) {
+    if (!g_cfg.managed_by_host) {
+        if (!g_cfg.target_process.empty()) {
+            if (!EqualsIgnoreCaseW(exeName, g_cfg.target_process)) {
+                return 0;
+            }
+        } else if (!FileExistsW(exeDir + L"\\" + kAnchors.gameAssemblyDll)) {
             return 0;
         }
-    } else if (!FileExistsW(exeDir + L"\\" + kAnchors.gameAssemblyDll)) {
-        return 0;
     }
 
     // Prevent double-activation (e.g., if a user upgraded to hid.dll without removing legacy winhttp.dll)
     // Checked BEFORE opening the log file so a duplicate copy never truncates the active instance's log.
-    if (!AcquireProcessSingletonGuard()) {
+    // Note: StartPerfFixWithExternalConfig() acquires this guard synchronously before spawning the thread.
+    if (!g_instance_event && !AcquireProcessSingletonGuard()) {
         OutputDebugStringA("[InFalsusPerfPatch] Another instance is already active in this process; exiting cleanly.\n");
         return 0;
     }
@@ -1596,12 +1601,13 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                       reinterpret_cast<void*>(&Hook_OnInputSystemEvent),
                       reinterpret_cast<void**>(&g_orig_on_input_event))) ++installed;
 
-    if (((g_cfg.coalesce_menu_mouse && g_ring_layout_ready) || g_cfg.log_hitch_ms > 0) &&
-        TryCreateHook("InputSystem.Update", fnInputSysUpdate,
-                      reinterpret_cast<void*>(&Hook_InputSystem_Update),
-                      reinterpret_cast<void**>(&g_orig_input_system_update))) ++installed;
+    if (((g_cfg.managed_by_host || g_cfg.coalesce_menu_mouse) && g_ring_layout_ready) || g_cfg.log_hitch_ms > 0) {
+        if (TryCreateHook("InputSystem.Update", fnInputSysUpdate,
+                          reinterpret_cast<void*>(&Hook_InputSystem_Update),
+                          reinterpret_cast<void**>(&g_orig_input_system_update))) ++installed;
+    }
 
-    if (g_cfg.fix_physics_raycast) {
+    if (g_cfg.managed_by_host || g_cfg.fix_physics_raycast) {
         if (TryCreateHook("Physics.SyncTransforms", fnSyncTransforms,
                           reinterpret_cast<void*>(&Hook_Physics_SyncTransforms),
                           reinterpret_cast<void**>(&g_orig_sync_transforms))) ++installed;
@@ -1613,7 +1619,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                           reinterpret_cast<void**>(&g_orig_camera_screen_to_ray))) ++installed;
     }
 
-    if (g_cfg.fix_cursor_spam) {
+    if (g_cfg.managed_by_host || g_cfg.fix_cursor_spam) {
         if (TryCreateHook("Cursor.set_visible", fnCursorSetVisible,
                           reinterpret_cast<void*>(&Hook_Cursor_set_visible),
                           reinterpret_cast<void**>(&g_orig_cursor_set_visible))) ++installed;
@@ -1622,7 +1628,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                           reinterpret_cast<void**>(&g_orig_cursor_set_lock_state))) ++installed;
     }
 
-    if (g_cfg.cache_display_metrics) {
+    if (g_cfg.managed_by_host || g_cfg.cache_display_metrics) {
         if (TryCreateHook("Display.get_systemWidth", fnDisplaySysW,
                           reinterpret_cast<void*>(&Hook_Display_get_systemWidth),
                           reinterpret_cast<void**>(&g_orig_display_get_sys_width))) ++installed;
@@ -1640,7 +1646,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                           reinterpret_cast<void**>(&g_orig_app_get_platform))) ++installed;
     }
 
-    if (g_cfg.batch_gameplay_visuals) {
+    if (g_cfg.managed_by_host || g_cfg.batch_gameplay_visuals) {
         if (TryCreateHook("Transform.get_position", fnTransformGetPos,
                           reinterpret_cast<void*>(&Hook_Transform_get_position),
                           reinterpret_cast<void**>(&g_orig_transform_get_pos))) ++installed;
@@ -1661,7 +1667,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                           reinterpret_cast<void**>(&g_orig_material_set_color))) ++installed;
     }
 
-    if (g_cfg.fix_audio_thread_leak && g_audio_tracker_ready && fnGameSceneOnDestroy) {
+    if ((g_cfg.managed_by_host || g_cfg.fix_audio_thread_leak) && g_audio_tracker_ready && fnGameSceneOnDestroy) {
         if (TryCreateHook("GameScene.OnDestroy", fnGameSceneOnDestroy,
                           reinterpret_cast<void*>(&Hook_GameScene_OnDestroy),
                           reinterpret_cast<void**>(&g_orig_gamescene_ondestroy))) ++installed;
@@ -1695,7 +1701,55 @@ void StartPerfFixInitThread() {
     }
 }
 
+int32_t StartPerfFixWithExternalConfig(const PerfFixExternalConfig* cfg) {
+    if (!mousefix::IsValidExternalConfigHeader(cfg)) {
+        return kPerfFixInitInvalidArg;
+    }
+    if (g_init_started.exchange(true, std::memory_order_acq_rel)) {
+        return kPerfFixInitAlreadyActive;
+    }
+    if (!AcquireProcessSingletonGuard()) {
+        g_init_started.store(false, std::memory_order_release);
+        return kPerfFixInitAlreadyActive;
+    }
+
+    ApplyExternalPerfFixConfig(*cfg, true);
+    SetPerfFixLogCallback(cfg->log_callback);
+
+    g_stop_init.store(false, std::memory_order_release);
+    g_init_thread = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
+    if (!g_init_thread) {
+        ClearPerfFixLogCallback();
+        if (g_instance_event) {
+            CloseHandle(g_instance_event);
+            g_instance_event = nullptr;
+        }
+        g_init_started.store(false, std::memory_order_release);
+        return kPerfFixInitThreadFailed;
+    }
+    return kPerfFixInitStarted;
+}
+
+int32_t UpdatePerfFixRuntimeConfig(const PerfFixExternalConfig* cfg) {
+    if (!mousefix::IsValidExternalConfigHeader(cfg)) {
+        return kPerfFixInitInvalidArg;
+    }
+    ApplyExternalPerfFixConfig(*cfg, false);
+    PerfFixLog("[INFO] Live runtime config updated from host: enabled=%d, L1=%d, L2=%d, L3=%d, L4=%d, L5=%d, L6=%d, stats=%ds, hitch=%dms",
+               g_cfg.enabled ? 1 : 0,
+               g_cfg.fix_physics_raycast ? 1 : 0,
+               g_cfg.fix_cursor_spam ? 1 : 0,
+               g_cfg.cache_display_metrics ? 1 : 0,
+               g_cfg.coalesce_menu_mouse ? 1 : 0,
+               g_cfg.batch_gameplay_visuals ? 1 : 0,
+               g_cfg.fix_audio_thread_leak ? 1 : 0,
+               g_cfg.log_stats_interval_sec,
+               g_cfg.log_hitch_ms);
+    return kPerfFixInitStarted;
+}
+
 void ShutdownPerfFix() {
+    ClearPerfFixLogCallback();
     g_stop_init.store(true, std::memory_order_release);
     if (g_init_thread) {
         WaitForSingleObject(g_init_thread, 2000);

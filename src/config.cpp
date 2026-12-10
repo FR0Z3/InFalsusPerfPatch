@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@ constexpr wchar_t kLogFileName[] = L"infalsus_perf_fix.log";
 
 std::mutex g_log_mutex;
 FILE* g_log_file = nullptr;
+std::atomic<PerfFixLogCallback> g_log_callback{nullptr};
 
 std::string Trim(const std::string& s) {
     size_t start = 0;
@@ -191,31 +193,73 @@ void LoadPerfFixConfig(const std::wstring& exeDir) {
     }
 }
 
+void ApplyExternalPerfFixConfig(const PerfFixExternalConfig& cfg, bool initialLoad) {
+    g_cfg.enabled = (cfg.enabled != 0);
+    g_cfg.fix_physics_raycast = (cfg.fix_physics_raycast != 0);
+    g_cfg.fix_cursor_spam = (cfg.fix_cursor_spam != 0);
+    g_cfg.cache_display_metrics = (cfg.cache_display_metrics != 0);
+    g_cfg.display_cache_refresh_ms = mousefix::ClampDisplayRefreshMs(cfg.display_cache_refresh_ms);
+    g_cfg.coalesce_menu_mouse = (cfg.coalesce_menu_mouse != 0);
+    g_cfg.batch_gameplay_visuals = (cfg.batch_gameplay_visuals != 0);
+    g_cfg.fix_audio_thread_leak = (cfg.fix_audio_thread_leak != 0);
+    g_cfg.log_enabled = (cfg.log_enabled != 0);
+    g_cfg.log_stats_interval_sec = mousefix::ClampNonNegative(cfg.log_stats_interval_sec);
+    g_cfg.log_hitch_ms = mousefix::ClampNonNegative(cfg.log_hitch_ms);
+
+    if (initialLoad) {
+        g_cfg.managed_by_host = true;
+        g_cfg.bepinex_compat_mode = mousefix::BepInExCompatMode::ForceEnabled;
+        g_cfg.bepinex_init_timeout_sec = mousefix::ClampBepInExTimeoutSec(cfg.bepinex_init_timeout_sec);
+        g_cfg.bepinex_post_window_grace_ms = mousefix::ClampBepInExPostWindowGraceMs(cfg.bepinex_post_window_grace_ms);
+        g_cfg.write_file_log = (cfg.write_file_log != 0);
+        g_cfg.custom_log_dir.clear();
+        if (cfg.log_dir_utf16 && cfg.log_dir_utf16[0] != 0) {
+            g_cfg.custom_log_dir.assign(reinterpret_cast<const wchar_t*>(cfg.log_dir_utf16));
+        }
+    }
+}
+
+void SetPerfFixLogCallback(PerfFixLogCallback cb) {
+    g_log_callback.store(cb, std::memory_order_release);
+}
+
+void ClearPerfFixLogCallback() {
+    g_log_callback.store(nullptr, std::memory_order_release);
+}
+
 void InitPerfFixLog(const std::wstring& exeDir) {
-    if (!g_cfg.log_enabled) return;
+    if (!g_cfg.log_enabled || !g_cfg.write_file_log) return;
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (g_log_file) return;
-    std::wstring logPath = exeDir + L"\\" + kLogFileName;
+    const std::wstring& dir = g_cfg.custom_log_dir.empty() ? exeDir : g_cfg.custom_log_dir;
+    std::wstring logPath = dir + L"\\" + kLogFileName;
     g_log_file = _wfopen(logPath.c_str(), L"w");
 }
 
 void PerfFixLog(const char* fmt, ...) {
     if (!g_cfg.log_enabled) return;
-    std::lock_guard<std::mutex> lock(g_log_mutex);
-    if (!g_log_file) return;
 
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    std::fprintf(g_log_file, "[%02u:%02u:%02u.%03u] ",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-
+    char msgBuf[1024]{};
     va_list args;
     va_start(args, fmt);
-    std::vfprintf(g_log_file, fmt, args);
+    std::vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
     va_end(args);
 
-    std::fputc('\n', g_log_file);
-    std::fflush(g_log_file);
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (g_log_file) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            std::fprintf(g_log_file, "[%02u:%02u:%02u.%03u] %s\n",
+                         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msgBuf);
+            std::fflush(g_log_file);
+        }
+    }
+
+    PerfFixLogCallback cb = g_log_callback.load(std::memory_order_acquire);
+    if (cb) {
+        cb(mousefix::ClassifyLogLevel(msgBuf), msgBuf);
+    }
 }
 
 void ClosePerfFixLog() {

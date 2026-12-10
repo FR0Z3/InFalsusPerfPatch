@@ -1,0 +1,37 @@
+[config]
+schemaVersion = "0.0.1"
+
+[package]
+namespace = "Nanagokyuu"
+name = "InFalsusPerfPatch"
+versionNumber = "1.2.0"
+description = "Fixes high-polling-rate mouse FPS drops (L1-L5) and multi-hour 1000Hz audio thread leaks (L6) in In Falsus via pure native C++ hooks. 100% vanilla judgment preserved."
+websiteUrl = "https://github.com/Nanagokyuu/InFalsusPerfPatch"
+containsNsfwContent = false
+
+[package.dependencies]
+BepInEx-BepInExPack_IL2CPP = "6.0.755"
+
+[build]
+icon = "./icon.png"
+readme = "./README.md"
+outdir = "../dist"
+
+[[build.copy]]
+source = "./CHANGELOG.md"
+target = "./CHANGELOG.md"
+
+[[build.copy]]
+source = "../bepinex-loader/bin/Release/net6.0/InFalsusPerfPatch.BepInEx.dll"
+target = "BepInEx/plugins/InFalsusPerfPatch/InFalsusPerfPatch.BepInEx.dll"
+
+[[build.copy]]
+source = "../build-core/InFalsusPerfPatch.dll"
+target = "BepInEx/plugins/InFalsusPerfPatch/InFalsusPerfPatch.dll"
+
+[publish]
+repository = "https://thunderstore.io"
+communities = ["in-falsus"]
+
+[publish.categories]
+in-falsus = ["tools", "fixes"]

@@ -90,6 +90,17 @@ flowchart LR
 
 ## Installation
 
+Two distribution tracks are provided (both run the **exact same pure native C++ / MinHook core** on the 8000 Hz mouse hot path with zero managed overhead):
+
+### Option 1: Thunderstore / Gale / r2modman (Recommended for BepInEx Users)
+1. Install **`InFalsusPerfPatch`** from the *In Falsus* Thunderstore community using **Gale**, **r2modman**, or **Thunderstore Mod Manager** (automatically depends on `BepInEx-BepInExPack_IL2CPP` ≥ `6.0.755`).
+   - Or import `InFalsusPerfPatch-Thunderstore.zip` from GitHub Releases via **Import local mod**.
+2. Launch via your mod manager — works inside isolated profiles with zero root-directory edits and no extra `hid=n,b` Wine override required.
+3. Toggle all 6 optimization layers or the hitch profiler live via the manager's **Config Editor** (`BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg`); logs route directly to `BepInEx/LogOutput.log`.
+   - *(Process-scoped singleton guard ensures safe coexistence even if a root `hid.dll` is also present.)*
+
+### Option 2: Standalone `hid.dll` (Recommended for Vanilla / No-BepInEx Users)
+
 Grab `hid.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfPatch.zip` (or `dist/InFalsusPerfPatch/`):
 
 > **Why `hid.dll`?** *In Falsus*'s `UnityPlayer.dll` statically imports 14 `HID.DLL` functions. Using `hid.dll` avoids collisions with **BepInEx 6 (Doorstop `winhttp.dll`)**, third-party **`version.dll` mods**, and **ReShade / DXVK / D3DMetal (`dxgi.dll` / `d3d11.dll`)**.
@@ -179,7 +190,8 @@ In Falsus Performance Patch starting (hid.dll proxy)
 ## Building from Source & Testing
 
 ```bash
-./scripts/build.sh
+./scripts/build.sh                # Build standalone hid.dll + dist/InFalsusPerfPatch.zip
+./scripts/build_thunderstore.sh   # Build Thunderstore package (BepInEx 6 loader + native core) -> dist/InFalsusPerfPatch-Thunderstore.zip
 ```
 
 Optional proxy modes: `INFALSUS_PROXY_DLL=winhttp ./scripts/build.sh` (legacy `winhttp.dll`) or `INFALSUS_PROXY_DLL=none ./scripts/build.sh` (standalone `InFalsusPerfPatch.dll` exporting `PerfFix_Initialize` / `PerfFix_Shutdown`).

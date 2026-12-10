@@ -1,3 +1,4 @@
+#include "config.h"
 #include "perf_fix_hooks.h"
 
 #include <windows.h>
@@ -58,6 +59,7 @@ void EnsureRealProxyLoaded() {
 }
 #endif
 
+#ifndef INFALSUS_PROXY_NONE
 // Pure stack-only check safe inside DllMain (zero heap allocation): skip UnityCrashHandler
 // helper processes; full Unity IL2CPP host verification (GameAssembly.dll presence /
 // optional target_process) runs cleanly in the init thread.
@@ -86,6 +88,7 @@ bool ShouldStartInitThread() {
     }
     return true;
 }
+#endif
 
 } // namespace
 
@@ -106,8 +109,17 @@ void* ResolveRealProxyProc(uint32_t idx) {
 #else
 extern "C" {
 
-__declspec(dllexport) void PerfFix_Initialize() {
+__declspec(dllexport) int32_t PerfFix_Initialize() {
     StartPerfFixInitThread();
+    return kPerfFixInitStarted;
+}
+
+__declspec(dllexport) int32_t PerfFix_InitializeEx(const PerfFixExternalConfig* cfg) {
+    return StartPerfFixWithExternalConfig(cfg);
+}
+
+__declspec(dllexport) int32_t PerfFix_UpdateRuntimeConfig(const PerfFixExternalConfig* cfg) {
+    return UpdatePerfFixRuntimeConfig(cfg);
 }
 
 __declspec(dllexport) void PerfFix_Shutdown() {
@@ -121,13 +133,22 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     switch (fdwReason) {
         case DLL_PROCESS_ATTACH:
             DisableThreadLibraryCalls(hinstDLL);
+#ifndef INFALSUS_PROXY_NONE
+            // Proxy builds (hid.dll / winhttp.dll) auto-start on load.
+            // Standalone core builds (InFalsusPerfPatch.dll) wait for explicit
+            // PerfFix_Initialize / PerfFix_InitializeEx from the host (e.g. BepInEx).
             if (ShouldStartInitThread()) {
                 StartPerfFixInitThread();
             }
+#endif
             break;
         case DLL_PROCESS_DETACH:
             if (lpvReserved == nullptr) {
                 ShutdownPerfFix();
+            } else {
+                // Process is terminating: immediately sever any managed log callback
+                // so no stray thread can invoke into a tearing-down CoreCLR.
+                ClearPerfFixLogCallback();
             }
             break;
         default:

@@ -111,6 +111,17 @@ flowchart LR
 
 ## 安装与使用指南
 
+本项目提供**双轨分发**（底层 100% 共享同一套纯原生 C++ / MinHook 优化核心，打歌 8000 Hz 热路径零托管开销）：
+
+### 方式一：Thunderstore / Gale / r2modman 一键安装（BepInEx 玩家推荐）
+1. 在 **Thunderstore**（`in-falsus` 社区）或模组管理器（**Gale / r2modman / Thunderstore Mod Manager**）中搜索并安装 **`InFalsusPerfPatch`**（自动依赖 `BepInEx-BepInExPack_IL2CPP` ≥ `6.0.755`）。
+   - 也可下载 GitHub Release 中的 `InFalsusPerfPatch-Thunderstore.zip`，在 Gale / r2modman 中选择 **Import local mod** 导入。
+2. 直接通过管理器启动游戏即可生效，无需向游戏根目录复制任何文件，Linux/macOS 玩家也无需额外配置 `hid=n,b`（仅需 BepInEx 自身的 `winhttp=n,b`）。
+3. 可直接在管理器的 **Config Editor** 中图形化开关全部 6 层优化与卡顿诊断阈值（`BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg`），日志默认输出至 `BepInEx/LogOutput.log`。
+   - *(内置进程级单例锁：即便同时存在根目录 `hid.dll` 也只会激活一次，绝不冲突。)*
+
+### 方式二：独立 `hid.dll` 安装（纯原版玩家 / 手动安装）
+
 从 Release（或编译生成的 `dist/InFalsusPerfPatch/`）获取 `hid.dll` 与 `infalsus_perf_fix.ini`：
 
 > **为什么使用 `hid.dll`？**《In Falsus》的 `UnityPlayer.dll` 静态导入了 14 个 `HID.DLL` 函数；使用 `hid.dll` 可彻底避免与 **BepInEx 6 (Doorstop `winhttp.dll`)**、第三方 **`version.dll` Mod** 以及 **ReShade / DXVK / D3DMetal (`dxgi.dll` / `d3d11.dll`)** 的入口冲突。
@@ -210,7 +221,8 @@ In Falsus Performance Patch starting (hid.dll proxy)
 ### 编译并打包
 
 ```bash
-./scripts/build.sh
+./scripts/build.sh                # 编译独立版 hid.dll 与 dist/InFalsusPerfPatch.zip
+./scripts/build_thunderstore.sh   # 编译并打包 Thunderstore 版 (BepInEx 6 引导壳 + 原生核心) dist/InFalsusPerfPatch-Thunderstore.zip
 ```
 
 输出产物：`build/hid.dll`（静态链接 PE32+ x86-64，完整导出 46 个系统 `hid.dll` 符号）、`dist/InFalsusPerfPatch/` 与 `dist/InFalsusPerfPatch.zip`。如需编译其他形态，可通过 `INFALSUS_PROXY_DLL=winhttp ./scripts/build.sh`（旧版 `winhttp.dll`）或 `INFALSUS_PROXY_DLL=none ./scripts/build.sh`（纯核心 `InFalsusPerfPatch.dll`，导出 `PerfFix_Initialize` / `PerfFix_Shutdown`）切换。
