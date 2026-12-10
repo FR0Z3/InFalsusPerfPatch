@@ -4,9 +4,11 @@
 
 **语言 / Language**: 简体中文 | [English](README.en.md) | [技术实证与反汇编报告](docs/TECHNICAL_ANALYSIS.md) | [人话吐槽科普版](docs/PLAIN_EXPLAINER.md)
 
-> 根治《In Falsus》（Unity 6000 / IL2CPP）两大核心性能缺陷的轻量级运行时性能补丁（Patch）：  
-> 1. **一动鼠标帧率暴跌**（高回报率鼠标 / 轻薄本 / 掌机 / Wine 合成器卡顿）  
-> 2. **长时间打歌越玩越卡**（每开/重开一局永久泄漏 1 条 1000 Hz 空转后台线程与 FMOD 音频句柄）  
+> 根治《In Falsus》（Unity 6000 / IL2CPP）多项核心性能与稳定性缺陷的轻量级运行时补丁（v1.3.0）：  
+> 1. **高回报率鼠标 / BongoCat 叠加窗体掉帧**（Layer 1–5：PhysX / 光标 / 分辨率 / 视觉写入批处理）  
+> 2. **长时间打歌越玩越卡 / OOM 与 CrossOver 逐局延迟漂移**（Layer 6 & 8：1000 Hz 音频时钟僵尸线程泄漏 + 原生 `RenderTexture` 泄漏）  
+> 3. **魔王曲 2K (2560×1440) VP8 过场 CG 与特效卡顿**（Layer 7：默认无损保护 `skipOnDrop` 并按屏幕分辨率封顶视频 `RenderTexture`，绝不跳过视频；可选更低分辨率与降采样模糊）  
+> 4. **Wine / CrossOver FMOD 缓冲诊断与可选调节**（Layer 9）  
 >
 > 支持 **Windows**、**Linux / Steam Deck (Proton)**、**macOS (CrossOver / Whisky / Wine)** —— 装上即生效，零修改游戏原文件，**100% 保持原版音游判定与成绩合法性**，**原生兼容 BepInEx 6 (IL2CPP) 与其他 Mod 共存**，免疫后续版本混淆更新。
 
@@ -16,9 +18,10 @@
 
 如果你在游玩《In Falsus》时遇到以下任意一种情况，本补丁正是为此而生：
 
-- **鼠标移动掉帧**：不动鼠标满帧丝滑，只要移动鼠标（尤其是 **1000–8000 Hz 高回报率鼠标**）帧率就断崖式下跌或触发 CPU 功耗墙；
-- **长时间连打越玩越卡 / 录屏掉帧**：刚启动游戏时满帧丝滑，连打 1–3 小时（几十到上百次开局/重开）后内存不断上涨、CPU 与系统负载居高不下，开 OBS 录屏时卡顿尤为明显；
-- **macOS (CrossOver / Wine) 或 Linux (Proton) 合成器拖慢**：光标 API 轰炸 `WindowServer` 或后台僵尸线程把多核调度器打满。
+- **鼠标移动掉帧 / BongoCat 键鼠可视化掉帧**：不动鼠标满帧丝滑，只要移动鼠标（尤其是 **1000–8000 Hz 高回报率鼠标**，或叠加 BongoCat 透明置顶窗体破坏 DirectFlip 时）幅度越大掉帧越严重甚至卡成 PPT；
+- **魔王曲挑战过场 CG / 特效掉帧**：11 首魔王曲的过场动画均为 `145–170 MB` 的 **2560×1440 纯 CPU 软解 VP8** 视频（`libvpx` 无 GPU 硬解），在中低端 CPU、核显或 macOS CrossOver 上掉帧明显；
+- **长时间连打越玩越卡 / 10–20 小时内存爆掉（OOM）**：每局/每次重开泄漏 1 条 1000 Hz 空转线程 + ~10 MB 内存，同时判定线与视频播放器 `RenderTexture` 仅 `Release()` 未 `Object.Destroy()`；
+- **macOS (CrossOver / Wine) 音乐不卡但画面越来越卡、音画错位不断增大**：`ifapp_fmod_native.dll` 使用独立硬件时钟外推，原版僵尸线程与内存换页导致每打一首歌呈现延迟线性累加（+80~90 ms/局）直到必须重启。
 
 ---
 
@@ -64,6 +67,12 @@
 - 开发者已实现完整的停止/释放方法 `0x43d590`（`isRunning=false` → `mre.Set()` → `thread.Join()` → 释放 FMOD 句柄），但全文件 Xref 扫描证实其仅在场景内替换对象时被调用 1 次（`0x70960f`）；**`GameScene::OnDestroy()` 清理了其他 7 个音频字段（`+0x170`..`+0x1c0`），唯独遗漏了 `+0x1e8`**。
 - 因运行中线程的 `ThreadStart` 委托强引用了 `this`，GC 永远无法回收该对象及底层 FMOD 句柄。连续游玩 2 小时 47 分钟（~140 次开局/重开）后，进程内永久残留 **~140 条僵尸空转线程**，在 14 核 M4 Pro 上实测系统 Load Average 升至 **`112.92`**、内核态 CPU **`38%`**、整机空闲仅 **`0.54%`**，内存由 2.4 GB 增至 3.8 GB。
 
+### 缺陷七（v1.3.0 新增）：`C2DVideoPlayer` / `GenericMeshVideoPlayer` / `JudgementLineMeshEffect` 原生 `RenderTexture` 泄漏
+位于 `C2DVideoPlayer::OnDestroy`（`0x6ac40a`）、`GenericMeshVideoPlayer::OnDestroy`（`0x6ad72b`）及 `JudgementLineMeshEffect::OnDisable`（`0x475902` / `0x475937` / `0x47596f`）：三者均仅调用 `RenderTexture.Release()` 并置空引用，**从未调用 `UnityEngine.Object.Destroy(rt)`**，而全游戏 `Resources.UnloadUnusedAssets()` 调用数为 `0`（被 IL2CPP 裁剪），导致原生 `RenderTexture` 对象在长时游玩中持续累积。
+
+### 缺陷八（v1.3.0 新增）：魔王曲 2K（2560×1440）VP8 纯 CPU 软解视频与固定原生分辨率 `RenderTexture`
+11 个魔王曲过场 Bundle（`145.6–169.9 MB`/个，总计 `1.72 GB`）均为 `2560×1440 V_VP8`，Unity Windows/Wine 走 `libvpx` 纯 CPU 软解（无 GPU 硬件加速），且无视 1080p/720p 显示器固定分配 2560×1440 `RenderTexture`、全程未保护 `VideoPlayer.skipOnDrop = true`。完整反汇编与等价 C# 代码见 [docs/TECHNICAL_ANALYSIS.md](docs/TECHNICAL_ANALYSIS.md#缺陷-7v130-新增c2dvideoplayer--genericmeshvideoplayer--judgementlinemesheffect-只调用-rendertexturerelease-遗漏-objectdestroy)。
+
 ---
 
 ## 零信任独立验证（无需安装本补丁）
@@ -77,7 +86,7 @@
    ```bash
    python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
    ```
-   将自动校验 SHA-256、PE 节区、`0x4d9000` 反转指令字节（`84 db 74 05`）、全局 `0xE8` 交叉引用与 `GameScene::OnDestroy()` 缺失 `+0x1e8`，在 `v1.0.7b` 上输出 `Summary: 6/6 checks verified against binary.`。
+   将自动校验 SHA-256、PE 节区、`0x4d9000` 反转指令字节（`84 db 74 05`）、全局 `0xE8` 交叉引用、`GameScene::OnDestroy()` 缺失 `+0x1e8`、`RenderTexture` 销毁遗漏与未封顶视频 RT / FMOD `256×3` 配置，在 `v1.0.7b` 上输出 `Summary: 8/8 checks verified against binary.`。
 3. **真实 `v1.0.1` 实机遥测（10 秒打歌窗口 + 退局回收）**：
    ```text
    [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
@@ -87,25 +96,27 @@
 
 ---
 
-## 六层修复架构（20 个 Hook，100% 零判定改变）
+## 九层修复架构（29 个 Hook，100% 零判定改变）
 
 ```mermaid
 flowchart LR
-    OS["OS / Wine 原始鼠标流<br/>(125 ~ 8000 Hz)"] --> OnEv["OnInputSystemEvent<br/>[Layer 3] 缓存 Display / Screen / Platform"]
+    OS["OS / Wine 原始鼠标流<br/>(125 ~ 8000 Hz)"] --> OnEv["OnInputSystemEvent<br/>[Layer 3] 缓存 Display.main / Screen / Platform"]
     OnEv --> RB["inputEventRingBuffer"]
     RB --> Coalesce["InputSystem.Update 后置 Hook<br/>[Layer 4] 仅菜单合并 MousePosition<br/>打歌模式 100% 原始流直通"]
     Coalesce --> Loop["InputManager.Update 消费循环"]
-    Loop -->|"打歌 (CursorMode.Locked)"| SkipPhys["[Layer 1] 跳过 SyncTransforms / Raycast / ScreenPointToRay<br/>[Layer 5] 批处理去重 Transform & Material 视觉写入<br/>100% 原始包 / StopwatchTime / Flick 反向全部直通判定"]
+    Loop -->|"打歌 (CursorMode.Locked)"| SkipPhys["[Layer 1] 跳过 SyncTransforms / Raycast / ScreenPointToRay<br/>[Layer 5] 缓存 Component.transform + 批处理 Transform & Material 写入<br/>100% 原始包 / StopwatchTime / Flick 反向全部直通判定"]
     Loop -->|"菜单 / 暂停"| MenuPhys["[Layer 1] 每帧至多 1 次 SyncTransforms<br/>+ 精准 UI 悬停射线检测"]
-    SkipPhys --> Flush["Update 结束前统一 Flush 最终视觉属性<br/>[Layer 2] 修复反转布尔 Bug，跳过重复 Cursor.set_*"]
+    SkipPhys --> Flush["Update 结束前统一 Flush 最终视觉属性<br/>[Layer 2] 进程级焦点感知 Cursor.set_* 去重（兼容 BongoCat 等置顶悬浮窗）"]
     MenuPhys --> Flush
     Scene["GameScene::OnDestroy()<br/>(歌曲结束 / 重开 / 退出)"] --> Reap["[Layer 6] 补齐遗漏的音频时钟线程停止与 FMOD 句柄释放<br/>(isRunning=false -> mre.Set -> Join(500ms) -> Dispose)"]
+    Video["VideoPlayer / Boss CG<br/>& RenderTexture 生命周期"] --> VidFix["[Layer 7] 强制 skipOnDrop + 按屏幕分辨率等比封顶 2560×1440 RT（绝不跳过视频）<br/>[Layer 8] 补全 C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect 的 Object.Destroy(rt)<br/>[Layer 9] Wine/CrossOver 检测 + 可选 FMOD DSP 缓冲覆盖"]
 ```
 
 ### 为什么 100% 不影响原版判定与成绩合法性？
 - **打歌输入流绝对零篡改**：永不合并、丢弃或改写打歌期间（`CursorMode.Locked`）的任何原始 `MousePosition` 数据包，每一个包的 `StopwatchTime`、`DeltaVector2Value`、方向反转触发的 `FlickWindow.Clear()`、音频时钟同步与逐包 `EvaluateChart()` 均与原版 **bit-for-bit 完全一致**。
-- **Layer 6 仅在销毁旧场景时运行**：`GameScene::OnDestroy()` 只在歌曲结束/退出/重开卸载场景后执行，**绝不触碰当前正在游玩曲目的活跃音频时钟线程**；且后置执行，若未来官方修复了该泄漏，本 Hook 会自动识别并静默无操作。
-- **零硬编码偏移、零混淆符号名、零后台线程**：全部 20 个 Hook、IL2CPP ABI 头尺寸、枚举常量、`InputEvent` / `RingBuffer<T>` 及 `GameScene` 音频追踪器布局均通过未混淆公开符号在运行时动态结构反射；初始化线程完成后立即退出（**0 常驻后台线程**），不修改任何游戏原文件或存档。
+- **绝不跳过任何视频**：Layer 7 仅保证解码滞后时安全丢帧（`skipOnDrop=true`）并把超出显示器的 2560×1440 离屏 RT 等比缩放到屏幕尺寸，任何过场 / 魔王曲 BGA 均完整播放。
+- **Layer 6 & Layer 8 仅在销毁旧对象/场景时运行**：严格后置执行，**绝不触碰活跃音频线程或正在渲染的 `RenderTexture`**；且具备前向兼容性，若未来官方修复了泄漏会自动无操作。
+- **零硬编码偏移、零混淆符号名、零后台线程**：全部 29 个 Hook、IL2CPP ABI 头尺寸、枚举常量、`InputEvent` / `RingBuffer<T>`、`RenderTexture` 字段及 `GameScene` 音频追踪器布局均通过未混淆公开符号在运行时动态结构反射；初始化线程完成后立即退出（**0 常驻后台线程**），不修改任何游戏原文件或存档。
 
 ---
 
@@ -117,7 +128,7 @@ flowchart LR
 1. 在 **Thunderstore**（`in-falsus` 社区）或模组管理器（**Gale / r2modman / Thunderstore Mod Manager**）中搜索并安装 **`InFalsusPerfPatch`**（自动依赖 `BepInEx-BepInExPack_IL2CPP` ≥ `6.0.755`）。
    - 也可下载 GitHub Release 中的 `InFalsusPerfPatch-Thunderstore.zip`，在 Gale / r2modman 中选择 **Import local mod** 导入。
 2. 直接通过管理器启动游戏即可生效，无需向游戏根目录复制任何文件，Linux/macOS 玩家也无需额外配置 `hid=n,b`（仅需 BepInEx 自身的 `winhttp=n,b`）。
-3. 可直接在管理器的 **Config Editor** 中图形化开关全部 6 层优化与卡顿诊断阈值（`BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg`），日志默认输出至 `BepInEx/LogOutput.log`。
+3. 可直接在管理器的 **Config Editor** 中图形化开关全部优化层与可选调优项（`BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg`），日志默认输出至 `BepInEx/LogOutput.log`。
    - *(内置进程级单例锁：即便同时存在根目录 `hid.dll` 也只会激活一次，绝不冲突。)*
 
 ### 方式二：独立 `hid.dll` 安装（纯原版玩家 / 手动安装）
@@ -195,12 +206,19 @@ In Falsus Performance Patch starting (hid.dll proxy)
 | `enabled` | `1` | 总开关（`0` = 临时停用全部优化，便于 A/B 对比测试） |
 | `target_process` | *(留空)* | 可选进程名过滤；留空则自动检测同目录存在 `GameAssembly.dll` 的 Unity IL2CPP 进程 |
 | `fix_physics_raycast` | `1` | Layer 1：打歌跳过 `SyncTransforms`、`RaycastNonAlloc`、`Camera.ScreenPointToRay`；菜单每帧最多 1 次同步 |
-| `fix_cursor_spam` | `1` | Layer 2：修复反转布尔 Bug，跳过重复的 `Cursor.set_visible` / `Cursor.set_lockState` |
-| `cache_display_metrics` | `1` | Layer 3：缓存 `Display.systemWidth/Height`、`Screen.width/height` 与 `Application.platform` |
+| `fix_cursor_spam` | `1` | Layer 2：全进程去重 `Cursor.set_visible` / `Cursor.set_lockState`（修复反转布尔 Bug，并在窗口焦点切换时自动穿透一次防止与 BongoCat 等叠加窗体脱同步） |
+| `cache_display_metrics` | `1` | Layer 3：缓存 `Display.main`、`Display.systemWidth/Height`、`Screen.width/height` 与 `Application.platform` |
 | `display_cache_refresh_ms` | `500` | `Display` 缓存定时刷新间隔（ms，窗口缩放时立即刷新） |
 | `coalesce_menu_mouse` | `1` | Layer 4：仅在非锁光标菜单内合并单帧连续 `MousePosition`（打歌永不合并） |
-| `batch_gameplay_visuals` | `1` | Layer 5：打歌期间对单帧内重复触发的光标 `Transform`（含 `get_position` 读前局部同步）与 `Material`（`SetFloat` / `SetTextureOffset` / `set_color`）属性写入批处理去重 |
+| `batch_gameplay_visuals` | `1` | Layer 5：打歌期间对单帧内重复触发的光标 `Transform`（含 `get_position` 读前局部同步）、`Component.transform` 与 `Material`（`SetFloat` / `SetTextureOffset` / `set_color`）属性批处理去重 |
 | `fix_audio_thread_leak` | `1` | Layer 6：修复 `GameScene::OnDestroy()` 泄漏 1000 Hz 音频时钟线程与 FMOD 句柄的官方 Bug |
+| `optimize_video_player` | `1` | Layer 7A（默认开启，无损）：确保 `VideoPlayer.skipOnDrop=true` 并启用视频 `RenderTexture` 分辨率封顶（**绝不跳过视频**） |
+| `video_rt_cap_to_screen` | `1` | Layer 7A（默认开启，无损）：将超分辨率 2560×1440 视频 `RenderTexture` 等比封顶至当前屏幕分辨率（1080p 显存带宽直降 44%） |
+| `video_rt_max_height` | `0` | Layer 7B（默认关闭，低配/CrossOver 可选）：视频 `RenderTexture` 硬上限高度（`0` = 仅按屏幕封顶；如设为 `720` 或 `540` 可进一步降负） |
+| `reduce_post_process_blur` | `0` | Layer 7B（默认关闭，可选）：设为 `1` 时强制 `BlurRendererFeature` 改走游戏自带的降采样模糊路径而非全分辨率高质模糊 |
+| `fix_rt_leak` | `1` | Layer 8（默认开启，无损）：在 `C2DVideoPlayer.OnDestroy`、`GenericMeshVideoPlayer.OnDestroy`、`JudgementLineMeshEffect.OnDisable` 后补调 `Object.Destroy()` 回收泄漏的原生 `RenderTexture` |
+| `fmod_dsp_buffer_length` | `0` | Layer 9（默认关闭，可选）：覆盖 FMOD DSP Buffer 采样数（`0` = 保持原版 `256`；CrossOver 音频抖动时可尝试 `512`） |
+| `fmod_dsp_num_buffers` | `0` | Layer 9（默认关闭，可选）：覆盖 FMOD DSP Buffer 数量（`0` = 保持原版 `3`；CrossOver 可尝试 `4`；注：根治每局 +80~90ms 错位靠 Layer 6–8） |
 | `il2cpp_init_grace_ms` | `300` | 纯原版模式下 IL2CPP 运行时就绪后的启动宽限时间（ms） |
 | `init_timeout_sec` | `60` | 纯原版模式下等待 `GameAssembly.dll` 与程序集就绪的最大超时（秒） |
 | `bepinex_compat_mode` | `auto` | BepInEx 协同模式（`auto` = 自动探测 `doorstop_config.ini`/`coreclr.dll`，`1` = 强制等待主窗口就绪，`0` = 关闭） |
@@ -234,6 +252,7 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_ring_coalesce.cpp 
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -o /tmp/test_visual_batch && /tmp/test_visual_batch && rm -f /tmp/test_visual_batch
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix && rm -f /tmp/test_audio_leak_fix
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat && rm -f /tmp/test_bepinex_compat
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v13_features.cpp -o /tmp/test_v13_features && /tmp/test_v13_features && rm -f /tmp/test_v13_features
 ```
 
 ---

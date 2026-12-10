@@ -1,4 +1,5 @@
 #include "config.h"
+#include "video_opt.h"
 
 #include <windows.h>
 
@@ -148,6 +149,19 @@ void LoadPerfFixConfig(const std::wstring& exeDir) {
             else if (key == "coalesce_menu_mouse") g_cfg.coalesce_menu_mouse = ParseBool(val, true);
             else if (key == "batch_gameplay_visuals") g_cfg.batch_gameplay_visuals = ParseBool(val, true);
             else if (key == "fix_audio_thread_leak") g_cfg.fix_audio_thread_leak = ParseBool(val, true);
+            else if (key == "optimize_video_player") g_cfg.optimize_video_player = ParseBool(val, true);
+            else if (key == "video_rt_cap_to_screen") g_cfg.video_rt_cap_to_screen = ParseBool(val, true);
+            else if (key == "video_rt_max_height") {
+                g_cfg.video_rt_max_height = mousefix::ClampVideoMaxHeight(ParseInt(val, 0));
+            }
+            else if (key == "reduce_post_process_blur") g_cfg.reduce_post_process_blur = ParseBool(val, false);
+            else if (key == "fix_rt_leak") g_cfg.fix_rt_leak = ParseBool(val, true);
+            else if (key == "fmod_dsp_buffer_length") {
+                g_cfg.fmod_dsp_buffer_length = mousefix::ClampFmodDspBufferLength(ParseInt(val, 0));
+            }
+            else if (key == "fmod_dsp_num_buffers") {
+                g_cfg.fmod_dsp_num_buffers = mousefix::ClampFmodDspNumBuffers(ParseInt(val, 0));
+            }
             else if (key == "gameplay_coalesce_ms") {
                 if (ParseDouble(val, 0.0) > 0.0) {
                     g_cfg.legacy_gameplay_coalesce_ignored = true;
@@ -202,6 +216,15 @@ void ApplyExternalPerfFixConfig(const PerfFixExternalConfig& cfg, bool initialLo
     g_cfg.coalesce_menu_mouse = (cfg.coalesce_menu_mouse != 0);
     g_cfg.batch_gameplay_visuals = (cfg.batch_gameplay_visuals != 0);
     g_cfg.fix_audio_thread_leak = (cfg.fix_audio_thread_leak != 0);
+    if (mousefix::HasExternalConfigV2Fields(cfg)) {
+        g_cfg.optimize_video_player = (cfg.optimize_video_player != 0);
+        g_cfg.video_rt_cap_to_screen = (cfg.video_rt_cap_to_screen != 0);
+        g_cfg.video_rt_max_height = mousefix::ClampVideoMaxHeight(cfg.video_rt_max_height);
+        g_cfg.reduce_post_process_blur = (cfg.reduce_post_process_blur != 0);
+        g_cfg.fix_rt_leak = (cfg.fix_rt_leak != 0);
+        g_cfg.fmod_dsp_buffer_length = mousefix::ClampFmodDspBufferLength(cfg.fmod_dsp_buffer_length);
+        g_cfg.fmod_dsp_num_buffers = mousefix::ClampFmodDspNumBuffers(cfg.fmod_dsp_num_buffers);
+    }
     g_cfg.log_enabled = (cfg.log_enabled != 0);
     g_cfg.log_stats_interval_sec = mousefix::ClampNonNegative(cfg.log_stats_interval_sec);
     g_cfg.log_hitch_ms = mousefix::ClampNonNegative(cfg.log_hitch_ms);

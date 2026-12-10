@@ -326,6 +326,115 @@ this.audioClockTracker = null;
 
 ---
 
+### Defect #7 (Added in v1.3.0): Native `RenderTexture` Leak (`Release()` Without `Object.Destroy()`)
+
+- **Functions & Locations**:
+  - `Game.dll::ifapp.Game.UI.C2DVideoPlayer::OnDestroy()` (`RVA 0x6ac180..0x6ac4d4`, calls `RenderTexture::Release` at `0x6ac40a`)
+  - `Game.dll::ifapp.Game.UI.GenericMeshVideoPlayer::OnDestroy()` (`RVA 0x6ad5d0..0x6ad7b2`, calls `RenderTexture::Release` at `0x6ad72b`)
+  - `Game.dll::.JudgementLineMeshEffect::OnDisable()` (`RVA 0x475830..0x4759be`, calls `RenderTexture::Release` 3× at `0x475902`, `0x475937`, `0x47596f`)
+- **Whole-Binary Xref Audit**:
+  - Across all 9 `RenderTexture::.ctor(RenderTextureDescriptor)` (`RVA 0x21dd030`) and 10 `RenderTexture::Release()` (`RVA 0x21dc1c0`) sites in game code, these three high-frequency components call `rt.Release()` and null their managed field **without calling `UnityEngine.Object.Destroy(rt)`**.
+  - Meanwhile, `Resources.UnloadUnusedAssets()` has **0 callers** (stripped by IL2CPP) and `GC.Collect()` has **0 callers**. While `Release()` frees the GPU backing surface, the native C++ `UnityEngine::RenderTexture` wrapper objects accumulate across every song (`JudgementLineMeshEffect` ×3 RTs) and every video playback during 10–20 hour sessions.
+
+#### Disassembly Proof
+
+```asm
+; --- (A) C2DVideoPlayer::OnDestroy (0x6ac3d2 .. 0x6ac413) ---
+1806ac3d9: 48 8b 5f 30          mov    rbx, QWORD PTR [rdi+0x30]  ; this.renderTexture
+1806ac3f2: e8 99 18 b6 01       call   0x18220dc90                ; UnityEngine.Object::op_Implicit(rt)
+1806ac3f9: 74 18                je     0x1806ac413
+1806ac40a: e8 b1 fd b2 01       call   0x1821dc1c0                ; RenderTexture::Release()
+1806ac40f: 48 89 6f 30          mov    QWORD PTR [rdi+0x30], rbp  ; this.renderTexture = null (no Object::Destroy!)
+
+; --- (B) GenericMeshVideoPlayer::OnDestroy (0x6ad6f9 .. 0x6ad738) ---
+1806ad6f9: 48 8b 7b 40          mov    rdi, QWORD PTR [rbx+0x40]  ; this.renderTexture
+1806ad72b: e8 90 ea b2 01       call   0x1821dc1c0                ; RenderTexture::Release()
+1806ad730: 48 c7 43 40 00 00 00 00 mov QWORD PTR [rbx+0x40], 0x0  ; this.renderTexture = null (no Object::Destroy!)
+
+; --- (C) JudgementLineMeshEffect::OnDisable (0x4758eb .. 0x475974, 3 RTs per song exit/retry) ---
+1804758eb: e8 70 d3 b4 01       call   0x181fc2c60                ; RTHandle::Release(rtHandle1)
+180475902: e8 b9 68 d6 01       call   0x1821dc1c0                ; rt1.Release() ([rbx+0x78])
+180475907: 48 89 7b 78          mov    QWORD PTR [rbx+0x78], rdi  ; rt1 = null (no Object::Destroy! Repeated for +0x80 & +0x88)
+```
+
+#### Equivalent C# Reconstruction & Suggested Upstream Fix
+
+```csharp
+// Actual binary behavior
+if (this.renderTexture)
+{
+    this.renderTexture.Release();
+    this.renderTexture = null; // BUG: native RenderTexture object never destroyed
+}
+
+// Suggested upstream fix:
+if (this.renderTexture)
+{
+    this.renderTexture.Release();
+    UnityEngine.Object.Destroy(this.renderTexture);
+    this.renderTexture = null;
+}
+```
+
+---
+
+### Defect #8 (Added in v1.3.0): 2560×1440 CPU-Decoded VP8 Boss CG Videos + Uncapped Target `RenderTexture` + Full-Res HQ Blur
+
+- **Assets & Functions**:
+  - 11 Boss intro BGA Addressables bundles (`Albedo/CodeLeviathan/Enigma/Zetta/PhylaXron/...-BGAIntro.webm`) are **145.6–169.9 MB each** (**1.72 GB total**). Parsing their WebM EBML headers confirms **`V_VP8`** at **`2560 × 1440`** (some with alpha).
+  - Unity Windows/Wine decodes WebM VP8 **100% on the CPU (`libvpx`)** with zero GPU hardware decode, uploading ~14.7 MB RGBA frames per tick.
+  - `VideoPlayer::set_skipOnDrop` has **0 callers** globally, and `C2DVideoPlayer::_ne` (`0x6ad22a`) / `GenericMeshVideoPlayer::_Te` (`0x6adca8`) always allocate full `2560 × 1440` `RenderTexture`s even on 1080p or 720p displays.
+  - This explains why high-end desktop CPUs never notice Boss CG stutter while laptops, integrated GPUs, and macOS CrossOver (Rosetta 2 translating `libvpx`) drop frames sharply.
+  - Note: All 5 URP `ScriptableRendererFeature` passes in `Game.Common.Rendering.dll` (`Blur`, `AnalogGlitch`, `ChromaticAberration`, `Crt`, `GlassEffect`) were verified to early-out properly when intensity is `0`; when active, `RuntimeRendererFeaturesAccess::SetBlur` (`RVA 0x46bc80`) toggles `BlurSettings.IsHigherResolution` (`+0x14`).
+
+#### Disassembly Proof & Equivalent C#
+
+```asm
+; C2DVideoPlayer::_ne (0x6ad1fa .. 0x6ad263)
+1806ad22a: e8 01 fe b2 01       call   0x1821dd030                ; new RenderTexture(desc) (native 2560x1440)
+1806ad25f: e8 dc 73 f1 01       call   0x1825c4640                ; videoPlayer.set_targetTexture(rt)
+
+; RuntimeRendererFeaturesAccess::SetBlur (0x46bc80 .. 0x46bcd7)
+18046bca9: f3 0f 11 50 10       movss  DWORD PTR [rax+0x10], xmm2 ; settings.BlurAmount = blurAmount
+18046bccf: 44 88 48 14          mov    BYTE PTR [rax+0x14], r9b   ; settings.IsHigherResolution = isHigherResolution
+```
+
+```csharp
+// Layer 7A (default ON, lossless, NEVER skips videos):
+// - Enforces videoPlayer.skipOnDrop = true on Prepare() / Play()
+// - Caps oversized 2560x1440 RenderTexture to current Screen.width x Screen.height before Prepare()
+//   (44% fewer pixels at 1080p, 75% fewer at 720p; optional video_rt_max_height for low-spec)
+// Layer 7B (default OFF): optional SetBlur(..., isHigherResolution: false) uses built-in downsampled blur.
+```
+
+---
+
+### Defect #9 & Platform Amplifiers (Added in v1.3.0): CrossOver A/V Offset Drift & BongoCat Mouse Overlay Stutter
+
+- **CrossOver / Wine Progressive +80–90 ms Per-Song A/V Desync**:
+  - `ifapp_fmod_native.dll!ifapp_fmod_clock_tracking_try_get_calculated` (`0x1800021a0..0x180002202`) extrapolates audio time via a DSP-callback seqlock + `QueryPerformanceCounter`, completely independent of Unity's render framerate.
+  - `Game.Audio` initializes FMOD with default **`256 samples × 3 buffers` (~16 ms)** (`0x443236..0x443398` → `FMOD.System::setDSPBufferSize` `0x43bd30`).
+  - On low-RAM macOS CrossOver, each leaked 1000 Hz `AudioClockTracker` thread (Defect #6) + leaked native `RenderTexture`s (Defect #7) compounds render/present queue latency every single song while hardware-clocked audio keeps playing smoothly — producing severe A/V desync until restart.
+- **BongoCat Overlay + Mouse Movement Amplitude Scaling**:
+  - BongoCat installs a global `WH_MOUSE_LL` hook and renders a topmost transparent layered window (`WS_EX_TOPMOST | WS_EX_LAYERED`), forcing Windows DWM out of DirectFlip/Independent Flip. Larger/faster mouse sweeps produce more raw packets per frame, amplifying Defects #1–#5 plus external `Cursor.set_visible` calls (`StoryScene` `0x542b67` / `0x543fb4`, coroutine `0x5676e5`), 4× per-packet `Display.get_main()` (`0x21998e0`), and 2× per-packet `Component.get_transform()` in `Track::_BBA` (`0x673013` / `0x673047`).
+  - v1.3.0 expands Layer 2 to process-wide focus-aware cursor deduplication (`Application.isFocused`), adds `Display.get_main()` caching to Layer 3, and adds per-frame `Component.get_transform()` caching to Layer 5 (still 0 gameplay coalescing).
+
+```asm
+; Game.Audio FMOD default DSP buffer (0x443236 .. 0x443398)
+180443236: c7 44 24 50 00 01 00 00 mov DWORD PTR [rsp+0x50], 0x100  ; 256 samples
+18044323e: c7 84 24 88 00 00 00 03 mov DWORD PTR [rsp+0x88], 0x3    ; 3 buffers (~16ms)
+180443398: e8 93 89 ff ff          call 0x18043bd30                 ; FMOD.System::setDSPBufferSize(256, 3)
+
+; ifapp_fmod_native.dll clock extrapolation (0x1800021ac .. 0x1800021ff)
+1800021ac: 48 8b 1d c5 9a 01 00 mov    rbx, QWORD PTR [rip+0x19ac5] ; lastDspSamples
+1800021b3: 48 8b 15 c6 9a 01 00 mov    rdx, QWORD PTR [rip+0x19ac6] ; lastQpcTicks
+1800021eb: 48 2b ea             sub    rbp, rdx                     ; deltaTicks = nowQpc - lastQpcTicks
+1800021f7: e8 44 fd ff ff       call   0x180001f40                  ; TicksToSamples(deltaTicks, sampleRate)
+1800021fc: 48 03 c3             add    rax, rbx                     ; audioSamples independent of Unity FPS
+```
+
+---
+
 ## 3. Zero-Trust Independent Verification (No Patch Required)
 
 ### Method A: 60-Second Vanilla Repro (Task Manager Only)
@@ -359,7 +468,19 @@ Verified output against official `v1.0.7b` (BuildID `26151514`):
        OnDestroy_disposed_field_offsets: ['0x170', '0x180', '0x178', '0x1a0', '0x190', '0x1b0', '0x1c0']
        OnDestroy_touches_0x1e8: False
        StopAndDispose_0x43d590_global_callers: ['0x70960f']
-Summary: 6/6 checks verified against binary.
+[PASS] Bug #7 (v1.3.0): C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect Release() RTs without Object.Destroy()
+       C2DVideoPlayer_OnDestroy_Release_0x6ac40a: 0x21dc1c0
+       GenericMeshVideoPlayer_OnDestroy_Release_0x6ad72b: 0x21dc1c0
+       JudgementLineMeshEffect_OnDisable_3x_Release: ['0x21dc1c0', '0x21dc1c0', '0x21dc1c0']
+       Object_Destroy_calls_in_RT_teardown_blocks: 0
+[PASS] Bug #8 (v1.3.0): Uncapped VideoPlayer RT (0 skipOnDrop callers) & FMOD default 256x3 DSP buffer
+       VideoPlayer_set_skipOnDrop_global_callers: 0
+       C2DVideoPlayer_rt_ctor_0x6ad22a: 0x21dd030
+       C2DVideoPlayer_set_targetTexture_0x6ad25f: 0x25c4640
+       FMOD_default_dsp_256_bytes_0x443236: c744245000010000
+       FMOD_default_numbuf_3_bytes_0x44323e: c784248800000003000000
+       FMOD_setDSPBufferSize_call_0x443398: 0x43bd30
+Summary: 8/8 checks verified against binary.
 ```
 
 ### Method C: Unedited Live Telemetry (`v1.0.1` `infalsus_perf_fix.log`)

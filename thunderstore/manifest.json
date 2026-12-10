@@ -1,8 +1,8 @@
 {
   "name": "InFalsusPerfPatch",
-  "version_number": "1.2.0",
+  "version_number": "1.3.0",
   "website_url": "https://github.com/Nanagokyuu/InFalsusPerfPatch",
-  "description": "Fixes high-polling-rate mouse FPS drops (L1-L5) and multi-hour 1000Hz audio thread leaks (L6) in In Falsus via pure native C++ hooks. 100% vanilla judgment preserved.",
+  "description": "Fixes mouse/BongoCat FPS drops (L1-L5), 1000Hz audio thread leaks (L6), 2K VP8 Boss CG overhead (L7), RenderTexture leaks (L8), and CrossOver audio diagnostics (L9). 100% vanilla judgment preserved.",
   "dependencies": [
     "BepInEx-BepInExPack_IL2CPP-6.0.755"
   ]

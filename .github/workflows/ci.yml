@@ -40,6 +40,7 @@ jobs:
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -o /tmp/test_visual_batch && /tmp/test_visual_batch
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v13_features.cpp -o /tmp/test_v13_features && /tmp/test_v13_features
 
       - name: Syntax-check scripts
         run: |

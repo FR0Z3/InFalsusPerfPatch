@@ -3,7 +3,7 @@
 In Falsus (v1.0.7b / Steam BuildID 26151514) Read-Only Static Bug Verifier
 =========================================================================
 
-Independently verifies all 6 performance defects directly against a local copy
+Independently verifies all 8 performance defects directly against a local copy
 of `GameAssembly.dll` using only Python 3's standard library.
 
 - Strictly read-only: never modifies game files, never executes game code.
@@ -63,6 +63,12 @@ RVA = {
     "ManualResetEventSlim::Wait(TimeSpan)": 0x1967830,
     "ManualResetEventSlim::Reset": 0x1967220,
     "TimeSpan::FromMilliseconds": 0x191B5D0,
+    "RenderTexture::.ctor(desc)": 0x21DD030,
+    "RenderTexture::Release": 0x21DC1C0,
+    "Object::Destroy(obj)": 0x220AA10,
+    "VideoPlayer::set_targetTexture": 0x25C4640,
+    "VideoPlayer::set_skipOnDrop": 0x25C3EC0,
+    "FMOD.System::setDSPBufferSize": 0x43BD30,
 }
 
 
@@ -200,6 +206,8 @@ def verify_all(pe: PE64Image) -> Dict:
             RVA["Material::SetTextureOffset(int,Vec2)"],
             RVA["Material::SetTextureOffsetImpl"],
             RVA["Material::set_color"],
+            RVA["VideoPlayer::set_skipOnDrop"],
+            RVA["RenderTexture::Release"],
         ]
     )
 
@@ -429,6 +437,76 @@ def verify_all(pe: PE64Image) -> Dict:
         }
     )
 
+    # --- Bug #7 (v1.3.0): RenderTexture::Release() without Object::Destroy() ---
+    c2d_rt_release = pe.resolve_rel32_branch(0x6AC40A, 0xE8)
+    mesh_rt_release = pe.resolve_rel32_branch(0x6AD72B, 0xE8)
+    jl_rt_releases = [
+        pe.resolve_rel32_branch(0x475902, 0xE8),
+        pe.resolve_rel32_branch(0x475937, 0xE8),
+        pe.resolve_rel32_branch(0x47596F, 0xE8),
+    ]
+    c2d_destroy_hits = pe.scan_calls_in_range(
+        0x6AC3D2, 0x6AC414, {RVA["Object::Destroy(obj)"]: "Object::Destroy"}
+    )
+    mesh_destroy_hits = pe.scan_calls_in_range(
+        0x6AD6F2, 0x6AD739, {RVA["Object::Destroy(obj)"]: "Object::Destroy"}
+    )
+    jl_destroy_hits = pe.scan_calls_in_range(
+        0x4758E0, 0x475980, {RVA["Object::Destroy(obj)"]: "Object::Destroy"}
+    )
+    bug7_ok = (
+        c2d_rt_release == RVA["RenderTexture::Release"]
+        and mesh_rt_release == RVA["RenderTexture::Release"]
+        and all(x == RVA["RenderTexture::Release"] for x in jl_rt_releases)
+        and len(c2d_destroy_hits) == 0
+        and len(mesh_destroy_hits) == 0
+        and len(jl_destroy_hits) == 0
+    )
+    report["checks"].append(
+        {
+            "id": "bug7_rendertexture_native_leak",
+            "title": "Bug #7 (v1.3.0): C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect Release() RTs without Object.Destroy()",
+            "passed": bug7_ok,
+            "evidence": {
+                "C2DVideoPlayer_OnDestroy_Release_0x6ac40a": hex(c2d_rt_release) if c2d_rt_release else None,
+                "GenericMeshVideoPlayer_OnDestroy_Release_0x6ad72b": hex(mesh_rt_release) if mesh_rt_release else None,
+                "JudgementLineMeshEffect_OnDisable_3x_Release": [hex(x) if x else None for x in jl_rt_releases],
+                "Object_Destroy_calls_in_RT_teardown_blocks": len(c2d_destroy_hits) + len(mesh_destroy_hits) + len(jl_destroy_hits),
+            },
+        }
+    )
+
+    # --- Bug #8 (v1.3.0): Uncapped VideoPlayer RT (0 skipOnDrop callers) & FMOD default 256x3 DSP buffer ---
+    skip_drop_callers = xrefs[RVA["VideoPlayer::set_skipOnDrop"]]
+    c2d_rt_ctor = pe.resolve_rel32_branch(0x6AD22A, 0xE8)
+    c2d_set_target = pe.resolve_rel32_branch(0x6AD25F, 0xE8)
+    fmod_buf_len_bytes = pe.read_bytes(0x443236, 8)  # mov DWORD PTR [rsp+0x50], 0x100 (c7 44 24 50 00 01 00 00)
+    fmod_num_buf_bytes = pe.read_bytes(0x44323E, 11)  # mov DWORD PTR [rsp+0x88], 0x3  (c7 84 24 88 00 00 00 03 00 00 00)
+    fmod_set_dsp_call = pe.resolve_rel32_branch(0x443398, 0xE8)
+    bug8_ok = (
+        len(skip_drop_callers) == 0
+        and c2d_rt_ctor == RVA["RenderTexture::.ctor(desc)"]
+        and c2d_set_target == RVA["VideoPlayer::set_targetTexture"]
+        and fmod_buf_len_bytes == bytes.fromhex("c744245000010000")
+        and fmod_num_buf_bytes == bytes.fromhex("c784248800000003000000")
+        and fmod_set_dsp_call == RVA["FMOD.System::setDSPBufferSize"]
+    )
+    report["checks"].append(
+        {
+            "id": "bug8_video_rt_and_fmod_dsp",
+            "title": "Bug #8 (v1.3.0): Uncapped VideoPlayer RT (0 skipOnDrop callers) & FMOD default 256x3 DSP buffer",
+            "passed": bug8_ok,
+            "evidence": {
+                "VideoPlayer_set_skipOnDrop_global_callers": len(skip_drop_callers),
+                "C2DVideoPlayer_rt_ctor_0x6ad22a": hex(c2d_rt_ctor) if c2d_rt_ctor else None,
+                "C2DVideoPlayer_set_targetTexture_0x6ad25f": hex(c2d_set_target) if c2d_set_target else None,
+                "FMOD_default_dsp_256_bytes_0x443236": fmod_buf_len_bytes.hex(),
+                "FMOD_default_numbuf_3_bytes_0x44323e": fmod_num_buf_bytes.hex(),
+                "FMOD_setDSPBufferSize_call_0x443398": hex(fmod_set_dsp_call) if fmod_set_dsp_call else None,
+            },
+        }
+    )
+
     report["all_passed"] = all(c["passed"] for c in report["checks"])
     return report
 
@@ -460,7 +538,7 @@ def print_human(report: Dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only static verifier for the 6 documented bugs in In Falsus (GameAssembly.dll)."
+        description="Read-only static verifier for the 8 documented bugs in In Falsus (GameAssembly.dll)."
     )
     parser.add_argument("game_assembly_dll", help="Path to GameAssembly.dll")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")

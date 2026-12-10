@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0
+- **Layers 2 / 3 / 5 Hardening (BongoCat & High-Polling-Rate Mouse)**:
+  - Expanded `Cursor.set_visible` / `Cursor.set_lockState` deduplication process-wide (covering `StoryScene` and coroutines outside `InputManager`) with focus-transition pass-through (`Application.isFocused`) so OS cursor state never desyncs with overlays like BongoCat.
+  - Added `Display.get_main()` caching in Layer 3 (eliminating 4× per-packet icalls in `OnInputSystemEvent`).
+  - Added lightweight per-frame `Component.get_transform()` caching inside Layer 5 locked-cursor gameplay updates (zero mouse coalescing; 100% vanilla judgment preserved).
+- **Layer 7 (Boss CG / 2560×1440 VP8 VideoPlayer & Optional Blur Tuning)**:
+  - Default-ON lossless hardening: enforces `VideoPlayer.skipOnDrop = true` and caps oversized 2560×1440 Boss CG/BGA `RenderTexture`s to current screen resolution (never skips videos).
+  - Optional default-OFF settings for low-spec / CrossOver devices: `VideoRtMaxHeight` (e.g. `720`/`540`) and `ReducePostProcessBlur` (uses built-in downsampled blur path instead of full-res HQ blur).
+- **Layer 8 (Native `RenderTexture` Leak Fix)**:
+  - Dynamically reflects and calls `UnityEngine.Object.Destroy()` on leaked `RenderTexture` objects that `C2DVideoPlayer.OnDestroy()`, `GenericMeshVideoPlayer.OnDestroy()`, and `JudgementLineMeshEffect.OnDisable()` only `Release()`d without destroying.
+- **Layer 9 (Wine / CrossOver & FMOD DSP Diagnostics)**:
+  - Logs detected Wine/CrossOver runtime version and `FMOD.System.setDSPBufferSize` configuration, plus optional default-OFF `FmodDspBufferLength` / `FmodDspNumBuffers` overrides.
+- Upgraded versioned C-ABI to `v2` (backwards-compatible with `v1`).
+
 ## 1.2.0
 - Added official **Thunderstore / BepInEx 6 (IL2CPP)** plugin package (`InFalsusPerfPatch.BepInEx.dll` + native `InFalsusPerfPatch.dll` core) with full Gale / r2modman isolated profile support.
 - Added versioned C-ABI (`PerfFix_InitializeEx`, `PerfFix_UpdateRuntimeConfig`, `PerfFix_Shutdown`) allowing live hot-toggling of all 6 optimization layers and diagnostics from BepInEx config.

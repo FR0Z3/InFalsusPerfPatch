@@ -5,7 +5,9 @@
 
 extern "C" {
 
-constexpr uint32_t kPerfFixApiVersion = 1;
+constexpr uint32_t kPerfFixApiVersionV1 = 1;
+constexpr uint32_t kPerfFixApiVersion = 2;
+constexpr uint32_t kPerfFixConfigSizeV1 = 80;
 
 enum PerfFixLogLevel : int32_t {
     kPerfFixLogInfo = 0,
@@ -45,19 +47,40 @@ struct PerfFixExternalConfig {
     int32_t write_file_log;
     const uint16_t* log_dir_utf16;
     PerfFixLogCallback log_callback;
+
+    // API v2 additions (v1.3.0): Layers 7, 8, 9 (appended at offset 80 for v1 binary compatibility)
+    int32_t optimize_video_player;    // Layer 7A: skipOnDrop=true & video RT capping master switch (default 1)
+    int32_t video_rt_cap_to_screen;   // Layer 7A: cap VideoPlayer RenderTexture to screen resolution (default 1)
+    int32_t video_rt_max_height;      // Layer 7B: optional lower height cap (0 = disabled, e.g. 720 / 540)
+    int32_t reduce_post_process_blur; // Layer 7B: optional force downsampled BlurRendererFeature (default 0)
+    int32_t fix_rt_leak;              // Layer 8: destroy leaked RenderTextures in VideoPlayer & JudgementLine (default 1)
+    int32_t fmod_dsp_buffer_length;   // Layer 9: optional FMOD DSP buffer length override (0 = vanilla)
+    int32_t fmod_dsp_num_buffers;     // Layer 9: optional FMOD DSP buffer count override (0 = vanilla)
+    int32_t reserved_v2_pad;          // Reserved (must be 0; keeps 8-byte alignment)
 };
 
-static_assert(sizeof(PerfFixExternalConfig) == 80,
-              "PerfFixExternalConfig must stay 80 bytes on 64-bit platforms");
+static_assert(offsetof(PerfFixExternalConfig, optimize_video_player) == kPerfFixConfigSizeV1,
+              "PerfFixExternalConfig v1 prefix must remain 80 bytes");
+static_assert(sizeof(PerfFixExternalConfig) == 112,
+              "PerfFixExternalConfig v2 must stay 112 bytes on 64-bit platforms");
 
 } // extern "C"
 
 namespace mousefix {
 
 inline bool IsValidExternalConfigHeader(const PerfFixExternalConfig* cfg) {
-    return cfg != nullptr &&
-           cfg->struct_size == sizeof(PerfFixExternalConfig) &&
-           cfg->api_version == kPerfFixApiVersion;
+    if (!cfg) return false;
+    if (cfg->api_version == kPerfFixApiVersion && cfg->struct_size == sizeof(PerfFixExternalConfig)) {
+        return true;
+    }
+    if (cfg->api_version == kPerfFixApiVersionV1 && cfg->struct_size == kPerfFixConfigSizeV1) {
+        return true;
+    }
+    return false;
+}
+
+inline bool HasExternalConfigV2Fields(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version >= kPerfFixApiVersion && cfg.struct_size >= sizeof(PerfFixExternalConfig);
 }
 
 inline int ClampDisplayRefreshMs(int ms) {

@@ -137,12 +137,20 @@ static void TestPrologueClassification() {
 }
 
 static void TestExternalConfigAbiAndClamping() {
-    static_assert(sizeof(PerfFixExternalConfig) == 80, "ABI struct size mismatch");
+    static_assert(sizeof(PerfFixExternalConfig) == 112, "ABI v2 struct size mismatch");
 
     PerfFixExternalConfig cfg{};
     cfg.struct_size = sizeof(PerfFixExternalConfig);
     cfg.api_version = kPerfFixApiVersion;
     assert(IsValidExternalConfigHeader(&cfg) == true);
+    assert(HasExternalConfigV2Fields(cfg) == true);
+
+    // Backwards compatibility with ABI v1 (80-byte) callers
+    PerfFixExternalConfig cfgV1{};
+    cfgV1.struct_size = kPerfFixConfigSizeV1;
+    cfgV1.api_version = kPerfFixApiVersionV1;
+    assert(IsValidExternalConfigHeader(&cfgV1) == true);
+    assert(HasExternalConfigV2Fields(cfgV1) == false);
 
     assert(IsValidExternalConfigHeader(nullptr) == false);
 

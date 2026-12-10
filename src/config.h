@@ -16,6 +16,16 @@ struct PerfFixConfig {
     bool coalesce_menu_mouse = true;
     bool batch_gameplay_visuals = true;
     bool fix_audio_thread_leak = true;
+    // v1.3.0 Layer 7: VideoPlayer & Boss CG/VFX optimization
+    bool optimize_video_player = true;     // default ON: skipOnDrop=true + screen-capped RT (lossless)
+    bool video_rt_cap_to_screen = true;    // default ON: cap oversized 2560x1440 video RT to screen res
+    int video_rt_max_height = 0;           // default OFF (0): optional lower height cap (e.g. 720, 540)
+    bool reduce_post_process_blur = false; // default OFF: optional force downsampled BlurRendererFeature
+    // v1.3.0 Layer 8: RenderTexture native object leak fix
+    bool fix_rt_leak = true;               // default ON: Object.Destroy() leaked RTs on OnDestroy/OnDisable
+    // v1.3.0 Layer 9: Wine/CrossOver FMOD DSP buffer optional override (default 0 = vanilla)
+    int fmod_dsp_buffer_length = 0;
+    int fmod_dsp_num_buffers = 0;
     bool legacy_gameplay_coalesce_ignored = false;
     bool loaded_legacy_config_file = false;
     bool managed_by_host = false;

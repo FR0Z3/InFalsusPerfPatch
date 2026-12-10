@@ -2,7 +2,7 @@
 
 **语言 / Language**: 简体中文 | [English](TECHNICAL_ANALYSIS.en.md) | [通俗科普版（人话吐槽版）](PLAIN_EXPLAINER.md) | [返回 README](../README.md)
 
-> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）六大性能缺陷的**完整静态反汇编实证、全二进制交叉引用（Xref）统计、零工具原版复现步骤与实机运行日志**。
+> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）九大性能与资源缺陷的**完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具原版复现步骤与实机运行日志**。
 >
 > 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)，供任何人直接对照自己的正版 Steam 文件独立复核。
 
@@ -353,6 +353,172 @@ this.audioClockTracker = null;
 
 ---
 
+### 缺陷 7（v1.3.0 新增）：`C2DVideoPlayer` / `GenericMeshVideoPlayer` / `JudgementLineMeshEffect` 只调用 `RenderTexture.Release()` 遗漏 `Object.Destroy()`
+
+- **函数与位置**：
+  - `Game.dll::ifapp.Game.UI.C2DVideoPlayer::OnDestroy()`：`RVA 0x6ac180..0x6ac4d4`（`RenderTexture::Release` 调用点 `0x6ac40a`）
+  - `Game.dll::ifapp.Game.UI.GenericMeshVideoPlayer::OnDestroy()`：`RVA 0x6ad5d0..0x6ad7b2`（`RenderTexture::Release` 调用点 `0x6ad72b`）
+  - `Game.dll::.JudgementLineMeshEffect::OnDisable()`：`RVA 0x475830..0x4759be`（3 次 `RenderTexture::Release` 调用点 `0x475902` / `0x475937` / `0x47596f`）
+- **全二进制 Xref 审计**：
+  - 全游戏共 **9 处** `RenderTexture::.ctor(RenderTextureDescriptor)`（`RVA 0x21dd030`）、**10 处** `RenderTexture::Release()`（`RVA 0x21dc1c0`）；
+  - 全游戏 **`Resources::UnloadUnusedAssets()` 调用次数 = 0**（已被 IL2CPP 裁剪），**`GC::Collect()` 调用次数 = 0**；
+  - 在 Unity 引擎中，`RenderTexture.Release()` 仅释放底层 GPU 纹理表面，**不会销毁原生 C++ `UnityEngine::RenderTexture` 对象本身**；上述 3 个组件调用 `Release()` 后直接将托管引用置 `null`，导致每次游玩歌曲（判定线特效 ×3 张 RT）与每次播放过场/BGA 视频均永久残留原生 `RenderTexture` 壳对象。
+
+#### 原始 x86-64 汇编片段（三处典型漏销毁现场）
+
+```asm
+; --- (A) C2DVideoPlayer::OnDestroy (0x6ac3d2 .. 0x6ac413) ---
+; 注意：克隆 Material (+0x38) 已在 0x6ac27f 通过销毁辅助 0x50e790 正常释放，但 RenderTexture (+0x30) 漏调 Destroy!
+1806ac3d9: 48 8b 5f 30          mov    rbx, QWORD PTR [rdi+0x30]  ; rbx = this.renderTexture
+1806ac3ef: 48 8b cb             mov    rcx, rbx
+1806ac3f2: e8 99 18 b6 01       call   0x18220dc90                ; UnityEngine.Object::op_Implicit(rt)
+1806ac3f7: 84 c0                test   al, al
+1806ac3f9: 74 18                je     0x1806ac413
+1806ac3fb: 48 8b 4f 30          mov    rcx, QWORD PTR [rdi+0x30]
+1806ac40a: e8 b1 fd b2 01       call   0x1821dc1c0                ; RenderTexture::Release()
+1806ac40f: 48 89 6f 30          mov    QWORD PTR [rdi+0x30], rbp  ; this.renderTexture = null (未调用 Object::Destroy!)
+
+; --- (B) GenericMeshVideoPlayer::OnDestroy (0x6ad6f9 .. 0x6ad738) ---
+1806ad6f9: 48 8b 7b 40          mov    rdi, QWORD PTR [rbx+0x40]  ; rdi = this.renderTexture
+1806ad713: e8 78 05 b6 01       call   0x18220dc90                ; Object::op_Implicit(rt)
+1806ad71a: 74 1c                je     0x1806ad738
+1806ad71c: 48 8b 4b 40          mov    rcx, QWORD PTR [rbx+0x40]
+1806ad72b: e8 90 ea b2 01       call   0x1821dc1c0                ; RenderTexture::Release()
+1806ad730: 48 c7 43 40 00 00 00 00 mov QWORD PTR [rbx+0x40], 0x0  ; this.renderTexture = null (未调用 Object::Destroy!)
+
+; --- (C) JudgementLineMeshEffect::OnDisable (0x4758eb .. 0x475974，每首歌退出/重开必触发 3 次) ---
+1804758eb: e8 70 d3 b4 01       call   0x181fc2c60                ; RTHandle::Release(rtHandle1)
+1804758f4: 48 89 bb 90 00 00 00 mov    QWORD PTR [rbx+0x90], rdi  ; rtHandle1 = null
+180475902: e8 b9 68 d6 01       call   0x1821dc1c0                ; rt1.Release() (来自 [rbx+0x78])
+180475907: 48 89 7b 78          mov    QWORD PTR [rbx+0x78], rdi  ; rt1 = null (未调用 Object::Destroy!)
+; ... [rbx+0x80] (0x475937) 与 [rbx+0x88] (0x47596f) 为完全相同的 Release()+置空 模式
+```
+
+#### 等价 C# 语义还原与建议官方修复
+
+```csharp
+// 当前二进制实际逻辑（三处组件模式一致）
+if (this.renderTexture)
+{
+    this.renderTexture.Release();
+    this.renderTexture = null; // BUG: 缺少 Object.Destroy，原生 RenderTexture 对象持续堆积
+}
+
+// 建议官方修复：
+if (this.renderTexture)
+{
+    this.renderTexture.Release();
+    UnityEngine.Object.Destroy(this.renderTexture);
+    this.renderTexture = null;
+}
+```
+
+---
+
+### 缺陷 8（v1.3.0 新增）：魔王曲 2K（2560×1440）VP8 纯 CPU 软解视频 + 固定原生尺寸 `RenderTexture` + 高清全分辨率模糊
+
+- **资源与函数位置**：
+  - Addressables 资产目录 `infalsus_Data/StreamingAssets/aa/StandaloneWindows64/*.bundle`（11 个魔王曲 `*-BGAIntro.webm` Bundle，单包 **`145.6 MB – 169.9 MB`**，合计 **`1.72 GB`**）；
+  - `Game.dll::ifapp.Game.UI.C2DVideoPlayer::_ne`（`RVA 0x6acf50..0x6ad379`，RT 创建于 `0x6ad22a`）与 `GenericMeshVideoPlayer::_Te`（`RVA 0x6ad990..0x6ade5e`，RT 创建于 `0x6adca8`）；
+  - `Game.Common.Rendering.dll::ifapp.Game.Common.Rendering.RuntimeRendererFeaturesAccess::SetBlur`（`RVA 0x46bc80..0x46bcd7`）。
+- **二进制与资产实证**：
+  - 读取超大 Bundle（如 `d07f889a...bundle` `Zetta-BGAIntro.webm` `169.9 MB`、`a6e2187e...bundle` `PhylaXron-BGAIntro.webm` `166.7 MB`）内嵌 WebM EBML 头，确认全部采用 **`V_VP8`** 编码、`PixelWidth = 2560`、`PixelHeight = 1440`（部分带 Alpha 通道）。
+  - Unity Windows / Wine 对 WebM VP8 **无 GPU 硬件加速，100% 走 `UnityPlayer.dll` 内置 `libvpx` CPU 软解**，每帧需将 `2560×1440 RGBA`（~14.7 MB/帧）上传至 GPU。
+  - 全游戏 **`VideoPlayer::set_skipOnDrop` 调用次数 = 0**；即使玩家屏幕仅为 1080p 或 720p，`C2DVideoPlayer` / `GenericMeshVideoPlayer` 仍固定按 2560×1440 分配目标 `RenderTexture`。
+  - 这同时完美解释了社区两极分化反馈：高配桌面 CPU 软解 1440p VP8 无压力（“从未遇过魔王曲 CG 卡顿”），而轻薄本、核显设备及 macOS CrossOver（Rosetta 2 转译 `libvpx`）会瞬间掉帧。
+  - 此外，核查 `Game.Common.Rendering.dll` 全部 5 个 URP `ScriptableRendererFeature`（`Blur`、`AnalogGlitch`、`ChromaticAberration`、`Crt`、`GlassEffect`）确认它们在强度为 `0` 时均正确提前返回；但在魔王曲激活 `Blur` 且 `IsHigherResolution == true` 时，`BlurRenderPass` 会走全分辨率水平/垂直模糊分支。
+
+#### 原始 x86-64 汇编片段（视频 RT 分配与 `SetBlur` 控制）
+
+```asm
+; --- (A) C2DVideoPlayer::_ne (0x6ad1fa .. 0x6ad263)：按视频原生 2560x1440 创建 RT 并绑定 VideoPlayer ---
+1806ad1fa: e8 61 d9 c5 ff       call   0x18030ab60                ; new RenderTexture(...)
+1806ad22a: e8 01 fe b2 01       call   0x1821dd030                ; RenderTexture::.ctor(desc) (原生 2560x1440)
+1806ad24c: 48 89 6f 30          mov    QWORD PTR [rdi+0x30], rbp  ; this.renderTexture = rt
+1806ad25c: 48 8b d5             mov    rdx, rbp
+1806ad25f: e8 dc 73 f1 01       call   0x1825c4640                ; videoPlayer.set_targetTexture(rt)
+; ... 0x6ad31f: call 0x1825c0150 -> videoPlayer.Prepare()（全程未设置 skipOnDrop 或按屏幕封顶分辨率）
+
+; --- (B) RuntimeRendererFeaturesAccess::SetBlur (0x46bc80 .. 0x46bcd7) ---
+; rcx = this, edx = layerIndex, xmm2 = blurAmount, r9b = isHigherResolution
+18046bc96: 49 8b 44 c0 20       mov    rax, QWORD PTR [r8+rax*8+0x20] ; blurRendererFeature[layerIndex]
+18046bca0: 48 8b 40 20          mov    rax, QWORD PTR [rax+0x20]      ; feature.settings (BlurSettings)
+18046bca9: f3 0f 11 50 10       movss  DWORD PTR [rax+0x10], xmm2     ; settings.BlurAmount = blurAmount
+18046bccf: 44 88 48 14          mov    BYTE PTR [rax+0x14], r9b       ; settings.IsHigherResolution = isHigherResolution
+18046bcd7: c3                   ret
+```
+
+#### 等价 C# 语义还原与补丁无损策略（Layer 7）
+
+```csharp
+// 当前二进制实际逻辑
+var rt = new RenderTexture(clipDesc); // 恒为 2560x1440，无视玩家 1080p/720p 窗口
+this.renderTexture = rt;
+this.videoPlayer.targetTexture = rt;
+this.videoPlayer.Prepare();
+
+// Layer 7A（默认开启，零画质损失，绝不跳过视频）：
+// 1. 在 VideoPlayer.Prepare / Play 前确保 videoPlayer.skipOnDrop = true;
+// 2. 在 VideoPlayer.set_targetTexture(rt) 前，若 rt 宽高超出当前 Screen.width x Screen.height（或可选 video_rt_max_height）：
+//      rt.Release();
+//      rt.width  = cappedWidth;   // 等比缩放并对齐偶数（如 2560x1440 -> 1920x1080，显存带宽直降 44%）
+//      rt.height = cappedHeight;
+// Layer 7B（默认关闭，低配/CrossOver 可选）：
+//    SetBlur(layer, amount, /*isHigherResolution=*/false) -> 改走游戏自带的 Down One / Down Two 降采样模糊路径
+```
+
+---
+
+### 缺陷 9 与平台放大机制实证（v1.3.0 新增）：CrossOver 逐局音画漂移与 BongoCat 鼠标叠加卡顿
+
+1. **CrossOver / Wine 为什么出现“画面卡但音乐不卡、每打一首歌延迟漂移 +80~90ms 直到只能重开”**：
+   - 反汇编 `infalsus_Data/Plugins/x86_64/ifapp_fmod_native.dll`（`0x180001f50` / `0x1800020f0`）证实：音频时钟通过 FMOD DSP 读回调更新 Seqlock（`0x18001bc64`），再由 `ifapp_fmod_clock_tracking_try_get_calculated` 用 `QueryPerformanceCounter` 外推真实时间，**完全独立于 Unity 渲染帧率**。
+   - 反汇编 `Game.Audio` 初始化（`0x443236..0x44339d`）证实：默认 FMOD DSP 缓冲配置为 **`256 samples × 3 buffers`（仅 ~16 ms）**。
+   - 当原版每首歌通过缺陷 6 泄漏 1 条 1000 Hz `AudioClockTracker` 线程 + ~10 MB 内存、并通过缺陷 7 泄漏 3+ 张原生 `RenderTexture` 时，低内存 Mac + CrossOver/Rosetta 2 的渲染/呈帧队列延迟会**随游玩局数线性叠加**，而硬件时钟驱动的 FMOD 音乐毫不卡顿，最终表现为“每打一首歌必须把延迟调高 80–90 ms，直到彻底玩不下去必须重开”。
+2. **BongoCat 为什么导致“一动鼠标必掉帧，移动幅度越大越卡成 PPT”**：
+   - BongoCat 挂全局 `WH_MOUSE_LL` 低级鼠标钩子并在游戏上方叠加透明置顶窗体（`WS_EX_TOPMOST | WS_EX_LAYERED`）实时重绘猫爪，会强制 Windows DWM 退出 Independent Flip / DirectFlip。
+   - 移动幅度越大/速度越快 → 每帧产生更多非零原始鼠标包 → 直接放大原版缺陷 1–5；同时 `InputManager` 外部仍存在额外 `Cursor::set_visible` 调用点（`StoryScene::_OvA` `0x542b67`、`StoryScene::_hP` `0x543fb4`、协程 `0x5676e5`），且 `Track::_BBA`（`0x673013`/`0x673047`）在打歌态每包仍调用 2 次 `Component::get_transform`（`0x21fa4f0`）。
+   - 因此 v1.3.0 将 Layer 2 扩展为**全进程焦点感知去重**（`Application.isFocused` 切换时自动穿透 1 次防止光标脱同步），在 Layer 3 补充缓存 `Display.get_main()`（每包 4 次），并在 Layer 5 增加打歌帧内 `Component.get_transform()` 只读缓存。
+
+#### 原始 x86-64 汇编片段（FMOD DSP 缓冲配置 & `ifapp_fmod_native.dll` 时钟外推）
+
+```asm
+; --- (A) Game.Audio FMOD 默认 DSP Buffer 初始化 (0x443236 .. 0x44339d) ---
+180443236: c7 44 24 50 00 01 00 00 mov DWORD PTR [rsp+0x50], 0x100  ; 默认 bufferLength = 256 samples
+18044323e: c7 84 24 88 00 00 00 03 mov DWORD PTR [rsp+0x88], 0x3    ; 默认 numBuffers   = 3 (~16ms 总缓冲)
+; ... 若用户在设置中选择了合法档位则覆写 [rsp+0x50]，随后调用：
+18044338c: 44 8b 84 24 88 00 00 00 mov r8d, DWORD PTR [rsp+0x88]    ; numBuffers
+180443394: 8b 54 24 50             mov edx, DWORD PTR [rsp+0x50]    ; bufferLength
+180443398: e8 93 89 ff ff          call 0x18043bd30                 ; FMOD.System::setDSPBufferSize(len, num)
+
+; --- (B) ifapp_fmod_native.dll!ifapp_fmod_clock_tracking_try_get_calculated (0x1800021a0 .. 0x180002202) ---
+1800021a0: 8b 05 be 9a 01 00    mov    eax, DWORD PTR [rip+0x19abe] ; 读取 Seqlock 序号
+1800021a7: a8 01                test   al, 0x1                      ; 写入中则自旋重试
+1800021a9: 75 17                jne    0x1800021c2
+1800021ac: 48 8b 1d c5 9a 01 00 mov    rbx, QWORD PTR [rip+0x19ac5] ; lastDspSamples (由 FMOD DSP 回调写入)
+1800021b3: 48 8b 15 c6 9a 01 00 mov    rdx, QWORD PTR [rip+0x19ac6] ; lastQpcTicks
+1800021eb: 48 2b ea             sub    rbp, rdx                     ; deltaTicks = nowQpc - lastQpcTicks
+1800021f7: e8 44 fd ff ff       call   0x180001f40                  ; TicksToSamples(deltaTicks, sampleRate)
+1800021fc: 48 03 c3             add    rax, rbx                     ; calculatedSamples = lastDspSamples + delta
+1800021ff: 49 89 06             mov    QWORD PTR [r14], rax         ; 与 Unity 渲染帧率完全解耦!
+```
+
+#### 等价 C# / C++ 语义还原
+
+```csharp
+// FMOD 音频系统初始化（默认 256 x 3 = ~16ms）
+uint bufferLength = 256;
+int numBuffers = 3;
+// ... 查找用户音频设置档位 ...
+fmodSystem.setDSPBufferSize(bufferLength, numBuffers);
+
+// ifapp_fmod_native.dll 音频时钟外推（独立于渲染帧率）
+// 当主线程因缺陷 1-8 卡顿时，音频时钟仍按硬件 QPC 准确前进 -> 表现为画面落后、音画错位
+long calculatedSamples = lastDspSamples + TicksToSamples(nowQpc - lastQpcTicks, sampleRate);
+```
+
+---
+
 ## 三、零信任独立验证方法（无需安装本补丁）
 
 任何玩家或开发者都可以通过以下三种相互独立的方式验证上述全部结论，**无需信任或运行本项目的任何二进制文件**。
@@ -414,8 +580,20 @@ ImageBase : 0x180000000
        AudioClockTracker_ctor_global_callers: ['0x70962c', '0x709949']
        StopAndDispose_clears_running_0x43d599: c6412800
        WorkerLoop_wait_interval_ms: 1.0
+[PASS] Bug #7 (v1.3.0): C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect Release() RTs without Object.Destroy()
+       C2DVideoPlayer_OnDestroy_Release_0x6ac40a: 0x21dc1c0
+       GenericMeshVideoPlayer_OnDestroy_Release_0x6ad72b: 0x21dc1c0
+       JudgementLineMeshEffect_OnDisable_3x_Release: ['0x21dc1c0', '0x21dc1c0', '0x21dc1c0']
+       Object_Destroy_calls_in_RT_teardown_blocks: 0
+[PASS] Bug #8 (v1.3.0): Uncapped VideoPlayer RT (0 skipOnDrop callers) & FMOD default 256x3 DSP buffer
+       VideoPlayer_set_skipOnDrop_global_callers: 0
+       C2DVideoPlayer_rt_ctor_0x6ad22a: 0x21dd030
+       C2DVideoPlayer_set_targetTexture_0x6ad25f: 0x25c4640
+       FMOD_default_dsp_256_bytes_0x443236: c744245000010000
+       FMOD_default_numbuf_3_bytes_0x44323e: c784248800000003000000
+       FMOD_setDSPBufferSize_call_0x443398: 0x43bd30
 ------------------------------------------------------------------------
-Summary: 6/6 checks verified against binary.
+Summary: 8/8 checks verified against binary.
 ========================================================================
 ```
 

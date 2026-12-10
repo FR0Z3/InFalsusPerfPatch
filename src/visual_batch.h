@@ -47,6 +47,12 @@ public:
     static constexpr size_t kMaxMatFloatEntries = 32;
     static constexpr size_t kMaxMatTexOffsetEntries = 16;
     static constexpr size_t kMaxMatColorEntries = 16;
+    static constexpr size_t kMaxCompTransformEntries = 16;
+
+    struct CompTransformEntry {
+        void* component = nullptr;
+        void* transform = nullptr;
+    };
 
     struct TransformEntry {
         void* transform = nullptr;
@@ -87,6 +93,32 @@ public:
         matFloatCount_ = 0;
         matTexOffsetCount_ = 0;
         matColorCount_ = 0;
+        compTransformCount_ = 0;
+    }
+
+    // Per-frame read-only Component -> Transform cache (cleared at end of each InputManager.Update).
+    bool TryGetComponentTransform(void* component, void*& outTransform) const {
+        if (!component) return false;
+        for (size_t i = 0; i < compTransformCount_; ++i) {
+            if (compTransforms_[i].component == component) {
+                outTransform = compTransforms_[i].transform;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void CacheComponentTransform(void* component, void* transform) {
+        if (!component || !transform) return;
+        for (size_t i = 0; i < compTransformCount_; ++i) {
+            if (compTransforms_[i].component == component) {
+                compTransforms_[i].transform = transform;
+                return;
+            }
+        }
+        if (compTransformCount_ < kMaxCompTransformEntries) {
+            compTransforms_[compTransformCount_++] = CompTransformEntry{component, transform};
+        }
     }
 
     // Lookup cached localPosition (avoids redundant native Transform::get_localPosition icall).
@@ -315,6 +347,9 @@ private:
 
     MatColorEntry matColors_[kMaxMatColorEntries]{};
     size_t matColorCount_ = 0;
+
+    CompTransformEntry compTransforms_[kMaxCompTransformEntries]{};
+    size_t compTransformCount_ = 0;
 };
 
 } // namespace mousefix

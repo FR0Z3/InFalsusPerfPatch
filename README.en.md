@@ -4,9 +4,11 @@
 
 **Language / 语言**: [简体中文](README.md) | English | [Technical Forensics](docs/TECHNICAL_ANALYSIS.en.md) | [Plain-Language Explainer (ZH)](docs/PLAIN_EXPLAINER.md)
 
-> A lightweight standalone runtime performance patch for **In Falsus** (Unity 6000 / IL2CPP) that eliminates two major official performance bugs:  
-> 1. **Severe FPS drops whenever moving the mouse** (high-polling-rate gaming mice, thin-and-light laptops/handhelds, Wine/CrossOver compositors)  
-> 2. **Progressive FPS degradation over multi-hour sessions** (leaking 1 permanent 1000 Hz spin-wait background thread + FMOD audio handle on every single song play/retry)  
+> A lightweight runtime performance & stability patch for **In Falsus** (Unity 6000 / IL2CPP, `v1.3.0`) that fixes:  
+> 1. **High-polling-rate mouse & BongoCat overlay FPS drops** (Layers 1–5)  
+> 2. **Multi-hour slowdown / OOM & CrossOver per-song A/V drift** (Layers 6 & 8: 1000 Hz audio thread leak + native `RenderTexture` leaks)  
+> 3. **Boss Challenge 2560×1440 CPU-decoded VP8 CG & VFX stutter** (Layer 7: lossless `skipOnDrop` + screen-capped video `RenderTexture`, never skips videos; optional low-spec height cap & downsampled blur)  
+> 4. **Wine / CrossOver FMOD DSP diagnostics & optional tuning** (Layer 9)  
 >
 > Supports **Windows**, **Linux / Steam Deck (Proton)**, and **macOS (CrossOver / Whisky / Wine)** — drop-in automatic activation, zero edits to original game files, **100% vanilla gameplay judgment preservation**, **conflict-free BepInEx 6 (IL2CPP) & multi-mod coexistence**, and immune to future obfuscation updates.
 
@@ -56,7 +58,7 @@ You can verify all claims directly against your own unmodified Steam installatio
    ```bash
    python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
    ```
-   Independently verifies SHA-256, PE sections, `0x4d9000` inverted branch bytes (`84 db 74 05`), whole-binary `0xE8` xrefs, and the missing `+0x1e8` cleanup in `GameScene::OnDestroy()` (`Summary: 6/6 checks verified against binary.`).
+   Independently verifies SHA-256, PE sections, `0x4d9000` inverted branch bytes (`84 db 74 05`), whole-binary `0xE8` xrefs, missing `+0x1e8` cleanup in `GameScene::OnDestroy()`, leaked `RenderTexture` teardowns, and uncapped video RTs / FMOD `256×3` DSP config (`Summary: 8/8 checks verified against binary.`).
 3. **Unedited Live `v1.0.1` Telemetry (10-Second Gameplay Window + Scene Exit)**:
    ```text
    [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
@@ -66,25 +68,27 @@ You can verify all claims directly against your own unmodified Steam installatio
 
 ---
 
-## 6-Layer Fix Architecture (20 Hooks, 100% Judgment-Preserving)
+## 9-Layer Fix Architecture (29 Hooks, 100% Judgment-Preserving)
 
 ```mermaid
 flowchart LR
-    OS["OS / Wine Raw Mouse Stream<br/>(125 – 8000 Hz)"] --> OnEv["OnInputSystemEvent<br/>[Layer 3] Cache Display / Screen / Platform"]
+    OS["OS / Wine Raw Mouse Stream<br/>(125 – 8000 Hz)"] --> OnEv["OnInputSystemEvent<br/>[Layer 3] Cache Display.main / Screen / Platform"]
     OnEv --> RB["inputEventRingBuffer"]
     RB --> Coalesce["Post-InputSystem.Update Hook<br/>[Layer 4] Coalesce MousePosition in Menus ONLY<br/>Gameplay: 100% raw pass-through"]
     Coalesce --> Loop["InputManager.Update Dispatch Loop"]
-    Loop -->|"Gameplay (CursorMode.Locked)"| SkipPhys["[Layer 1] Skip SyncTransforms, Raycast & ScreenPointToRay<br/>[Layer 5] Batch & deduplicate Transform / Material writes<br/>100% raw packets, StopwatchTime & Flick reversals untouched"]
+    Loop -->|"Gameplay (CursorMode.Locked)"| SkipPhys["[Layer 1] Skip SyncTransforms, Raycast & ScreenPointToRay<br/>[Layer 5] Cache Component.transform + Batch Transform / Material writes<br/>100% raw packets, StopwatchTime & Flick reversals untouched"]
     Loop -->|"Menus / Pause"| MenuPhys["[Layer 1] Max 1 SyncTransforms/frame<br/>+ accurate UI hover raycast"]
-    SkipPhys --> Flush["Flush final visual state before rendering<br/>[Layer 2] Fix Inverted Boolean Bug (dedup Cursor.set_*)"]
+    SkipPhys --> Flush["Flush final visual state before rendering<br/>[Layer 2] Focus-aware process-wide Cursor.set_* dedup (BongoCat-safe)"]
     MenuPhys --> Flush
     Scene["GameScene::OnDestroy()<br/>(Song Exit / Retry / Unload)"] --> Reap["[Layer 6] Stop leaked 1000 Hz audio clock thread & dispose FMOD handle<br/>(isRunning=false -> mre.Set -> Join(500ms) -> Dispose)"]
+    Video["VideoPlayer / Boss CG<br/>& RenderTexture Lifecycle"] --> VidFix["[Layer 7] Ensure skipOnDrop + cap oversized 2560×1440 RTs to screen (never skips videos)<br/>[Layer 8] Object.Destroy(rt) on C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect<br/>[Layer 9] Wine/CrossOver detection + optional FMOD DSP buffer override"]
 ```
 
 ### Guaranteed 100% Vanilla Gameplay Judgment
 - **Zero Alteration to Gameplay Input**: Gameplay `MousePosition` packets (`CursorMode.Locked`) are **never coalesced, dropped, delayed, or modified** — every raw packet, exact `StopwatchTime`, `DeltaVector2Value`, Flick direction reversal (`FlickWindow.Clear()`), and `EvaluateChart()` tick executes identically to vanilla.
-- **Layer 6 Only Runs on Scene Teardown**: Runs *after* vanilla `GameScene::OnDestroy()` when leaving or reloading a song — never touches the active song's audio clock thread, and automatically becomes a no-op if a future official patch fixes the leak itself.
-- **Zero Hardcoded Offsets / Zero Obfuscated Symbols / Zero Background Threads**: All 20 hooks and runtime struct/field/enum layouts are discovered dynamically via public IL2CPP reflection; the init thread exits immediately after attaching hooks.
+- **Never Skips Videos**: Layer 7 strictly ensures `skipOnDrop=true` and caps oversized 2560×1440 offscreen RTs to screen resolution — all intros and Boss BGAs play in full.
+- **Layer 6 & Layer 8 Only Run on Teardown**: Run *after* vanilla `OnDestroy()` / `OnDisable()` — never touch active audio threads or live `RenderTexture`s, and automatically become no-ops if an upstream patch fixes the leak itself.
+- **Zero Hardcoded Offsets / Zero Obfuscated Symbols / Zero Background Threads**: All 29 hooks and runtime struct/field/enum layouts are discovered dynamically via public IL2CPP reflection; the init thread exits immediately after attaching hooks.
 
 ---
 
@@ -96,7 +100,7 @@ Two distribution tracks are provided (both run the **exact same pure native C++ 
 1. Install **`InFalsusPerfPatch`** from the *In Falsus* Thunderstore community using **Gale**, **r2modman**, or **Thunderstore Mod Manager** (automatically depends on `BepInEx-BepInExPack_IL2CPP` ≥ `6.0.755`).
    - Or import `InFalsusPerfPatch-Thunderstore.zip` from GitHub Releases via **Import local mod**.
 2. Launch via your mod manager — works inside isolated profiles with zero root-directory edits and no extra `hid=n,b` Wine override required.
-3. Toggle all 6 optimization layers or the hitch profiler live via the manager's **Config Editor** (`BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg`); logs route directly to `BepInEx/LogOutput.log`.
+3. Toggle all optimization layers, optional video/audio tuning, or the hitch profiler live via the manager's **Config Editor** (`BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg`); logs route directly to `BepInEx/LogOutput.log`.
    - *(Process-scoped singleton guard ensures safe coexistence even if a root `hid.dll` is also present.)*
 
 ### Option 2: Standalone `hid.dll` (Recommended for Vanilla / No-BepInEx Users)
@@ -170,12 +174,19 @@ In Falsus Performance Patch starting (hid.dll proxy)
 | `enabled` | `1` | Master switch (`0` = bypass all fixes for A/B testing) |
 | `target_process` | *(blank)* | Optional executable filename filter; leave blank to auto-detect any Unity IL2CPP host next to `GameAssembly.dll` |
 | `fix_physics_raycast` | `1` | Layer 1: skip `SyncTransforms`, `RaycastNonAlloc`, and `Camera.ScreenPointToRay` during gameplay; cap menu `SyncTransforms` to 1/frame |
-| `fix_cursor_spam` | `1` | Layer 2: fix inverted boolean bug by deduplicating `Cursor.set_visible` / `Cursor.set_lockState` |
-| `cache_display_metrics` | `1` | Layer 3: cache `Display.systemWidth/Height`, `Screen.width/height`, and `Application.platform` |
+| `fix_cursor_spam` | `1` | Layer 2: process-wide focus-aware `Cursor.set_visible` / `Cursor.set_lockState` deduplication (fixes inverted boolean bug & prevents BongoCat / Alt-Tab desync) |
+| `cache_display_metrics` | `1` | Layer 3: cache `Display.main`, `Display.systemWidth/Height`, `Screen.width/height`, and `Application.platform` |
 | `display_cache_refresh_ms` | `500` | Periodic `Display` cache refresh interval in ms (always refreshes immediately on resize) |
 | `coalesce_menu_mouse` | `1` | Layer 4: coalesce consecutive `MousePosition` events per frame in unlocked menus only (gameplay never coalesced) |
-| `batch_gameplay_visuals` | `1` | Layer 5: batch/deduplicate redundant per-packet cursor `Transform` (with read-after-write `get_position` coherence) and `Material` (`SetFloat` / `SetTextureOffset` / `set_color`) writes during gameplay |
+| `batch_gameplay_visuals` | `1` | Layer 5: batch/deduplicate redundant per-packet cursor `Transform` (with read-after-write `get_position` coherence), `Component.transform`, and `Material` writes during gameplay |
 | `fix_audio_thread_leak` | `1` | Layer 6: stop leaked 1000 Hz audio clock thread & dispose FMOD handle in `GameScene::OnDestroy()` |
+| `optimize_video_player` | `1` | Layer 7A (default ON, lossless): enforce `VideoPlayer.skipOnDrop=true` and enable video `RenderTexture` resolution cap (**never skips videos**) |
+| `video_rt_cap_to_screen` | `1` | Layer 7A (default ON, lossless): cap oversized 2560×1440 video `RenderTexture`s to current screen resolution |
+| `video_rt_max_height` | `0` | Layer 7B (default OFF, optional): hard max height for video `RenderTexture`s (`0` = screen cap only; e.g. `720` or `540`) |
+| `reduce_post_process_blur` | `0` | Layer 7B (default OFF, optional): force `BlurRendererFeature` downsampled blur path instead of full-res HQ blur |
+| `fix_rt_leak` | `1` | Layer 8 (default ON, lossless): `Object.Destroy()` leaked native `RenderTexture`s in `C2DVideoPlayer`, `GenericMeshVideoPlayer`, and `JudgementLineMeshEffect` |
+| `fmod_dsp_buffer_length` | `0` | Layer 9 (default OFF, optional): override FMOD DSP buffer length (`0` = vanilla `256`; e.g. `512` for Wine/CrossOver) |
+| `fmod_dsp_num_buffers` | `0` | Layer 9 (default OFF, optional): override FMOD DSP buffer count (`0` = vanilla `3`; e.g. `4` for Wine/CrossOver) |
 | `il2cpp_init_grace_ms` | `300` | Grace delay (ms) after IL2CPP runtime signals ready (vanilla mode) |
 | `init_timeout_sec` | `60` | Startup timeout (seconds) waiting for `GameAssembly.dll` and assemblies (vanilla mode) |
 | `bepinex_compat_mode` | `auto` | BepInEx coexistence mode (`auto` = detect `doorstop_config.ini`/`coreclr.dll`, `1` = force window-wait, `0` = disable) |
@@ -203,6 +214,7 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_ring_coalesce.cpp 
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -o /tmp/test_visual_batch && /tmp/test_visual_batch && rm -f /tmp/test_visual_batch
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix && rm -f /tmp/test_audio_leak_fix
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat && rm -f /tmp/test_bepinex_compat
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v13_features.cpp -o /tmp/test_v13_features && /tmp/test_v13_features && rm -f /tmp/test_v13_features
 ```
 
 ---

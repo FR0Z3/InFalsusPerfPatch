@@ -66,10 +66,17 @@ vanilla gameplay judgment, while staying 100% conflict-free with BepInEx 6
      - Caches Display/Screen dimensions and Application.platform on input callbacks.
      - Coalesces redundant MousePosition events in menus only.
      - Batches redundant per-packet cursor Transform/Material visual writes.
-  2. Multi-hour FPS degradation / zombie thread leak (Layer 6):
-     - Fixes GameScene.OnDestroy() forgetting to stop its 1000 Hz audio clock
-       background thread and dispose its FMOD handle, preventing ~1 leaked
-       spinning thread per song play/retry.
+  2. Multi-hour FPS degradation, OOM & CrossOver drift (Layers 6 & 8):
+     - Fixes GameScene.OnDestroy() leaking 1000 Hz audio clock background threads
+       and FMOD handles per song play/retry.
+     - Destroys leaked native RenderTexture objects in C2DVideoPlayer.OnDestroy(),
+       GenericMeshVideoPlayer.OnDestroy(), and JudgementLineMeshEffect.OnDisable().
+  3. Boss CG 2560x1440 VP8 video & post-process overhead (Layer 7):
+     - Default-ON lossless hardening: ensures VideoPlayer.skipOnDrop=true and caps
+       oversized 2K video RenderTextures to screen resolution (NEVER skips videos).
+     - Optional default-OFF tuning: video_rt_max_height (e.g. 720/540) and
+       reduce_post_process_blur (uses built-in downsampled blur path).
+  4. Wine / CrossOver FMOD DSP diagnostics & optional buffer tuning (Layer 9).
 
 --- Windows Installation ---
 1. Open Steam -> Right-click "In Falsus" -> Manage -> Browse local files.

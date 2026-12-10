@@ -14,9 +14,9 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.nanagokyuu.infalsusperfpatch";
     public const string PluginName = "In Falsus Performance Patch";
-    public const string PluginVersion = "1.2.0";
+    public const string PluginVersion = "1.3.0";
 
-    private const uint NativeApiVersion = 1;
+    private const uint NativeApiVersion = 2;
     private const int InitStarted = 0;
     private const int InitAlreadyActive = 1;
 
@@ -45,6 +45,15 @@ public sealed class Plugin : BasePlugin
         public int WriteFileLog;
         public IntPtr LogDirUtf16;
         public IntPtr LogCallback;
+        // API v2 (v1.3.0): Layers 7, 8, 9
+        public int OptimizeVideoPlayer;
+        public int VideoRtCapToScreen;
+        public int VideoRtMaxHeight;
+        public int ReducePostProcessBlur;
+        public int FixRtLeak;
+        public int FmodDspBufferLength;
+        public int FmodDspNumBuffers;
+        public int ReservedV2Pad;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -75,6 +84,13 @@ public sealed class Plugin : BasePlugin
     private ConfigEntry<bool> _coalesceMenuMouse = null!;
     private ConfigEntry<bool> _batchGameplayVisuals = null!;
     private ConfigEntry<bool> _fixAudioThreadLeak = null!;
+    private ConfigEntry<bool> _optimizeVideoPlayer = null!;
+    private ConfigEntry<bool> _videoRtCapToScreen = null!;
+    private ConfigEntry<int> _videoRtMaxHeight = null!;
+    private ConfigEntry<bool> _reducePostProcessBlur = null!;
+    private ConfigEntry<bool> _fixRtLeak = null!;
+    private ConfigEntry<int> _fmodDspBufferLength = null!;
+    private ConfigEntry<int> _fmodDspNumBuffers = null!;
     private ConfigEntry<int> _bepInExInitTimeoutSec = null!;
     private ConfigEntry<int> _bepInExPostWindowGraceMs = null!;
     private ConfigEntry<bool> _logEnabled = null!;
@@ -186,7 +202,7 @@ public sealed class Plugin : BasePlugin
             "General",
             "Enabled",
             true,
-            "Master switch. Disable to bypass all 6 optimization layers (for A/B testing). Live-toggleable once loaded.");
+            "Master switch. Disable to bypass all optimization layers (for A/B testing). Live-toggleable once loaded.");
 
         _fixPhysicsRaycast = Config.Bind(
             "General",
@@ -231,6 +247,54 @@ public sealed class Plugin : BasePlugin
             "FixAudioThreadLeak",
             true,
             "Layer 6: Fix official GameScene.OnDestroy() leak of 1000 Hz audio clock background threads and FMOD handles.");
+
+        _optimizeVideoPlayer = Config.Bind(
+            "VideoAndVfx",
+            "OptimizeVideoPlayer",
+            true,
+            "Layer 7A (lossless): Ensure VideoPlayer.skipOnDrop=true and enable video RenderTexture resolution capping (never skips videos).");
+
+        _videoRtCapToScreen = Config.Bind(
+            "VideoAndVfx",
+            "VideoRtCapToScreen",
+            true,
+            "Layer 7A (lossless): Cap oversized 2560x1440 Boss CG/BGA RenderTextures to current screen resolution.");
+
+        _videoRtMaxHeight = Config.Bind(
+            "VideoAndVfx",
+            "VideoRtMaxHeight",
+            0,
+            new ConfigDescription(
+                "Layer 7B (optional, default 0 = off): Hard max height for VideoPlayer RenderTextures (e.g. 720 or 540 for low-spec / CrossOver; never skips videos).",
+                new AcceptableValueRange<int>(0, 2160)));
+
+        _reducePostProcessBlur = Config.Bind(
+            "VideoAndVfx",
+            "ReducePostProcessBlur",
+            false,
+            "Layer 7B (optional, default false): Force BlurRendererFeature to use its built-in downsampled blur path instead of full-res HQ blur.");
+
+        _fixRtLeak = Config.Bind(
+            "Memory",
+            "FixRenderTextureLeak",
+            true,
+            "Layer 8 (lossless): Destroy leaked native RenderTexture objects released without Object.Destroy() in C2DVideoPlayer, GenericMeshVideoPlayer, and JudgementLineMeshEffect.");
+
+        _fmodDspBufferLength = Config.Bind(
+            "Audio",
+            "FmodDspBufferLength",
+            0,
+            new ConfigDescription(
+                "Layer 9 (optional, default 0 = vanilla 256): Override FMOD DSP buffer length (e.g. 512 for Wine/CrossOver CoreAudio stability).",
+                new AcceptableValueRange<int>(0, 2048)));
+
+        _fmodDspNumBuffers = Config.Bind(
+            "Audio",
+            "FmodDspNumBuffers",
+            0,
+            new ConfigDescription(
+                "Layer 9 (optional, default 0 = vanilla 3): Override FMOD DSP buffer count (e.g. 4 for Wine/CrossOver CoreAudio stability).",
+                new AcceptableValueRange<int>(0, 8)));
 
         _bepInExInitTimeoutSec = Config.Bind(
             "BepInEx",
@@ -298,7 +362,15 @@ public sealed class Plugin : BasePlugin
             LogHitchMs = _logHitchMs.Value,
             WriteFileLog = _writeStandaloneLogFile.Value ? 1 : 0,
             LogDirUtf16 = logDirPtr,
-            LogCallback = logCallbackPtr
+            LogCallback = logCallbackPtr,
+            OptimizeVideoPlayer = _optimizeVideoPlayer.Value ? 1 : 0,
+            VideoRtCapToScreen = _videoRtCapToScreen.Value ? 1 : 0,
+            VideoRtMaxHeight = _videoRtMaxHeight.Value,
+            ReducePostProcessBlur = _reducePostProcessBlur.Value ? 1 : 0,
+            FixRtLeak = _fixRtLeak.Value ? 1 : 0,
+            FmodDspBufferLength = _fmodDspBufferLength.Value,
+            FmodDspNumBuffers = _fmodDspNumBuffers.Value,
+            ReservedV2Pad = 0
         };
     }
 

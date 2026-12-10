@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio_leak_fix.h"
+#include "rt_leak_fix.h"
 
 #include <windows.h>
 #include <cstddef>
@@ -82,6 +83,9 @@ public:
                                       Il2CppClass* threadClass,
                                       Il2CppClass* mreClass,
                                       mousefix::AudioClockTrackerLayout& out) const;
+    bool CollectInstanceFieldOffsetsByClass(Il2CppClass* ownerClass,
+                                            Il2CppClass* targetFieldClass,
+                                            mousefix::RenderTextureFieldList& out) const;
 
     uintptr_t ModuleBase() const { return module_base_; }
     size_t ModuleSize() const { return module_size_; }

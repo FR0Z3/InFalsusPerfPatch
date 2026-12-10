@@ -523,3 +523,29 @@ bool Il2CppReflect::InspectGameSceneAudioTracker(Il2CppClass* gameSceneClass,
     out = best;
     return true;
 }
+
+bool Il2CppReflect::CollectInstanceFieldOffsetsByClass(Il2CppClass* ownerClass,
+                                                       Il2CppClass* targetFieldClass,
+                                                       mousefix::RenderTextureFieldList& out) const {
+    out = mousefix::RenderTextureFieldList{};
+    if (!ownerClass || !targetFieldClass ||
+        !class_get_fields_ || !field_get_type_ || !field_get_offset_ ||
+        !type_get_type_ || !class_from_type_) {
+        return false;
+    }
+
+    void* iter = nullptr;
+    while (FieldInfo* fi = class_get_fields_(ownerClass, &iter)) {
+        if (field_get_flags_ && (field_get_flags_(fi) & kFieldAttrStatic) != 0) {
+            continue;
+        }
+        const Il2CppType* ft = field_get_type_(fi);
+        if (!ft || type_get_type_(ft) != kIl2CppTypeClass) continue;
+        Il2CppClass* fieldCls = class_from_type_(ft);
+        if (fieldCls == targetFieldClass) {
+            out.AddOffset(static_cast<int32_t>(field_get_offset_(fi)));
+        }
+    }
+
+    return out.IsValid();
+}
