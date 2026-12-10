@@ -1,5 +1,6 @@
 #include "perf_fix_hooks.h"
 #include "audio_leak_fix.h"
+#include "bepinex_compat.h"
 #include "config.h"
 #include "il2cpp_reflect.h"
 #include "ring_coalesce.h"
@@ -10,8 +11,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <string>
 
 namespace {
 
@@ -104,6 +107,7 @@ constexpr ReflectionAnchors kAnchors{};
 constexpr DWORD kPollIntervalMs = 50;
 constexpr DWORD kHookMutexTimeoutMs = 15000;
 constexpr DWORD kOptionalGameImgGraceMs = 2000;
+constexpr DWORD kBepInExWindowWaitTimeoutMs = 15000;
 constexpr uint32_t kMaxReasonableRingCapacity = 1u << 20;
 constexpr int32_t kAudioThreadJoinTimeoutMs = 500;
 
@@ -260,8 +264,10 @@ std::atomic<uint64_t> g_stat_audio_handles_disposed{0};
 ULONGLONG g_last_stats_log_ms = 0;
 
 std::atomic<bool> g_minhook_initialized{false};
+std::atomic<bool> g_init_started{false};
 std::atomic<bool> g_stop_init{false};
 HANDLE g_init_thread = nullptr;
+HANDLE g_instance_event = nullptr;
 
 template <typename Fn>
 class ScopeExit {
@@ -330,6 +336,83 @@ bool EqualsIgnoreCaseW(const std::wstring& a, const std::wstring& b) {
 bool FileExistsW(const std::wstring& path) {
     DWORD attrs = GetFileAttributesW(path.c_str());
     return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+bool IsDoorstopConfigEnabled(const std::wstring& exeDir) {
+    std::wstring cfgPath = exeDir + L"\\doorstop_config.ini";
+    FILE* fp = _wfopen(cfgPath.c_str(), L"rb");
+    if (!fp) return false;
+
+    std::string content;
+    char buf[4096];
+    constexpr size_t kMaxDoorstopIniBytes = 65536;
+    while (content.size() < kMaxDoorstopIniBytes) {
+        size_t n = std::fread(buf, 1, sizeof(buf), fp);
+        if (n == 0) break;
+        content.append(buf, n);
+    }
+    std::fclose(fp);
+    return mousefix::ParseDoorstopEnabled(content);
+}
+
+bool IsCoreClrLoaded() {
+    return GetModuleHandleW(L"coreclr.dll") != nullptr ||
+           GetModuleHandleW(L"hostfxr.dll") != nullptr;
+}
+
+bool HasCurrentProcessUnityWindow() {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return false;
+
+    using FnEnumWindows = BOOL(WINAPI*)(WNDENUMPROC, LPARAM);
+    using FnGetWindowThreadProcessId = DWORD(WINAPI*)(HWND, LPDWORD);
+    using FnGetClassNameW = int(WINAPI*)(HWND, LPWSTR, int);
+
+    auto fnEnumWindows = reinterpret_cast<FnEnumWindows>(GetProcAddress(user32, "EnumWindows"));
+    auto fnGetWndPid = reinterpret_cast<FnGetWindowThreadProcessId>(
+        GetProcAddress(user32, "GetWindowThreadProcessId"));
+    auto fnGetClassNameW = reinterpret_cast<FnGetClassNameW>(GetProcAddress(user32, "GetClassNameW"));
+    if (!fnEnumWindows || !fnGetWndPid || !fnGetClassNameW) return false;
+
+    struct SearchCtx {
+        DWORD pid;
+        FnGetWindowThreadProcessId getWndPid;
+        FnGetClassNameW getClassNameW;
+        bool found;
+    } ctx{GetCurrentProcessId(), fnGetWndPid, fnGetClassNameW, false};
+
+    auto enumProc = [](HWND hwnd, LPARAM lParam) -> BOOL {
+        auto* c = reinterpret_cast<SearchCtx*>(lParam);
+        DWORD wndPid = 0;
+        c->getWndPid(hwnd, &wndPid);
+        if (wndPid != c->pid) return TRUE;
+
+        wchar_t cls[64]{};
+        int len = c->getClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+        if (len > 0 && std::wcscmp(cls, L"UnityWndClass") == 0) {
+            c->found = true;
+            return FALSE;
+        }
+        return TRUE;
+    };
+
+    fnEnumWindows(enumProc, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
+bool AcquireProcessSingletonGuard() {
+    wchar_t eventName[96]{};
+    std::swprintf(eventName, std::size(eventName),
+                  L"Local\\InFalsusPerfPatch_Active_%lu",
+                  static_cast<unsigned long>(GetCurrentProcessId()));
+    HANDLE ev = CreateEventW(nullptr, TRUE, TRUE, eventName);
+    if (!ev) return true; // fail open if OS handle creation unexpectedly fails
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(ev);
+        return false;
+    }
+    g_instance_event = ev;
+    return true;
 }
 
 bool IsGameplayCursorLocked() {
@@ -1019,6 +1102,13 @@ void Hook_GameScene_OnDestroy(void* self, void* method) {
 
 bool TryCreateHook(const char* label, void* target, void* detour, void** origOut) {
     if (!target) return false;
+    uint8_t prologue[16]{};
+    std::memcpy(prologue, target, sizeof(prologue));
+    const mousefix::PrologueState pState = mousefix::ClassifyHookPrologue(prologue, sizeof(prologue));
+    if (pState != mousefix::PrologueState::Clean) {
+        PerfFixLog("[INFO] Target %s already hooked externally (%s); chaining via MinHook trampoline",
+                   label, mousefix::PrologueStateLabel(pState));
+    }
     MH_STATUS st = MH_CreateHook(target, detour, origOut);
     if (st != MH_OK) {
         PerfFixLog("[WARN] MH_CreateHook failed for %s: status=%d", label, static_cast<int>(st));
@@ -1190,13 +1280,31 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         return 0;
     }
 
+    // Prevent double-activation (e.g., if a user upgraded to hid.dll without removing legacy winhttp.dll)
+    // Checked BEFORE opening the log file so a duplicate copy never truncates the active instance's log.
+    if (!AcquireProcessSingletonGuard()) {
+        OutputDebugStringA("[InFalsusPerfPatch] Another instance is already active in this process; exiting cleanly.\n");
+        return 0;
+    }
+
     InitPerfFixLog(exeDir);
 
+    bool bepinexDetected = false;
+    if (g_cfg.bepinex_compat_mode == mousefix::BepInExCompatMode::ForceEnabled) {
+        bepinexDetected = true;
+    } else if (g_cfg.bepinex_compat_mode == mousefix::BepInExCompatMode::Auto) {
+        bepinexDetected = IsDoorstopConfigEnabled(exeDir) || IsCoreClrLoaded();
+    }
+
+    int effectiveTimeoutSec = mousefix::EffectiveInitTimeoutSec(
+        g_cfg.init_timeout_sec, g_cfg.bepinex_init_timeout_sec, bepinexDetected);
+
     PerfFixLog("========================================================");
-    PerfFixLog("In Falsus Performance Patch starting (winhttp.dll proxy)");
+    PerfFixLog("In Falsus Performance Patch starting (%s)", GetPerfFixLoaderLabel());
     PerfFixLog("Config: enabled=%d, fix_physics_raycast=%d, fix_cursor_spam=%d, "
                "cache_display_metrics=%d (refresh=%dms), coalesce_menu=%d, batch_gameplay_visuals=%d, "
-               "fix_audio_thread_leak=%d, log_hitch_ms=%d, grace=%dms, timeout=%ds",
+               "fix_audio_thread_leak=%d, log_hitch_ms=%d, grace=%dms, timeout=%ds, "
+               "bepinex_compat=%s (detected=%d, bepinex_timeout=%ds, post_window_grace=%dms)",
                g_cfg.enabled ? 1 : 0,
                g_cfg.fix_physics_raycast ? 1 : 0,
                g_cfg.fix_cursor_spam ? 1 : 0,
@@ -1207,7 +1315,15 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                g_cfg.fix_audio_thread_leak ? 1 : 0,
                g_cfg.log_hitch_ms,
                g_cfg.il2cpp_init_grace_ms,
-               g_cfg.init_timeout_sec);
+               g_cfg.init_timeout_sec,
+               mousefix::BepInExCompatModeLabel(g_cfg.bepinex_compat_mode),
+               bepinexDetected ? 1 : 0,
+               g_cfg.bepinex_init_timeout_sec,
+               g_cfg.bepinex_post_window_grace_ms);
+    if (bepinexDetected) {
+        PerfFixLog("[INFO] BepInEx / CoreCLR environment active: extending init timeout to %ds and deferring hooks until UnityWndClass + %dms grace.",
+                   effectiveTimeoutSec, g_cfg.bepinex_post_window_grace_ms);
+    }
     {
         LARGE_INTEGER freq{};
         if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
@@ -1227,18 +1343,33 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         return 0;
     }
 
-    const int maxWaitIterations = (g_cfg.init_timeout_sec * 1000) / static_cast<int>(kPollIntervalMs);
+    auto maybeDetectBepInExLate = [&]() {
+        if (!bepinexDetected &&
+            g_cfg.bepinex_compat_mode == mousefix::BepInExCompatMode::Auto &&
+            IsCoreClrLoaded()) {
+            bepinexDetected = true;
+            effectiveTimeoutSec = mousefix::EffectiveInitTimeoutSec(
+                g_cfg.init_timeout_sec, g_cfg.bepinex_init_timeout_sec, true);
+            PerfFixLog("[INFO] CoreCLR detected dynamically during startup; switching to BepInEx-safe timing (timeout=%ds, post_window_grace=%dms).",
+                       effectiveTimeoutSec, g_cfg.bepinex_post_window_grace_ms);
+        }
+    };
+
+    auto getMaxWaitIterations = [&]() {
+        return (effectiveTimeoutSec * 1000) / static_cast<int>(kPollIntervalMs);
+    };
 
     // 1. Wait for GameAssembly.dll
     HMODULE gameAsm = nullptr;
-    for (int i = 0; i < maxWaitIterations; ++i) {
+    for (int i = 0; i < getMaxWaitIterations(); ++i) {
         if (g_stop_init.load(std::memory_order_acquire)) return 0;
+        maybeDetectBepInExLate();
         gameAsm = GetModuleHandleW(kAnchors.gameAssemblyDll);
         if (gameAsm) break;
         if (!SleepInterruptible(kPollIntervalMs)) return 0;
     }
     if (!gameAsm) {
-        PerfFixLog("[ERROR] Timed out waiting for GameAssembly.dll");
+        PerfFixLog("[ERROR] Timed out waiting for GameAssembly.dll (timeout=%ds)", effectiveTimeoutSec);
         return 0;
     }
 
@@ -1252,8 +1383,9 @@ DWORD WINAPI InitThreadProc(LPVOID) {
 
     // 2. Wait for IL2CPP runtime (il2cpp_init) to complete BEFORE calling il2cpp_domain_get()
     bool runtimeReady = false;
-    for (int i = 0; i < maxWaitIterations; ++i) {
+    for (int i = 0; i < getMaxWaitIterations(); ++i) {
         if (g_stop_init.load(std::memory_order_acquire)) return 0;
+        maybeDetectBepInExLate();
         if (g_il2cpp.IsRuntimeInitialized()) {
             runtimeReady = true;
             break;
@@ -1261,10 +1393,39 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         if (!SleepInterruptible(kPollIntervalMs)) return 0;
     }
     if (!runtimeReady) {
-        PerfFixLog("[ERROR] Timed out waiting for IL2CPP runtime initialization");
+        PerfFixLog("[ERROR] Timed out waiting for IL2CPP runtime initialization (timeout=%ds)", effectiveTimeoutSec);
         return 0;
     }
-    if (g_cfg.il2cpp_init_grace_ms > 0) {
+    maybeDetectBepInExLate();
+
+    // Under BepInEx 6 (IL2CPP), il2cpp_get_corlib() and mono_thread_get_main() become non-null
+    // while Doorstop is still executing CoreCLR / Cpp2IL / Il2CppInterop / IL2CPPChainloader.
+    // Wait for UnityPlayer.dll to create its main L"UnityWndClass" window (OS-only check,
+    // zero Unity icalls) plus post-window grace so Chainloader & HarmonyX patches finish BEFORE
+    // MinHook calls SuspendThread or patches method prologues.
+    if (bepinexDetected) {
+        const int maxWndIters = static_cast<int>(kBepInExWindowWaitTimeoutMs / kPollIntervalMs);
+        bool windowFound = false;
+        for (int i = 0; i < maxWndIters; ++i) {
+            if (g_stop_init.load(std::memory_order_acquire)) return 0;
+            if (HasCurrentProcessUnityWindow()) {
+                windowFound = true;
+                break;
+            }
+            if (!SleepInterruptible(kPollIntervalMs)) return 0;
+        }
+        if (windowFound) {
+            PerfFixLog("[INFO] BepInEx compat: UnityWndClass detected; waiting %dms for IL2CPPChainloader & HarmonyX plugins.",
+                       g_cfg.bepinex_post_window_grace_ms);
+        } else {
+            PerfFixLog("[INFO] BepInEx compat: UnityWndClass not observed within %lums (batchmode?); proceeding after %dms grace.",
+                       static_cast<unsigned long>(kBepInExWindowWaitTimeoutMs),
+                       g_cfg.bepinex_post_window_grace_ms);
+        }
+        if (g_cfg.bepinex_post_window_grace_ms > 0) {
+            if (!SleepInterruptible(static_cast<DWORD>(g_cfg.bepinex_post_window_grace_ms))) return 0;
+        }
+    } else if (g_cfg.il2cpp_init_grace_ms > 0) {
         if (!SleepInterruptible(static_cast<DWORD>(g_cfg.il2cpp_init_grace_ms))) return 0;
     }
 
@@ -1302,7 +1463,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         const Il2CppImage* inputSysImg = nullptr;
         const int maxOptionalGameWaitIters = static_cast<int>(kOptionalGameImgGraceMs / kPollIntervalMs);
         int requiredReadyIters = 0;
-        for (int i = 0; i < maxWaitIterations; ++i) {
+        for (int i = 0; i < getMaxWaitIterations(); ++i) {
             if (g_stop_init.load(std::memory_order_acquire)) return 0;
             gameImg = g_il2cpp.FindImage(kAnchors.imgGame);
             gameInputImg = g_il2cpp.FindImage(kAnchors.imgGameInput);
@@ -1524,8 +1685,14 @@ DWORD WINAPI InitThreadProc(LPVOID) {
 } // namespace
 
 void StartPerfFixInitThread() {
+    if (g_init_started.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     g_stop_init.store(false, std::memory_order_release);
     g_init_thread = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
+    if (!g_init_thread) {
+        g_init_started.store(false, std::memory_order_release);
+    }
 }
 
 void ShutdownPerfFix() {
@@ -1535,9 +1702,14 @@ void ShutdownPerfFix() {
         CloseHandle(g_init_thread);
         g_init_thread = nullptr;
     }
+    g_init_started.store(false, std::memory_order_release);
     if (g_minhook_initialized.exchange(false, std::memory_order_acq_rel)) {
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
+    }
+    if (g_instance_event) {
+        CloseHandle(g_instance_event);
+        g_instance_event = nullptr;
     }
     ClosePerfFixLog();
 }

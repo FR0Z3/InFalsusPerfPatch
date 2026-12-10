@@ -34,24 +34,27 @@ jobs:
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_ring_coalesce.cpp -o /tmp/test_ring_coalesce && /tmp/test_ring_coalesce
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -o /tmp/test_visual_batch && /tmp/test_visual_batch
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat
 
-      - name: Syntax-check static verifier script
+      - name: Syntax-check scripts
         run: |
           python3 -m py_compile scripts/verify_bugs.py
           python3 scripts/verify_bugs.py --help
+          bash -n scripts/build.sh
+          bash -n scripts/perfctl.sh
 
-      - name: Cross-compile winhttp.dll and package release archive
+      - name: Cross-compile hid.dll and package release archive
         run: ./scripts/build.sh
 
-      - name: Verify PE32+ exports (all 49 winhttp.dll symbols) & static linking
+      - name: Verify PE32+ exports (all 46 hid.dll symbols) & static linking
         run: |
           python3 - <<'EOF'
-          import struct, sys
+          import struct
 
-          with open("src/winhttp_exports.txt", "r", encoding="utf-8") as f:
+          with open("src/hid_exports.txt", "r", encoding="utf-8") as f:
               expected = [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
 
-          with open("build/winhttp.dll", "rb") as f:
+          with open("build/hid.dll", "rb") as f:
               data = f.read()
 
           assert data[:2] == b"MZ", "Missing MZ header"
@@ -88,8 +91,10 @@ jobs:
 
           # Check Export Directory
           eo = rva_to_off(exp_rva)
+          num_funcs = struct.unpack_from("<I", data, eo + 20)[0]
           num_names = struct.unpack_from("<I", data, eo + 24)[0]
           names_rva = struct.unpack_from("<I", data, eo + 32)[0]
+          assert num_funcs == num_names, f"Unexpected ordinal-only exports: funcs={num_funcs}, names={num_names}"
           no = rva_to_off(names_rva)
           exports = [read_cstr(struct.unpack_from("<I", data, no + 4 * i)[0]) for i in range(num_names)]
 
@@ -112,16 +117,26 @@ jobs:
           assert not forbidden, f"Non-static MinGW runtime dependencies found: {forbidden}"
           EOF
 
+      - name: Smoke-test optional CMake proxy modes (winhttp & none)
+        run: |
+          cmake -S . -B /tmp/build_winhttp -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_BUILD_TYPE=Release -DINFALSUS_PROXY_DLL=winhttp
+          cmake --build /tmp/build_winhttp -j
+          test -f /tmp/build_winhttp/winhttp.dll
+
+          cmake -S . -B /tmp/build_none -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_ASM_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_BUILD_TYPE=Release -DINFALSUS_PROXY_DLL=none
+          cmake --build /tmp/build_none -j
+          test -f /tmp/build_none/InFalsusPerfPatch.dll
+
       - name: Print SHA-256 checksums
         run: |
-          sha256sum build/winhttp.dll dist/InFalsusPerfPatch/winhttp.dll dist/InFalsusPerfPatch.zip
+          sha256sum build/hid.dll dist/InFalsusPerfPatch/hid.dll dist/InFalsusPerfPatch.zip
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: InFalsusPerfPatch-win64
           path: |
-            dist/InFalsusPerfPatch/winhttp.dll
+            dist/InFalsusPerfPatch/hid.dll
             dist/InFalsusPerfPatch/infalsus_perf_fix.ini
             dist/InFalsusPerfPatch.zip
           retention-days: 30

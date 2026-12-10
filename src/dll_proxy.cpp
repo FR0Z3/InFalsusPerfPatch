@@ -13,41 +13,50 @@
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
 
-// Single source of truth generated from src/winhttp_exports.txt
-#include "winhttp_exports.inc"
+#ifndef INFALSUS_PROXY_NONE
+// Single source of truth generated from src/<proxy>_exports.txt
+#include "proxy_exports.inc"
 
 extern "C" {
-void* g_winhttp_procs[kWinHttpExportCount]{};
+void* g_proxy_procs[kProxyExportCount]{};
 }
+#else
+namespace {
+constexpr char kProxyModeLabel[] = "standalone InFalsusPerfPatch.dll";
+}
+#endif
 
 namespace {
 
+#ifndef INFALSUS_PROXY_NONE
 std::once_flag g_load_once;
-HMODULE g_real_winhttp = nullptr;
+HMODULE g_real_proxy_dll = nullptr;
 
-void EnsureRealWinHttpLoaded() {
+void EnsureRealProxyLoaded() {
     std::call_once(g_load_once, []() {
         // Preferred: Windows native System32-only loader flag (no hardcoded drive letter or path)
-        g_real_winhttp = LoadLibraryExW(L"winhttp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        g_real_proxy_dll = LoadLibraryExW(kProxyDllNameW, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 
         // Fallback for older Wine environments without LOAD_LIBRARY_SEARCH_SYSTEM32 support
-        if (!g_real_winhttp) {
+        if (!g_real_proxy_dll) {
             wchar_t sysDir[MAX_PATH]{};
             UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
             if (len > 0 && len < MAX_PATH) {
                 std::wstring path(sysDir, len);
-                path += L"\\winhttp.dll";
-                g_real_winhttp = LoadLibraryW(path.c_str());
+                path += L"\\";
+                path += kProxyDllNameW;
+                g_real_proxy_dll = LoadLibraryW(path.c_str());
             }
         }
-        if (!g_real_winhttp) return;
+        if (!g_real_proxy_dll) return;
 
-        for (size_t i = 0; i < kWinHttpExportCount; ++i) {
-            g_winhttp_procs[i] = reinterpret_cast<void*>(
-                GetProcAddress(g_real_winhttp, kWinHttpExportNames[i]));
+        for (size_t i = 0; i < kProxyExportCount; ++i) {
+            g_proxy_procs[i] = reinterpret_cast<void*>(
+                GetProcAddress(g_real_proxy_dll, kProxyExportNames[i]));
         }
     });
 }
+#endif
 
 // Pure stack-only check safe inside DllMain (zero heap allocation): skip UnityCrashHandler
 // helper processes; full Unity IL2CPP host verification (GameAssembly.dll presence /
@@ -80,15 +89,33 @@ bool ShouldStartInitThread() {
 
 } // namespace
 
+const char* GetPerfFixLoaderLabel() {
+    return kProxyModeLabel;
+}
+
+#ifndef INFALSUS_PROXY_NONE
 extern "C" {
 
-void* ResolveRealWinHttpProc(uint32_t idx) {
-    EnsureRealWinHttpLoaded();
-    if (idx >= kWinHttpExportCount) return nullptr;
-    return g_winhttp_procs[idx];
+void* ResolveRealProxyProc(uint32_t idx) {
+    EnsureRealProxyLoaded();
+    if (idx >= kProxyExportCount) return nullptr;
+    return g_proxy_procs[idx];
 }
 
 } // extern "C"
+#else
+extern "C" {
+
+__declspec(dllexport) void PerfFix_Initialize() {
+    StartPerfFixInitThread();
+}
+
+__declspec(dllexport) void PerfFix_Shutdown() {
+    ShutdownPerfFix();
+}
+
+} // extern "C"
+#endif
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     switch (fdwReason) {

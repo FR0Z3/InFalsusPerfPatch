@@ -163,6 +163,21 @@ void LoadPerfFixConfig(const std::wstring& exeDir) {
                 if (sec > 300) sec = 300;
                 g_cfg.init_timeout_sec = sec;
             }
+            else if (key == "bepinex_compat_mode") {
+                g_cfg.bepinex_compat_mode = mousefix::ParseBepInExCompatMode(val, mousefix::BepInExCompatMode::Auto);
+            }
+            else if (key == "bepinex_init_timeout_sec") {
+                int sec = ParseInt(val, 180);
+                if (sec < 30) sec = 30;
+                if (sec > 600) sec = 600;
+                g_cfg.bepinex_init_timeout_sec = sec;
+            }
+            else if (key == "bepinex_post_window_grace_ms") {
+                int ms = ParseInt(val, 1500);
+                if (ms < 0) ms = 0;
+                if (ms > 15000) ms = 15000;
+                g_cfg.bepinex_post_window_grace_ms = ms;
+            }
             else if (key == "log_enabled") g_cfg.log_enabled = ParseBool(val, true);
             else if (key == "log_stats_interval_sec") {
                 int sec = ParseInt(val, 10);

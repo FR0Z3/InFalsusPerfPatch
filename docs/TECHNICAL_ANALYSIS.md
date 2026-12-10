@@ -465,3 +465,18 @@ Summary: 6/6 checks verified against binary.
 | `Physics.SyncTransforms` / `RaycastNonAlloc` 跳过 | 仅限 `CursorMode.Locked` 打歌态 | `Gameplay.OnMouseMove`（`0x5f6180`）不读取射线结果；菜单态完整保留射线检测 |
 | `Transform` / `Material` 视觉批处理 | 帧内去重 + `get_position` 写后读自动局部同步 + 渲染前完整 Flush | 视觉表现与原版每帧最终画面一致，且不参与判定计算 |
 | `AudioClockTracker` 线程回收 | 仅在 `GameScene::OnDestroy()` **后置执行** | 此时旧场景已卸载，绝不触碰活跃曲目；若官方未来修复，因 `isRunning` 已为 `false` 将自动无操作 |
+
+---
+
+## 五、代理入口选型（`hid.dll`）与 BepInEx 6 (IL2CPP) 共存实证
+
+对《In Falsus》全部可执行模块（`infalsus.exe`、`UnityPlayer.dll`、`GameAssembly.dll`、`UnityCrashHandler64.exe`、`global-metadata.dat`）的 PE 导入表与初始化路径分析如下：
+
+1. **为什么选用 `hid.dll` 而非 `winhttp.dll` / `version.dll`**：
+   - `global-metadata.dat` 头部为 `0xFAB11BAF`、**`version = 39`**（Unity `6000.3.9f1`），对应的 BepInEx 版本为 **BepInEx 6 Bleeding Edge (IL2CPP x64, build ≥ #755)**，其自带 Unity Doorstop v4 默认占用 `winhttp.dll`（备选 `version.dll` 也常被其他社区 Mod 占用）；
+   - `UnityPlayer.dll` 静态导入了 **`HID.DLL` 的 14 个函数**（`HidP_GetData`、`HidP_MaxDataListLength`、`HidD_GetSerialNumberString`、`HidD_GetManufacturerString`、`HidD_GetProductString`、`HidD_FreePreparsedData`、`HidD_GetPreparsedData`、`HidD_GetHidGuid`、`HidP_SetUsages`、`HidP_SetUsageValue`、`HidP_GetButtonCaps`、`HidP_GetValueCaps`、`HidD_GetAttributes`、`HidP_GetCaps`）；
+   - System32 的 `hid.dll` 仅有 **44 个标准命名导出 + Windows 11 API v2 新增的 2 个导出（`HidP_GetButtonArray` / `HidP_SetButtonArray`）**，**0 个纯序号导出**，不在 Windows `KnownDLLs` 列表内，不与 BepInEx / Doorstop / ReShade / DXVK / D3DMetal 冲突，且 `UnityCrashHandler64.exe` 不加载 `HID.DLL`。
+2. **`il2cpp_init` 启动时序与 CoreCLR / Dobby 协同**：
+   - 反汇编 `UnityPlayer.dll`（`0x18077c580` / `0x180775b2f..0x180775b3d`）证实引擎通过 `GetProcAddress("il2cpp_init")` 调用 `GameAssembly.dll!il2cpp_init`（`0x1803822c0` → `Runtime::Init` `0x180310ff0..0x180312130`）；
+   - `g_corlib`（`0x1833516a0`）与 `s_MainThread`（`0x183351610`）在 `Runtime::Init` 返回前即变为非空。BepInEx Doorstop 拦截 `il2cpp_init` 启动 `.NET CoreCLR` 并运行 Cpp2IL / Il2CppInterop（首次分析 56.8 MB `GameAssembly.dll` + 9.78 MB metadata v39 耗时可超过 60 秒）与 `IL2CPPChainloader`；
+   - 因此，本补丁在检测到 `doorstop_config.ini`（enabled）或 `coreclr.dll` 时自动延长启动超时（默认 `180s`），并通过纯 OS 级 `EnumWindows` 等待 `UnityPlayer.dll` 创建主窗口 `L"UnityWndClass"`（`UnityPlayer.dll` 文件偏移 `0x1da05a8`）并额外等待 `bepinex_post_window_grace_ms`（默认 `1500ms`），确保在 `IL2CPPChainloader` 与所有 HarmonyX/Dobby 补丁完成后再调用 MinHook，避免 `SuspendThread` 死锁竞争，并安全链入已被外部 Hook 的重合函数入口。

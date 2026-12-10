@@ -1,5 +1,7 @@
 #pragma once
 
+#include "bepinex_compat.h"
+
 #include <cstdint>
 #include <string>
 
@@ -17,6 +19,9 @@ struct PerfFixConfig {
     bool loaded_legacy_config_file = false;
     int il2cpp_init_grace_ms = 300;
     int init_timeout_sec = 60;
+    mousefix::BepInExCompatMode bepinex_compat_mode = mousefix::BepInExCompatMode::Auto;
+    int bepinex_init_timeout_sec = 180;
+    int bepinex_post_window_grace_ms = 1500;
     bool log_enabled = true;
     int log_stats_interval_sec = 10;
     int log_hitch_ms = 0;

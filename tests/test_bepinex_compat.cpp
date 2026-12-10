@@ -1,0 +1,148 @@
+#include "bepinex_compat.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+using namespace mousefix;
+
+static void TestDoorstopV4Enabled() {
+    const char* ini =
+        "\xEF\xBB\xBF"
+        "# Unity Doorstop v4 config\n"
+        "[General]\n"
+        "enabled = true ; comment\n"
+        "target_assembly = BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n"
+        "\n"
+        "[Il2Cpp]\n"
+        "coreclr_path = dotnet\\coreclr.dll\n";
+    assert(ParseDoorstopEnabled(ini) == true);
+}
+
+static void TestDoorstopV4Disabled() {
+    const char* ini =
+        "[General]\n"
+        "enabled = false\n"
+        "[Il2Cpp]\n"
+        "enabled = true\n"; // Wrong section must not enable Doorstop
+    assert(ParseDoorstopEnabled(ini) == false);
+}
+
+static void TestDoorstopV3Enabled() {
+    const char* ini =
+        "[UnityDoorstop]\n"
+        "; legacy v3 section\n"
+        "enabled=1\n"
+        "targetAssembly=BepInEx\\core\\BepInEx.Preloader.dll\n";
+    assert(ParseDoorstopEnabled(ini) == true);
+}
+
+static void TestDoorstopCommentedOutAndMissing() {
+    const char* ini =
+        "[General]\n"
+        "; enabled = true\n"
+        "# enabled = 1\n"
+        "target_assembly = foo.dll\n";
+    assert(ParseDoorstopEnabled(ini) == false);
+    assert(ParseDoorstopEnabled("") == false);
+}
+
+static void TestDoorstopOverrideLastWins() {
+    const char* ini =
+        "[General]\n"
+        "enabled=true\n"
+        "enabled=0\n";
+    assert(ParseDoorstopEnabled(ini) == false);
+
+    const char* ini2 =
+        "[General]\n"
+        "enabled=false\n"
+        "enabled=YES\n";
+    assert(ParseDoorstopEnabled(ini2) == true);
+}
+
+static void TestCompatModeParsingAndTimeout() {
+    assert(ParseBepInExCompatMode("auto", BepInExCompatMode::Disabled) == BepInExCompatMode::Auto);
+    assert(ParseBepInExCompatMode(" AUTO ", BepInExCompatMode::Disabled) == BepInExCompatMode::Auto);
+    assert(ParseBepInExCompatMode("1", BepInExCompatMode::Auto) == BepInExCompatMode::ForceEnabled);
+    assert(ParseBepInExCompatMode("true", BepInExCompatMode::Auto) == BepInExCompatMode::ForceEnabled);
+    assert(ParseBepInExCompatMode("force", BepInExCompatMode::Auto) == BepInExCompatMode::ForceEnabled);
+    assert(ParseBepInExCompatMode("0", BepInExCompatMode::Auto) == BepInExCompatMode::Disabled);
+    assert(ParseBepInExCompatMode("off", BepInExCompatMode::Auto) == BepInExCompatMode::Disabled);
+    assert(ParseBepInExCompatMode("invalid", BepInExCompatMode::Auto) == BepInExCompatMode::Auto);
+
+    assert(EffectiveInitTimeoutSec(60, 180, false) == 60);
+    assert(EffectiveInitTimeoutSec(60, 180, true) == 180);
+    assert(EffectiveInitTimeoutSec(240, 180, true) == 240);
+}
+
+static void TestPrologueClassification() {
+    // Clean MSVC x64 prologues from In Falsus GameAssembly.dll
+    const uint8_t imUpdate[] = {
+        0x40, 0x55, 0x53, 0x48, 0x8D, 0x6C, 0x24, 0xE8,
+        0x48, 0x81, 0xEC, 0x18, 0x01, 0x00, 0x00, 0x80
+    };
+    assert(ClassifyHookPrologue(imUpdate, sizeof(imUpdate)) == PrologueState::Clean);
+
+    const uint8_t syncTransforms[] = {
+        0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0xFD,
+        0x17, 0x0A, 0x01, 0x48, 0x85, 0xC0, 0x75, 0x13
+    };
+    assert(ClassifyHookPrologue(syncTransforms, sizeof(syncTransforms)) == PrologueState::Clean);
+
+    // MinHook / Dobby near relative jump (E9 rel32)
+    const uint8_t nearJmp[] = {
+        0xE9, 0x10, 0x20, 0x30, 0x40, 0x90, 0x90, 0x90
+    };
+    assert(ClassifyHookPrologue(nearJmp, sizeof(nearJmp)) == PrologueState::NearJmpE9);
+
+    // Dobby / MonoMod 14-byte RIP-relative absolute jump (FF 25 00 00 00 00 <addr64>)
+    const uint8_t absJmpRip[] = {
+        0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x78, 0x56,
+        0x34, 0x12, 0x00, 0x7F, 0x00, 0x00, 0x90, 0x90
+    };
+    assert(ClassifyHookPrologue(absJmpRip, sizeof(absJmpRip)) == PrologueState::AbsJmpRipFF25);
+
+    // Register absolute jump: movabs r11, imm64; jmp r11
+    const uint8_t absJmpR11[] = {
+        0x49, 0xBB, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+        0x77, 0x00, 0x41, 0xFF, 0xE3, 0x90, 0x90, 0x90
+    };
+    assert(ClassifyHookPrologue(absJmpR11, sizeof(absJmpR11)) == PrologueState::AbsJmpReg);
+
+    // Register absolute jump: movabs rax, imm64; jmp rax
+    const uint8_t absJmpRax[] = {
+        0x48, 0xB8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+        0x77, 0x00, 0xFF, 0xE0, 0x90, 0x90, 0x90, 0x90
+    };
+    assert(ClassifyHookPrologue(absJmpRax, sizeof(absJmpRax)) == PrologueState::AbsJmpReg);
+
+    // Push/movabs/xchg/ret jump
+    const uint8_t pushRetJmp[] = {
+        0x50, 0x48, 0xB8, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x00, 0x48, 0x87, 0x04, 0x24, 0xC3
+    };
+    assert(ClassifyHookPrologue(pushRetJmp, sizeof(pushRetJmp)) == PrologueState::AbsJmpReg);
+
+    // Short hotpatch jump (EB rel8)
+    const uint8_t shortJmp[] = {0xEB, 0xF9, 0x90, 0x90};
+    assert(ClassifyHookPrologue(shortJmp, sizeof(shortJmp)) == PrologueState::ShortJmpEB);
+
+    // Null / short buffer safety
+    assert(ClassifyHookPrologue(nullptr, 16) == PrologueState::Clean);
+    assert(ClassifyHookPrologue(nearJmp, 1) == PrologueState::Clean);
+    assert(std::strcmp(PrologueStateLabel(PrologueState::AbsJmpRipFF25), "FF 25 RIP-relative abs jmp") == 0);
+}
+
+int main() {
+    TestDoorstopV4Enabled();
+    TestDoorstopV4Disabled();
+    TestDoorstopV3Enabled();
+    TestDoorstopCommentedOutAndMissing();
+    TestDoorstopOverrideLastWins();
+    TestCompatModeParsingAndTimeout();
+    TestPrologueClassification();
+    std::printf("All BepInEx compatibility tests passed!\n");
+    return 0;
+}

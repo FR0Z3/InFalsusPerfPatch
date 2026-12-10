@@ -1,4 +1,4 @@
-# In Falsus Performance Patch (`winhttp.dll`)
+# In Falsus Performance Patch (`hid.dll`)
 
 [![Build & Verify](https://github.com/Nanagokyuu/InFalsusPerfPatch/actions/workflows/ci.yml/badge.svg)](https://github.com/Nanagokyuu/InFalsusPerfPatch/actions/workflows/ci.yml)
 
@@ -8,7 +8,7 @@
 > 1. **一动鼠标帧率暴跌**（高回报率鼠标 / 轻薄本 / 掌机 / Wine 合成器卡顿）  
 > 2. **长时间打歌越玩越卡**（每开/重开一局永久泄漏 1 条 1000 Hz 空转后台线程与 FMOD 音频句柄）  
 >
-> 支持 **Windows**、**Linux / Steam Deck (Proton)**、**macOS (CrossOver / Whisky / Wine)** —— 装上即生效，零修改游戏原文件，**100% 保持原版音游判定与成绩合法性**，免疫后续版本混淆更新。
+> 支持 **Windows**、**Linux / Steam Deck (Proton)**、**macOS (CrossOver / Whisky / Wine)** —— 装上即生效，零修改游戏原文件，**100% 保持原版音游判定与成绩合法性**，**原生兼容 BepInEx 6 (IL2CPP) 与其他 Mod 共存**，免疫后续版本混淆更新。
 
 ---
 
@@ -111,33 +111,52 @@ flowchart LR
 
 ## 安装与使用指南
 
-从 Release（或编译生成的 `dist/InFalsusPerfPatch/`）获取 `winhttp.dll` 与 `infalsus_perf_fix.ini`：
+从 Release（或编译生成的 `dist/InFalsusPerfPatch/`）获取 `hid.dll` 与 `infalsus_perf_fix.ini`：
+
+> **为什么使用 `hid.dll`？**《In Falsus》的 `UnityPlayer.dll` 静态导入了 14 个 `HID.DLL` 函数；使用 `hid.dll` 可彻底避免与 **BepInEx 6 (Doorstop `winhttp.dll`)**、第三方 **`version.dll` Mod** 以及 **ReShade / DXVK / D3DMetal (`dxgi.dll` / `d3d11.dll`)** 的入口冲突。
+> 若曾安装旧版基于 `winhttp.dll` 的本补丁，请先删除旧版 `winhttp.dll`（**注意：若 `winhttp.dll` 属于 BepInEx，请勿删除！**）。
 
 ### Windows（即放即用）
 1. Steam 中右键 **In Falsus** → **管理** → **浏览本地文件**（`infalsus.exe` 所在目录）。
-2. 复制 `winhttp.dll` 和 `infalsus_perf_fix.ini` 到游戏根目录（若曾安装旧版 `InFalsusMouseFix`，直接覆盖 `winhttp.dll` 即可，本补丁也向后兼容读取旧版 `infalsus_mouse_fix.ini`）。
+2. 复制 `hid.dll` 和 `infalsus_perf_fix.ini` 到游戏根目录（本补丁仍向后兼容读取旧版 `infalsus_mouse_fix.ini`）。
 3. 正常启动游戏即可自动生效。
 
 ### Linux / Steam Deck（Proton）
-1. 将 `winhttp.dll` 和 `infalsus_perf_fix.ini` 复制到游戏根目录。
+1. 将 `hid.dll` 和 `infalsus_perf_fix.ini` 复制到游戏根目录。
 2. Steam 启动选项填入：
-   ```bash
-   WINEDLLOVERRIDES="winhttp=n,b" %command%
-   ```
+   - 纯原版：
+     ```bash
+     WINEDLLOVERRIDES="hid=n,b" %command%
+     ```
+   - 与 BepInEx 6 (IL2CPP) 共存：
+     ```bash
+     WINEDLLOVERRIDES="winhttp=n,b;hid=n,b" %command%
+     ```
 
 ### macOS（CrossOver / Whisky / Wine）
 - **一键管理脚本（CrossOver）**：
   - 双击 `scripts/EnablePerfFix.command`（启用）或 `scripts/DisablePerfFix.command`（禁用）；
   - 或在终端执行：
     ```bash
-    ./scripts/perfctl.sh enable     # 安装 winhttp.dll、自动迁移配置并注册 winhttp=native,builtin
-    ./scripts/perfctl.sh status     # 查看状态与最新日志
-    ./scripts/perfctl.sh disable    # 停用并移除 Wine 覆盖
+    ./scripts/perfctl.sh enable     # 安装 hid.dll、自动迁移旧版 PerfPatch winhttp.dll（绝不触碰 BepInEx）并注册 hid=native,builtin
+    ./scripts/perfctl.sh status     # 查看状态、BepInEx 共存检测与最新日志
+    ./scripts/perfctl.sh disable    # 停用并移除 hid Wine 覆盖（保留 BepInEx 不动）
     ./scripts/perfctl.sh uninstall  # 彻底清理 DLL、配置与日志（含旧版文件）
     ```
   - 自定义容器名或路径：`INFALSUS_BOTTLE="MyBottle" ./scripts/perfctl.sh enable` 或 `INFALSUS_GAME_DIR="/path/to/In Falsus" ./scripts/perfctl.sh enable`。
-- **手动配置（Whisky / Wine）**：复制两个文件到游戏根目录，并在 `winecfg` → 函数库中为 `infalsus.exe` 添加 `winhttp` = `native,builtin`。
+- **手动配置（Whisky / Wine）**：复制两个文件到游戏根目录，并在 `winecfg` → 函数库中为 `infalsus.exe` 添加 `hid` = `native,builtin`（若同时使用 BepInEx，保留 `winhttp` = `native,builtin` 即可）。
 - **macOS（CrossOver + OBS 录屏）提示**：若在双屏 MacBook Pro（内置 XDR 屏）上开 OBS 录屏并在切屏回游戏 ~15 秒后出现约 6 秒掉帧，原因是 macOS 全屏录屏紫点淡出时触发内置屏 241 步 `EDR_RAMP`，引发 CrossOver `winemac.so` 连续 241 次 `applicationDidChangeScreenParameters:` 风暴；将 MacBook 内置屏切到非 EDR 预设（`potEDR = 1.0`，如「互联网与网页 (sRGB)」或关闭 HDR 的自定义 P3 预设）或用 OBS 全局快捷键录屏不切出游戏即可彻底消除。
+
+### 与 BepInEx 6 (IL2CPP) 共存说明
+- 本游戏基于 **Unity `6000.3.9f1` / IL2CPP（`global-metadata.dat` v39）**，如需搭配 BepInEx，请使用支持 metadata v39 的 **BepInEx 6 Bleeding Edge (IL2CPP x64, build ≥ #755)**。
+- 保留 BepInEx 原生的 `winhttp.dll`、`doorstop_config.ini` 与 `BepInEx/` 目录不动，将本补丁的 `hid.dll` 和 `infalsus_perf_fix.ini` 直接放入同一目录即可共存。
+- 本补丁会自动探测 `doorstop_config.ini` / `coreclr.dll`，自动延长首次 Cpp2IL/Interop 生成等待超时（默认 `180s`），并在主窗口 `UnityWndClass` 就绪与 `IL2CPPChainloader` 加载完成后再安装原生 Hook，避免与 CoreCLR 启动期产生 `SuspendThread` 竞争，并安全链入已被 HarmonyX/Dobby 修补的重合目标方法。
+
+### 从旧版（`winhttp.dll`）升级与卸载
+- **升级**：
+  - **Windows / Proton**：删除旧版本补丁的 `winhttp.dll`（**若 `winhttp.dll` 属于 BepInEx，切勿删除！**），放入新版 `hid.dll` 与 `infalsus_perf_fix.ini`；Proton 玩家将启动选项中的 `winhttp=n,b` 更新为 `hid=n,b`（共存 BepInEx 时为 `winhttp=n,b;hid=n,b`）。
+  - **macOS (CrossOver)**：直接运行 `./scripts/perfctl.sh enable`（或双击 `scripts/EnablePerfFix.command`），脚本会自动通过二进制指纹识别并清理旧版 `InFalsusPerfPatch` 的 `winhttp.dll` 与旧覆写，同时**严格保留 BepInEx 的 `winhttp.dll` 不动**。
+- **卸载**：删除游戏目录中的 `hid.dll`（以及可选的 `infalsus_perf_fix.ini`、`infalsus_perf_fix.log`）；Proton / Wine 玩家同步移除 `hid` 覆写即可（或执行 `./scripts/perfctl.sh uninstall`）。
 
 ---
 
@@ -146,12 +165,15 @@ flowchart LR
 启动游戏并游玩一小段后，检查游戏目录下的 `infalsus_perf_fix.log`，看到以下关键行即表示全部 6 层修复与动态反射均已激活：
 
 ```text
+In Falsus Performance Patch starting (hid.dll proxy)
 [INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
 [READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
 ```
+
+*(若与 BepInEx 6 共存，启动日志中还会看到 `[INFO] BepInEx / CoreCLR environment active: ...` 与 `[INFO] BepInEx compat: UnityWndClass detected; ...`，表示已自动启用 BepInEx 协同启动等待。)*
 
 每结束或重开一局歌曲后，日志中还会确认回收了泄漏线程：`[OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)`，并在 `[STATS 10s]` 中持续统计 `reaped AudioThreads`。
 
@@ -168,8 +190,11 @@ flowchart LR
 | `coalesce_menu_mouse` | `1` | Layer 4：仅在非锁光标菜单内合并单帧连续 `MousePosition`（打歌永不合并） |
 | `batch_gameplay_visuals` | `1` | Layer 5：打歌期间对单帧内重复触发的光标 `Transform`（含 `get_position` 读前局部同步）与 `Material`（`SetFloat` / `SetTextureOffset` / `set_color`）属性写入批处理去重 |
 | `fix_audio_thread_leak` | `1` | Layer 6：修复 `GameScene::OnDestroy()` 泄漏 1000 Hz 音频时钟线程与 FMOD 句柄的官方 Bug |
-| `il2cpp_init_grace_ms` | `300` | IL2CPP 运行时就绪后的启动宽限时间（ms） |
-| `init_timeout_sec` | `60` | 等待 `GameAssembly.dll` 与程序集就绪的最大超时（秒） |
+| `il2cpp_init_grace_ms` | `300` | 纯原版模式下 IL2CPP 运行时就绪后的启动宽限时间（ms） |
+| `init_timeout_sec` | `60` | 纯原版模式下等待 `GameAssembly.dll` 与程序集就绪的最大超时（秒） |
+| `bepinex_compat_mode` | `auto` | BepInEx 协同模式（`auto` = 自动探测 `doorstop_config.ini`/`coreclr.dll`，`1` = 强制等待主窗口就绪，`0` = 关闭） |
+| `bepinex_init_timeout_sec` | `180` | 检测到 BepInEx 时的扩展启动超时（秒，覆盖首次 Cpp2IL / Il2CppInterop 生成耗时） |
+| `bepinex_post_window_grace_ms` | `1500` | 检测到 BepInEx 且 `UnityWndClass` 创建后等待 `IL2CPPChainloader` 与 HarmonyX 插件完成加载的毫秒数 |
 | `log_enabled` | `1` | 是否输出诊断日志 `infalsus_perf_fix.log` |
 | `log_stats_interval_sec` | `10` | 周期统计日志间隔（秒），设为 `0` 仅保留启动日志 |
 | `log_hitch_ms` | `0` | 可选单帧卡顿诊断阈值（ms，`0` = 关闭零开销）；设为 `20` 可逐帧记录耗时 ≥ 20ms 的内部/外部耗时拆分及焦点/锁光标切换事件 |
@@ -188,7 +213,7 @@ flowchart LR
 ./scripts/build.sh
 ```
 
-输出产物：`build/winhttp.dll`（静态链接 PE32+ x86-64，完整导出 49 个系统 `winhttp.dll` 符号）、`dist/InFalsusPerfPatch/` 与 `dist/InFalsusPerfPatch.zip`。
+输出产物：`build/hid.dll`（静态链接 PE32+ x86-64，完整导出 46 个系统 `hid.dll` 符号）、`dist/InFalsusPerfPatch/` 与 `dist/InFalsusPerfPatch.zip`。如需编译其他形态，可通过 `INFALSUS_PROXY_DLL=winhttp ./scripts/build.sh`（旧版 `winhttp.dll`）或 `INFALSUS_PROXY_DLL=none ./scripts/build.sh`（纯核心 `InFalsusPerfPatch.dll`，导出 `PerfFix_Initialize` / `PerfFix_Shutdown`）切换。
 
 ### 运行全部宿主端单元测试
 
@@ -196,6 +221,7 @@ flowchart LR
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_ring_coalesce.cpp -o /tmp/test_ring_coalesce && /tmp/test_ring_coalesce && rm -f /tmp/test_ring_coalesce
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -o /tmp/test_visual_batch && /tmp/test_visual_batch && rm -f /tmp/test_visual_batch
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix && rm -f /tmp/test_audio_leak_fix
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat && rm -f /tmp/test_bepinex_compat
 ```
 
 ---

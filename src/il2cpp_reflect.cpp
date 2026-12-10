@@ -45,6 +45,17 @@ bool ContainsCaseInsensitive(const char* haystack, const char* needle) {
     return false;
 }
 
+bool IsCommittedExecutableCode(void* ptr) {
+    if (!ptr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    constexpr DWORD kExecMask =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (mbi.Protect & kExecMask) != 0;
+}
+
 } // namespace
 
 bool Il2CppReflect::Init(HMODULE gameAssembly) {
@@ -220,7 +231,13 @@ bool Il2CppReflect::ValidateMethodPtr(void* fnPtr, const char* label) const {
     }
     uintptr_t addr = reinterpret_cast<uintptr_t>(fnPtr);
     if (module_size_ > 0 && (addr < module_base_ || addr >= module_base_ + module_size_)) {
-        PerfFixLog("[WARN] Method pointer 0x%llx outside GameAssembly.dll for %s",
+        if (IsCommittedExecutableCode(fnPtr)) {
+            PerfFixLog("[INFO] Resolved %s -> 0x%llx (external executable trampoline outside GameAssembly.dll)",
+                       label,
+                       static_cast<unsigned long long>(addr));
+            return true;
+        }
+        PerfFixLog("[WARN] Method pointer 0x%llx outside GameAssembly.dll and not executable for %s",
                    static_cast<unsigned long long>(addr), label);
         return false;
     }
@@ -469,8 +486,9 @@ bool Il2CppReflect::InspectGameSceneAudioTracker(Il2CppClass* gameSceneClass,
                         if (!miDisp) continue;
                         void* fnPtr = *reinterpret_cast<void* const*>(miDisp);
                         uintptr_t addr = reinterpret_cast<uintptr_t>(fnPtr);
-                        if (fnPtr && (module_size_ == 0 ||
-                                      (addr >= module_base_ && addr < module_base_ + module_size_))) {
+                        const bool inGameAsm = (module_size_ == 0 ||
+                                                (addr >= module_base_ && addr < module_base_ + module_size_));
+                        if (fnPtr && (inGameAsm || IsCommittedExecutableCode(fnPtr))) {
                             subOff = static_cast<int32_t>(field_get_offset_(sf));
                             subFn = fnPtr;
                             ++subDispCount;

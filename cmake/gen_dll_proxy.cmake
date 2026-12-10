@@ -1,7 +1,7 @@
-# Generates winhttp_proxy.def, winhttp_thunks.S, and winhttp_exports.inc
+# Generates <PROXY_NAME>_proxy.def, <PROXY_NAME>_thunks.S, and proxy_exports.inc
 # from a single source-of-truth export list (EXPORT_LIST_FILE).
 
-function(generate_winhttp_proxy_files EXPORT_LIST_FILE OUT_DIR)
+function(generate_dll_proxy_files PROXY_NAME EXPORT_LIST_FILE OUT_DIR)
     file(MAKE_DIRECTORY "${OUT_DIR}")
     file(STRINGS "${EXPORT_LIST_FILE}" _raw_lines)
 
@@ -19,17 +19,19 @@ function(generate_winhttp_proxy_files EXPORT_LIST_FILE OUT_DIR)
         message(FATAL_ERROR "No exports found in ${EXPORT_LIST_FILE}")
     endif()
 
-    set(_def_content "LIBRARY winhttp\nEXPORTS\n")
-    set(_inc_content "// Auto-generated from src/winhttp_exports.txt — do not edit manually.\n")
-    string(APPEND _inc_content "constexpr size_t kWinHttpExportCount = ${_count};\n")
-    string(APPEND _inc_content "constexpr const char* kWinHttpExportNames[kWinHttpExportCount] = {\n")
+    set(_def_content "LIBRARY ${PROXY_NAME}\nEXPORTS\n")
+    set(_inc_content "// Auto-generated from ${EXPORT_LIST_FILE} — do not edit manually.\n")
+    string(APPEND _inc_content "constexpr wchar_t kProxyDllNameW[] = L\"${PROXY_NAME}.dll\";\n")
+    string(APPEND _inc_content "constexpr char kProxyModeLabel[] = \"${PROXY_NAME}.dll proxy\";\n")
+    string(APPEND _inc_content "constexpr size_t kProxyExportCount = ${_count};\n")
+    string(APPEND _inc_content "constexpr const char* kProxyExportNames[kProxyExportCount] = {\n")
 
     set(_asm_content [=[    .text
-    .extern g_winhttp_procs
-    .extern ResolveRealWinHttpProc
+    .extern g_proxy_procs
+    .extern ResolveRealProxyProc
 
     .align 16
-winhttp_lazy_resolve:
+proxy_lazy_resolve:
     /* Entry RSP % 16 == 8. Allocate 0x98 bytes -> RSP % 16 == 0.
      * Layout:
      *   0x00..0x1F : Win64 shadow space
@@ -47,7 +49,7 @@ winhttp_lazy_resolve:
     movaps  %xmm3, 0x80(%rsp)
 
     movl    %r10d, %ecx
-    call    ResolveRealWinHttpProc
+    call    ResolveRealProxyProc
 
     movaps  0x50(%rsp), %xmm0
     movaps  0x60(%rsp), %xmm1
@@ -67,17 +69,17 @@ winhttp_lazy_resolve:
     xorl    %eax, %eax
     ret
 
-.macro WINHTTP_THUNK name, idx
+.macro PROXY_THUNK name, idx
     .globl Proxy_\name
     .align 16
 Proxy_\name:
-    movq    g_winhttp_procs + (\idx * 8)(%rip), %rax
+    movq    g_proxy_procs + (\idx * 8)(%rip), %rax
     testq   %rax, %rax
     jz      1f
     jmp     *%rax
 1:
     movl    $\idx, %r10d
-    jmp     winhttp_lazy_resolve
+    jmp     proxy_lazy_resolve
 .endm
 
 ]=])
@@ -86,21 +88,21 @@ Proxy_\name:
     foreach(_name IN LISTS _exports)
         string(APPEND _def_content "    ${_name}=Proxy_${_name}\n")
         string(APPEND _inc_content "    \"${_name}\",\n")
-        string(APPEND _asm_content "WINHTTP_THUNK ${_name}, ${_idx}\n")
+        string(APPEND _asm_content "PROXY_THUNK ${_name}, ${_idx}\n")
         math(EXPR _idx "${_idx} + 1")
     endforeach()
 
     string(APPEND _inc_content "};\n")
 
-    set(_def_file "${OUT_DIR}/winhttp_proxy.def")
-    set(_asm_file "${OUT_DIR}/winhttp_thunks.S")
-    set(_inc_file "${OUT_DIR}/winhttp_exports.inc")
+    set(_def_file "${OUT_DIR}/${PROXY_NAME}_proxy.def")
+    set(_asm_file "${OUT_DIR}/${PROXY_NAME}_thunks.S")
+    set(_inc_file "${OUT_DIR}/proxy_exports.inc")
 
     file(WRITE "${_def_file}" "${_def_content}")
     file(WRITE "${_asm_file}" "${_asm_content}")
     file(WRITE "${_inc_file}" "${_inc_content}")
 
-    set(GENERATED_WINHTTP_DEF "${_def_file}" PARENT_SCOPE)
-    set(GENERATED_WINHTTP_ASM "${_asm_file}" PARENT_SCOPE)
-    set(GENERATED_WINHTTP_INC "${_inc_file}" PARENT_SCOPE)
+    set(GENERATED_PROXY_DEF "${_def_file}" PARENT_SCOPE)
+    set(GENERATED_PROXY_ASM "${_asm_file}" PARENT_SCOPE)
+    set(GENERATED_PROXY_INC "${_inc_file}" PARENT_SCOPE)
 endfunction()

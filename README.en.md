@@ -1,4 +1,4 @@
-# In Falsus Performance Patch (`winhttp.dll`)
+# In Falsus Performance Patch (`hid.dll`)
 
 [![Build & Verify](https://github.com/Nanagokyuu/InFalsusPerfPatch/actions/workflows/ci.yml/badge.svg)](https://github.com/Nanagokyuu/InFalsusPerfPatch/actions/workflows/ci.yml)
 
@@ -8,7 +8,7 @@
 > 1. **Severe FPS drops whenever moving the mouse** (high-polling-rate gaming mice, thin-and-light laptops/handhelds, Wine/CrossOver compositors)  
 > 2. **Progressive FPS degradation over multi-hour sessions** (leaking 1 permanent 1000 Hz spin-wait background thread + FMOD audio handle on every single song play/retry)  
 >
-> Supports **Windows**, **Linux / Steam Deck (Proton)**, and **macOS (CrossOver / Whisky / Wine)** — drop-in automatic activation, zero edits to original game files, **100% vanilla gameplay judgment preservation**, and immune to future obfuscation updates.
+> Supports **Windows**, **Linux / Steam Deck (Proton)**, and **macOS (CrossOver / Whisky / Wine)** — drop-in automatic activation, zero edits to original game files, **100% vanilla gameplay judgment preservation**, **conflict-free BepInEx 6 (IL2CPP) & multi-mod coexistence**, and immune to future obfuscation updates.
 
 ---
 
@@ -90,31 +90,50 @@ flowchart LR
 
 ## Installation
 
-Grab `winhttp.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfPatch.zip` (or `dist/InFalsusPerfPatch/`):
+Grab `hid.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfPatch.zip` (or `dist/InFalsusPerfPatch/`):
+
+> **Why `hid.dll`?** *In Falsus*'s `UnityPlayer.dll` statically imports 14 `HID.DLL` functions. Using `hid.dll` avoids collisions with **BepInEx 6 (Doorstop `winhttp.dll`)**, third-party **`version.dll` mods**, and **ReShade / DXVK / D3DMetal (`dxgi.dll` / `d3d11.dll`)**.
+> If upgrading from an older `winhttp.dll` build of this patch, remove the old `winhttp.dll` first (**do not delete `winhttp.dll` if it belongs to BepInEx**).
 
 ### Windows (Drop-In)
 1. Steam → right-click **In Falsus** → **Manage** → **Browse local files**.
-2. Copy `winhttp.dll` and `infalsus_perf_fix.ini` next to `infalsus.exe` (upgrading from `InFalsusMouseFix`? Just overwrite `winhttp.dll`; legacy `infalsus_mouse_fix.ini` is also supported as a fallback).
+2. Copy `hid.dll` and `infalsus_perf_fix.ini` next to `infalsus.exe` (legacy `infalsus_mouse_fix.ini` is still supported as a fallback).
 3. Launch the game normally.
 
 ### Linux / Steam Deck (Proton)
-1. Copy `winhttp.dll` and `infalsus_perf_fix.ini` into the game root directory.
+1. Copy `hid.dll` and `infalsus_perf_fix.ini` into the game root directory.
 2. Set Steam Launch Options to:
-   ```bash
-   WINEDLLOVERRIDES="winhttp=n,b" %command%
-   ```
+   - Vanilla / standalone:
+     ```bash
+     WINEDLLOVERRIDES="hid=n,b" %command%
+     ```
+   - Coexisting with BepInEx 6 (IL2CPP):
+     ```bash
+     WINEDLLOVERRIDES="winhttp=n,b;hid=n,b" %command%
+     ```
 
 ### macOS (CrossOver / Whisky / Wine)
 - **CrossOver Helper Scripts**:
   - Double-click `scripts/EnablePerfFix.command` / `scripts/DisablePerfFix.command`, or run:
     ```bash
-    ./scripts/perfctl.sh enable     # Install winhttp.dll, migrate config & register winhttp=native,builtin
-    ./scripts/perfctl.sh status     # Check status & tail infalsus_perf_fix.log
-    ./scripts/perfctl.sh disable    # Remove winhttp.dll & Wine override
+    ./scripts/perfctl.sh enable     # Install hid.dll, safely migrate legacy PerfPatch winhttp.dll (preserving BepInEx) & register hid=native,builtin
+    ./scripts/perfctl.sh status     # Check status, BepInEx coexistence & tail infalsus_perf_fix.log
+    ./scripts/perfctl.sh disable    # Remove hid.dll & hid Wine override (leaves BepInEx untouched)
     ./scripts/perfctl.sh uninstall  # Clean up DLL, config & log files
     ```
-- **Manual Whisky / Wine Setup**: Copy both files to the game folder and set a per-app override for `infalsus.exe`: `winhttp` = `native,builtin`.
+- **Manual Whisky / Wine Setup**: Copy both files to the game folder and set a per-app override for `infalsus.exe`: `hid` = `native,builtin` (keep `winhttp` = `native,builtin` as well if using BepInEx).
 - **macOS (CrossOver + OBS Recording) Tip**: On MacBook Pro XDR displays, refocusing fullscreen *In Falsus* while OBS ScreenCaptureKit is active can trigger a 241-step `EDR_RAMP` ~15s later when the privacy indicator dims, flooding CrossOver's `winemac.so` (`applicationDidChangeScreenParameters:`) for ~6s. Switching the built-in display to a non-EDR preset (`potEDR = 1.0`, e.g. sRGB or a custom P3 preset with HDR/EDR disabled) or triggering OBS recording via a global hotkey without unfocusing the game eliminates this completely.
+
+### BepInEx 6 (IL2CPP) Coexistence
+- *In Falsus* runs on **Unity `6000.3.9f1` / IL2CPP (`global-metadata.dat` v39)**, which requires **BepInEx 6 Bleeding Edge (IL2CPP x64, build ≥ #755)**.
+- Keep BepInEx's `winhttp.dll`, `doorstop_config.ini`, and `BepInEx/` directory untouched and place `hid.dll` + `infalsus_perf_fix.ini` alongside them.
+- The patch auto-detects `doorstop_config.ini` / `coreclr.dll`, extends startup timeout for first-run Cpp2IL/Il2CppInterop generation (`180s` default), waits for `UnityWndClass` + post-window grace before calling MinHook `SuspendThread`, and safely chains over any target method already patched by HarmonyX/Dobby.
+
+### Upgrading from Legacy `winhttp.dll` & Uninstalling
+- **Upgrading**:
+  - **Windows / Proton**: Remove the old `winhttp.dll` belonging to an earlier release of this patch (**do not delete `winhttp.dll` if it belongs to BepInEx**), then copy `hid.dll` and `infalsus_perf_fix.ini` into the game folder. On Proton, update Launch Options to `WINEDLLOVERRIDES="hid=n,b" %command%` (or `WINEDLLOVERRIDES="winhttp=n,b;hid=n,b" %command%` with BepInEx).
+  - **macOS (CrossOver)**: Simply run `./scripts/perfctl.sh enable` (or double-click `scripts/EnablePerfFix.command`). It inspects binary signatures to remove only legacy `InFalsusPerfPatch` `winhttp.dll` files while **strictly leaving BepInEx's `winhttp.dll` untouched**.
+- **Uninstalling**: Delete `hid.dll` (and optionally `infalsus_perf_fix.ini` / `infalsus_perf_fix.log`) from the game directory and remove the `hid` Wine override (or run `./scripts/perfctl.sh uninstall`).
 
 ---
 
@@ -123,12 +142,15 @@ Grab `winhttp.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfPatch.zip`
 After launching the game, confirm `infalsus_perf_fix.log` contains:
 
 ```text
+In Falsus Performance Patch starting (hid.dll proxy)
 [INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
 [READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
 ```
+
+*(When coexisting with BepInEx 6, the log also records `[INFO] BepInEx / CoreCLR environment active: ...` and `[INFO] BepInEx compat: UnityWndClass detected; ...`, confirming automatic startup synchronization.)*
 
 ### `infalsus_perf_fix.ini` Settings
 
@@ -143,8 +165,11 @@ After launching the game, confirm `infalsus_perf_fix.log` contains:
 | `coalesce_menu_mouse` | `1` | Layer 4: coalesce consecutive `MousePosition` events per frame in unlocked menus only (gameplay never coalesced) |
 | `batch_gameplay_visuals` | `1` | Layer 5: batch/deduplicate redundant per-packet cursor `Transform` (with read-after-write `get_position` coherence) and `Material` (`SetFloat` / `SetTextureOffset` / `set_color`) writes during gameplay |
 | `fix_audio_thread_leak` | `1` | Layer 6: stop leaked 1000 Hz audio clock thread & dispose FMOD handle in `GameScene::OnDestroy()` |
-| `il2cpp_init_grace_ms` | `300` | Grace delay (ms) after IL2CPP runtime signals ready |
-| `init_timeout_sec` | `60` | Startup timeout (seconds) waiting for `GameAssembly.dll` and assemblies |
+| `il2cpp_init_grace_ms` | `300` | Grace delay (ms) after IL2CPP runtime signals ready (vanilla mode) |
+| `init_timeout_sec` | `60` | Startup timeout (seconds) waiting for `GameAssembly.dll` and assemblies (vanilla mode) |
+| `bepinex_compat_mode` | `auto` | BepInEx coexistence mode (`auto` = detect `doorstop_config.ini`/`coreclr.dll`, `1` = force window-wait, `0` = disable) |
+| `bepinex_init_timeout_sec` | `180` | Extended startup timeout (seconds) when BepInEx is detected (covers first-run Cpp2IL / Il2CppInterop generation) |
+| `bepinex_post_window_grace_ms` | `1500` | Extra delay (ms) after `UnityWndClass` appears under BepInEx so `IL2CPPChainloader` & HarmonyX plugins finish first |
 | `log_enabled` | `1` | Write diagnostics to `infalsus_perf_fix.log` |
 | `log_stats_interval_sec` | `10` | Periodic stats interval in seconds (`0` = startup logs only) |
 | `log_hitch_ms` | `0` | Optional single-frame hitch profiler threshold in ms (`0` = off, zero overhead); set to `20` to log per-frame inside/outside timing breakdown and focus/cursor-lock transitions |
@@ -157,12 +182,15 @@ After launching the game, confirm `infalsus_perf_fix.log` contains:
 ./scripts/build.sh
 ```
 
+Optional proxy modes: `INFALSUS_PROXY_DLL=winhttp ./scripts/build.sh` (legacy `winhttp.dll`) or `INFALSUS_PROXY_DLL=none ./scripts/build.sh` (standalone `InFalsusPerfPatch.dll` exporting `PerfFix_Initialize` / `PerfFix_Shutdown`).
+
 Run all host unit tests:
 
 ```bash
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_ring_coalesce.cpp -o /tmp/test_ring_coalesce && /tmp/test_ring_coalesce && rm -f /tmp/test_ring_coalesce
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -o /tmp/test_visual_batch && /tmp/test_visual_batch && rm -f /tmp/test_visual_batch
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix && rm -f /tmp/test_audio_leak_fix
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat && rm -f /tmp/test_bepinex_compat
 ```
 
 ---

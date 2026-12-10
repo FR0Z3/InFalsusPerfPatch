@@ -396,3 +396,18 @@ Every RVA dynamically resolved via public IL2CPP reflection matches the static d
 | `Physics` / `Raycast` skips | Restricted to `CursorMode.Locked` | `Gameplay.OnMouseMove` ignores raycast hits; menus keep full raycasting |
 | Visual `Transform` / `Material` batching | Per-frame dedup + on-demand `get_position` sync + pre-render flush | Final rendered frame matches vanilla with zero judgment impact |
 | `AudioClockTracker` cleanup | **Post-hook** on `GameScene::OnDestroy()` only | Runs only after scene teardown; becomes a silent no-op if fixed upstream |
+
+---
+
+## 5. Proxy Selection (`hid.dll`) & BepInEx 6 (IL2CPP) Coexistence Forensics
+
+PE import-table and initialization-path analysis across `infalsus.exe`, `UnityPlayer.dll`, `GameAssembly.dll`, `UnityCrashHandler64.exe`, and `global-metadata.dat`:
+
+1. **Why `hid.dll` instead of `winhttp.dll` / `version.dll`**:
+   - `global-metadata.dat` header is magic `0xFAB11BAF`, **`version = 39`** (Unity `6000.3.9f1`), requiring **BepInEx 6 Bleeding Edge (IL2CPP x64, build ≥ #755)**, whose Unity Doorstop v4 defaults to `winhttp.dll` (while `version.dll` is commonly occupied by other community mods).
+   - `UnityPlayer.dll` statically imports **14 functions from `HID.DLL`** (`HidP_GetData`, `HidP_MaxDataListLength`, `HidD_GetSerialNumberString`, `HidD_GetManufacturerString`, `HidD_GetProductString`, `HidD_FreePreparsedData`, `HidD_GetPreparsedData`, `HidD_GetHidGuid`, `HidP_SetUsages`, `HidP_SetUsageValue`, `HidP_GetButtonCaps`, `HidP_GetValueCaps`, `HidD_GetAttributes`, `HidP_GetCaps`).
+   - System `hid.dll` has only **44 standard named exports + 2 Windows 11 API v2 exports (`HidP_GetButtonArray`, `HidP_SetButtonArray`)**, **0 ordinal-only exports**, is excluded from Windows `KnownDLLs`, never collides with BepInEx / Doorstop / ReShade / DXVK / D3DMetal, and is not imported by `UnityCrashHandler64.exe`.
+2. **`il2cpp_init` Timing & CoreCLR / Dobby Synchronization**:
+   - Disassembly of `UnityPlayer.dll` (`0x18077c580`, `0x180775b2f..0x180775b3d`) confirms the engine resolves and invokes `GameAssembly.dll!il2cpp_init` (`0x1803822c0` → `Runtime::Init` `0x180310ff0..0x180312130`).
+   - Both `g_corlib` (`0x1833516a0`) and `s_MainThread` (`0x183351610`) become non-null before `Runtime::Init` returns, while Doorstop intercepts `il2cpp_init` to boot `.NET CoreCLR`, run Cpp2IL / Il2CppInterop generation (which can exceed 60s on first launch for a 56.8 MB DLL + 9.78 MB v39 metadata), and launch `IL2CPPChainloader`.
+   - When `doorstop_config.ini` (enabled) or `coreclr.dll` is detected, `InFalsusPerfPatch` automatically extends the startup timeout (`180s` default) and uses a pure Win32 `EnumWindows` check (zero Unity icalls) to wait for `L"UnityWndClass"` (`UnityPlayer.dll` offset `0x1da05a8`) plus `bepinex_post_window_grace_ms` (`1500ms` default) before invoking MinHook — avoiding `SuspendThread` contention with CoreCLR startup and chaining cleanly over any method already patched by HarmonyX/Dobby.
