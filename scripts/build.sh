@@ -115,7 +115,7 @@ Confirm you see:
   [OK] Reflected enum CursorMode.Locked = ...
   [OK] Reflected GameScene audio clock tracker: ... -> Layer 6 active
   [OK] Reflected enum InputEventType.MousePosition = ...
-  [READY] Installed and activated 20 optimization hooks.
+  [READY] Installed and activated 29 optimization hooks.
 
 Note: This patch strictly preserves 100% vanilla gameplay judgment — raw gameplay
 mouse packets, timestamps, and Flick direction reversals are never altered or coalesced.

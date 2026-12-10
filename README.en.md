@@ -22,11 +22,11 @@
 
 ---
 
-## Technical Post-Mortem: Six Performance Defects Verified in `GameAssembly.dll`
+## Technical Post-Mortem: Eight Performance & Resource Defects Verified in `GameAssembly.dll`
 
 > Full binary fingerprints (Steam BuildID `26151514` / SHA-256), annotated x86-64 disassembly excerpts, whole-binary xref counts, and suggested 1–5 line upstream fixes are documented in [docs/TECHNICAL_ANALYSIS.en.md](docs/TECHNICAL_ANALYSIS.en.md).
 
-Static disassembly and runtime telemetry of `Game.Input.dll`, `Game.dll`, and `Game.Audio.dll` inside `GameAssembly.dll` (`v1.0.7b`, Unity `6000.3.9f1` / IL2CPP, SHA-256 `0314adae...`) identify six root causes:
+Static disassembly and runtime telemetry of `Game.Input.dll`, `Game.dll`, and `Game.Audio.dll` inside `GameAssembly.dll` (`v1.0.7b`, Unity `6000.3.9f1` / IL2CPP, SHA-256 `0314adae...`) identify eight binary root causes (plus cross-platform FMOD `256×3` & BongoCat overlay interaction documented in the technical report):
 
 1. **Defect #1 — Inverted Boolean Cursor Check + Empty-Queue Replay** (`InputManager.Update()`, `RVA 0x4d8f50 .. 0x4d9019`): compares `CursorMode == 0` vs `CursorMode == 2` side-by-side and reveals a copy-paste inversion:
    ```asm
@@ -44,6 +44,8 @@ Static disassembly and runtime telemetry of `Game.Input.dll`, `Game.dll`, and `G
    - Each song spawns an unnamed background `Thread` looping `while (this.isRunning)` with `ManualResetEventSlim.Wait(TimeSpan.FromMilliseconds(1.0))` (`.rdata` constant `double 1.0` at `RVA 0x2609110`).
    - A complete stop/dispose method (`0x43d590`) exists, but whole-binary xref scanning confirms it has **only 1 caller** (`0x70960f`, mid-scene replacement). `GameScene::OnDestroy()` disposes 7 other audio fields (`+0x170`..`+0x1c0`) and **omits `+0x1e8`**.
    - Because the running `ThreadStart` delegate pins `this` as a GC root, neither the thread nor its FMOD handle is ever reclaimed. After ~140 plays/retries (~2h 47m), ~140 permanent zombie threads hammer the OS scheduler (`Load Avg: 112.92`, `38%` kernel CPU, `0.54%` idle on a 14-core M4 Pro; memory grew from 2.4 GB to 3.8 GB).
+7. **Defect #7 (v1.3.0) — Native `RenderTexture` Leak in `C2DVideoPlayer`, `GenericMeshVideoPlayer` & `JudgementLineMeshEffect`** (`0x6ac40a`, `0x6ad72b`, `0x475902/37/6f`): all three call `RenderTexture.Release()` and null their fields **without ever calling `UnityEngine.Object.Destroy(rt)`**, while `Resources.UnloadUnusedAssets()` is completely stripped by IL2CPP (0 methods), accumulating leaked native `RenderTexture` objects across long sessions (10–20 h OOM).
+8. **Defect #8 (v1.3.0) — 2K (`2560×1440`) CPU-Decoded VP8 Boss BGAs with Uncapped `RenderTexture`s & 0 `skipOnDrop` Callers**: all 11 Boss intro bundles (145.6–169.9 MB each, 1.72 GB total) are `2560×1440 V_VP8` videos software-decoded via `libvpx` with fixed native-resolution RTs even on 1080p/720p displays and zero calls to `VideoPlayer.set_skipOnDrop` across the entire binary. Full disassembly and equivalent C#/C++ code are in [docs/TECHNICAL_ANALYSIS.en.md](docs/TECHNICAL_ANALYSIS.en.md).
 
 ---
 
@@ -162,7 +164,7 @@ In Falsus Performance Patch starting (hid.dll proxy)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
+[READY] Installed and activated 29 optimization hooks. Init thread exiting (0 background threads).
 ```
 
 *(When coexisting with BepInEx 6, the log also records `[INFO] BepInEx / CoreCLR environment active: ...` and `[INFO] BepInEx compat: UnityWndClass detected; ...`, confirming automatic startup synchronization.)*

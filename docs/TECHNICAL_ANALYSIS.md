@@ -2,7 +2,7 @@
 
 **语言 / Language**: 简体中文 | [English](TECHNICAL_ANALYSIS.en.md) | [通俗科普版（人话吐槽版）](PLAIN_EXPLAINER.md) | [返回 README](../README.md)
 
-> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）九大性能与资源缺陷的**完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具原版复现步骤与实机运行日志**。
+> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）八大二进制性能与资源缺陷（以及跨平台 FMOD / 置顶悬浮窗联动机制）的**完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具原版复现步骤与实机运行日志**。
 >
 > 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)，供任何人直接对照自己的正版 Steam 文件独立复核。
 
@@ -34,7 +34,7 @@
 
 ---
 
-## 二、六大缺陷反汇编实证
+## 二、八大二进制缺陷与跨平台机制反汇编实证
 
 ### 缺陷 1：`InputManager.Update()` 末尾反转布尔条件 + 空队列每帧回放
 
@@ -639,7 +639,7 @@ Summary: 8/8 checks verified against binary.
 | --- | --- | --- |
 | 打歌态 `RingBuffer<InputEvent>` 队列 | **100% 原始直通（永不合包/丢包）** | `Layer 4` 仅在 `CursorLockMode != Locked` 时运行 |
 | `InputEvent.StopwatchTime` / `DeltaVector2Value` | **零修改** | 所有原始时间戳与增量原样送达 `Gameplay.OnMouseMove` |
-| `FlickWindow` 反向清空与 `EvaluateChart()` | **零修改、零 Hook** | 20 个 Hook 中不含任何谱面、判定、分数或存档方法 |
+| `FlickWindow` 反向清空与 `EvaluateChart()` | **零修改、零 Hook** | 全部 29 个 Hook 中不含任何谱面、判定、分数或存档方法 |
 | `Physics.SyncTransforms` / `RaycastNonAlloc` 跳过 | 仅限 `CursorMode.Locked` 打歌态 | `Gameplay.OnMouseMove`（`0x5f6180`）不读取射线结果；菜单态完整保留射线检测 |
 | `Transform` / `Material` 视觉批处理 | 帧内去重 + `get_position` 写后读自动局部同步 + 渲染前完整 Flush | 视觉表现与原版每帧最终画面一致，且不参与判定计算 |
 | `AudioClockTracker` 线程回收 | 仅在 `GameScene::OnDestroy()` **后置执行** | 此时旧场景已卸载，绝不触碰活跃曲目；若官方未来修复，因 `isRunning` 已为 `false` 将自动无操作 |

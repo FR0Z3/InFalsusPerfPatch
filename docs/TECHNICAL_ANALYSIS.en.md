@@ -2,7 +2,7 @@
 
 **Language / 语言**: [简体中文](TECHNICAL_ANALYSIS.md) | English | [Plain-Language Explainer (ZH)](PLAIN_EXPLAINER.md) | [Back to README](../README.en.md)
 
-> This document provides **complete x86-64 disassembly evidence, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the six performance defects found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
+> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the eight binary performance/resource defects (plus cross-platform FMOD & overlay mechanics) found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
 >
 > No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py)) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
 
@@ -34,7 +34,7 @@ Every instruction quoted below can be checked directly in IDA Pro, Ghidra, Binar
 
 ---
 
-## 2. Disassembly Evidence for All Six Defects
+## 2. Disassembly Evidence for All Eight Binary Defects (+ CrossOver Audio / Overlay Mechanics)
 
 ### Defect #1: Inverted Boolean Check in `InputManager.Update()` + Empty-Queue Event Replay
 
@@ -513,7 +513,7 @@ Every RVA dynamically resolved via public IL2CPP reflection matches the static d
 | --- | --- | --- |
 | Gameplay `RingBuffer<InputEvent>` | **100% raw pass-through** | Layer 4 only runs when `CursorLockMode != Locked` |
 | `StopwatchTime` & `DeltaVector2Value` | **Untouched** | Delivered bit-for-bit identically to `Gameplay.OnMouseMove` |
-| `FlickWindow` & `EvaluateChart()` | **Zero hooks, zero edits** | None of the 20 hooks touch charting, timing, scoring, or save data |
+| `FlickWindow` & `EvaluateChart()` | **Zero hooks, zero edits** | None of the 29 hooks touch charting, timing, scoring, or save data |
 | `Physics` / `Raycast` skips | Restricted to `CursorMode.Locked` | `Gameplay.OnMouseMove` ignores raycast hits; menus keep full raycasting |
 | Visual `Transform` / `Material` batching | Per-frame dedup + on-demand `get_position` sync + pre-render flush | Final rendered frame matches vanilla with zero judgment impact |
 | `AudioClockTracker` cleanup | **Post-hook** on `GameScene::OnDestroy()` only | Runs only after scene teardown; becomes a silent no-op if fixed upstream |

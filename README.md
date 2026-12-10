@@ -25,11 +25,11 @@
 
 ---
 
-## 技术复盘：`GameAssembly.dll` 六大性能缺陷实证
+## 技术复盘：`GameAssembly.dll` 八大性能与资源缺陷实证
 
 > 完整二进制指纹（Steam BuildID `26151514` / SHA-256）、逐行原始 x86-64 反汇编、全文件 Xref 交叉引用统计与官方修复建议详见 [docs/TECHNICAL_ANALYSIS.md](docs/TECHNICAL_ANALYSIS.md)；如果想看面向普通玩家的通俗解释，请看 [docs/PLAIN_EXPLAINER.md](docs/PLAIN_EXPLAINER.md)。
 
-通过对 `GameAssembly.dll`（`v1.0.7b`，Unity `6000.3.9f1` / IL2CPP，SHA-256 `0314adae...`）中 `Game.Input.dll`、`Game.dll` 与 `Game.Audio.dll` 的静态反汇编与运行时遥测分析，以下六个缺陷直接构成了游戏的主要 CPU 与帧率瓶颈：
+通过对 `GameAssembly.dll`（`v1.0.7b`，Unity `6000.3.9f1` / IL2CPP，SHA-256 `0314adae...`）中 `Game.Input.dll`、`Game.dll` 与 `Game.Audio.dll` 的静态反汇编与运行时遥测分析，以下八大二进制缺陷直接构成了游戏的主要 CPU、显存/内存与帧率瓶颈（另附 CrossOver/FMOD 音画同步与 BongoCat 置顶悬浮窗联动分析见技术报告）：
 
 ### 缺陷一：反转布尔条件 —— 打歌时每一帧重复调用系统光标 API
 位于 `ifapp.Game.Input.InputManager.Update()` 末尾（`RVA 0x4d8f50 .. 0x4d9019`）。对照正常逻辑 `CursorMode == 0` 与打歌态 `CursorMode == 2` 的原始汇编可见明显的复制粘贴反转：
@@ -192,7 +192,7 @@ In Falsus Performance Patch starting (hid.dll proxy)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
+[READY] Installed and activated 29 optimization hooks. Init thread exiting (0 background threads).
 ```
 
 *(若与 BepInEx 6 共存，启动日志中还会看到 `[INFO] BepInEx / CoreCLR environment active: ...` 与 `[INFO] BepInEx compat: UnityWndClass detected; ...`，表示已自动启用 BepInEx 协同启动等待。)*
