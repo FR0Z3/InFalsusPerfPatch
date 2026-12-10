@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0
+- **Layer 10 (Boss VFX Material Keyword Thrash Fix — Default ON, 100% Lossless)**:
+  - Fixed a separate Boss VFX bug independent of Boss CG videos: all 12 Boss `SpecialScene_*.Update()` controllers unconditionally call `Material.DisableKeyword(in LocalKeyword)` 3–11 times per frame (79 call sites) and immediately re-call `EnableKeyword` (78 call sites) 5 instructions later — up to 22 redundant native keyword mutations/frame (`ON → OFF → ON`) even during steady-state effects.
+  - Added a `GameScene.Update()`-scoped lossless keyword diff guard (`MaterialKeywordGuard`) that collapses steady-state thrashing to 0 native calls while guaranteeing read-your-writes consistency (`IsKeywordEnabled`), shader-change invalidation (`set_shader`), and teardown cleanup (`GameScene.OnDestroy`).
+- **Layer 11 (Optional Boss VFX URP RenderGraph Scaling — Default OFF)**:
+  - Hooked `UniversalRenderer.CreateRenderGraphTexture` with strict allowlist prefix matching to optionally scale `_SpecialScene_*_TempRT` / `_BlurHighQualityTemp` (`BossVfxRtScalePercent`, default `100`) and `_JudgementLine_*` / `_BackgroundDiamond_*` blur RTs (`JudgementVfxRtScalePercent`, default `100`) for integrated GPUs and macOS CrossOver.
+- Upgraded versioned C-ABI to `v3` (128 bytes, backwards-compatible with `v1` and `v2`) and extended `scripts/verify_bugs.py` to `10/10` checks (including Defect #9 & #10).
+
 ## 1.3.0
 - **Layers 2 / 3 / 5 Hardening (BongoCat & High-Polling-Rate Mouse)**:
   - Expanded `Cursor.set_visible` / `Cursor.set_lockState` deduplication process-wide (covering `StoryScene` and coroutines outside `InputManager`) with focus-transition pass-through (`Application.isFocused`) so OS cursor state never desyncs with overlays like BongoCat.

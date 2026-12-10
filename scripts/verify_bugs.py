@@ -3,7 +3,7 @@
 In Falsus (v1.0.7b / Steam BuildID 26151514) Read-Only Static Bug Verifier
 =========================================================================
 
-Independently verifies all 8 performance defects directly against a local copy
+Independently verifies all 10 performance defects directly against a local copy
 of `GameAssembly.dll` using only Python 3's standard library.
 
 - Strictly read-only: never modifies game files, never executes game code.
@@ -69,6 +69,13 @@ RVA = {
     "VideoPlayer::set_targetTexture": 0x25C4640,
     "VideoPlayer::set_skipOnDrop": 0x25C3EC0,
     "FMOD.System::setDSPBufferSize": 0x43BD30,
+    "Material::DisableKeyword(LocalKeyword)": 0x21A7930,
+    "Material::EnableKeyword(LocalKeyword)": 0x21A7D00,
+    "Shader::WarmupAllShaders": 0x21BDCD0,
+    "ShaderVariantCollection::WarmUp": 0x22133D0,
+    "ShaderVariantCollection::WarmUp_Injected": 0x221343A,
+    "Hub::AddRenderGraph": 0x468E50,
+    "UniversalRenderer::CreateRenderGraphTexture(desc)": 0x20708B0,
 }
 
 
@@ -208,6 +215,13 @@ def verify_all(pe: PE64Image) -> Dict:
             RVA["Material::set_color"],
             RVA["VideoPlayer::set_skipOnDrop"],
             RVA["RenderTexture::Release"],
+            RVA["Material::DisableKeyword(LocalKeyword)"],
+            RVA["Material::EnableKeyword(LocalKeyword)"],
+            RVA["Shader::WarmupAllShaders"],
+            RVA["ShaderVariantCollection::WarmUp"],
+            RVA["ShaderVariantCollection::WarmUp_Injected"],
+            RVA["Hub::AddRenderGraph"],
+            RVA["UniversalRenderer::CreateRenderGraphTexture(desc)"],
         ]
     )
 
@@ -507,6 +521,81 @@ def verify_all(pe: PE64Image) -> Dict:
         }
     )
 
+    # --- Bug #9 (v1.4.0): All 12 Boss SpecialScene_*.Update() thrash Material.DisableKeyword -> EnableKeyword every frame ---
+    special_scene_updates = [
+        (0x5FE40C, 0x5FEC9A),
+        (0x6050EF, 0x605A43),
+        (0x6105DF, 0x6113D1),
+        (0x61888F, 0x619494),
+        (0x6217BF, 0x6225AD),
+        (0x64A60F, 0x64B183),
+        (0x64D1CC, 0x64DA24),
+        (0x65281F, 0x653342),
+        (0x657A4F, 0x658592),
+        (0x65E4EF, 0x65F468),
+        (0x6677BF, 0x668384),
+        (0x67AE0C, 0x67B6E6),
+    ]
+    dis_kw_callers = xrefs[RVA["Material::DisableKeyword(LocalKeyword)"]]
+    en_kw_callers = xrefs[RVA["Material::EnableKeyword(LocalKeyword)"]]
+    ss_dis_counts = []
+    ss_en_counts = []
+    for lo, hi in special_scene_updates:
+        ss_dis_counts.append(sum(1 for x in dis_kw_callers if lo <= x < hi))
+        ss_en_counts.append(sum(1 for x in en_kw_callers if lo <= x < hi))
+    bug9_ok = (
+        len(dis_kw_callers) == 79
+        and len(en_kw_callers) == 78
+        and sum(ss_dis_counts) == 79
+        and sum(ss_en_counts) == 78
+        and max(ss_dis_counts) == 11
+        and max(ss_en_counts) == 11
+    )
+    report["checks"].append(
+        {
+            "id": "bug9_boss_specialscene_keyword_thrash",
+            "title": "Bug #9 (v1.4.0): All 12 Boss SpecialScene_*.Update() thrash Material.DisableKeyword -> EnableKeyword every frame",
+            "passed": bug9_ok,
+            "evidence": {
+                "Material_DisableLocalKeyword_global_callers": len(dis_kw_callers),
+                "Material_EnableLocalKeyword_global_callers": len(en_kw_callers),
+                "per_boss_scene_disable_counts": ss_dis_counts,
+                "per_boss_scene_enable_counts": ss_en_counts,
+                "max_keyword_transitions_per_frame": max(ss_dis_counts) + max(ss_en_counts),
+            },
+        }
+    )
+
+    # --- Bug #10 (v1.4.0): Zero Shader warmup callers + 15 Hub::AddRenderGraph & 30 Game/Rendering CreateRenderGraphTexture sites ---
+    warmup_all_callers = xrefs[RVA["Shader::WarmupAllShaders"]]
+    svc_warmup_callers = (
+        xrefs[RVA["ShaderVariantCollection::WarmUp"]]
+        + xrefs[RVA["ShaderVariantCollection::WarmUp_Injected"]]
+    )
+    add_rg_callers = xrefs[RVA["Hub::AddRenderGraph"]]
+    create_rg_game_callers = [
+        x for x in xrefs[RVA["UniversalRenderer::CreateRenderGraphTexture(desc)"]] if 0x460000 <= x < 0x750000
+    ]
+    bug10_ok = (
+        len(warmup_all_callers) == 0
+        and len(svc_warmup_callers) == 0
+        and len(add_rg_callers) == 15
+        and len(create_rg_game_callers) == 30
+    )
+    report["checks"].append(
+        {
+            "id": "bug10_zero_shader_warmup_and_boss_rendergraph",
+            "title": "Bug #10 (v1.4.0): Zero Shader warmup callers + 15 custom RenderGraph passes / 30 Game/Rendering RG textures",
+            "passed": bug10_ok,
+            "evidence": {
+                "Shader_WarmupAllShaders_callers": len(warmup_all_callers),
+                "ShaderVariantCollection_WarmUp_callers": len(svc_warmup_callers),
+                "Hub_AddRenderGraph_callers": len(add_rg_callers),
+                "CreateRenderGraphTexture_game_and_rendering_callers": len(create_rg_game_callers),
+            },
+        }
+    )
+
     report["all_passed"] = all(c["passed"] for c in report["checks"])
     return report
 
@@ -538,7 +627,7 @@ def print_human(report: Dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only static verifier for the 8 documented bugs in In Falsus (GameAssembly.dll)."
+        description="Read-only static verifier for the 10 documented bugs in In Falsus (GameAssembly.dll)."
     )
     parser.add_argument("game_assembly_dll", help="Path to GameAssembly.dll")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")

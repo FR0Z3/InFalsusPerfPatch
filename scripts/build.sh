@@ -77,6 +77,11 @@ vanilla gameplay judgment, while staying 100% conflict-free with BepInEx 6
      - Optional default-OFF tuning: video_rt_max_height (e.g. 720/540) and
        reduce_post_process_blur (uses built-in downsampled blur path).
   4. Wine / CrossOver FMOD DSP diagnostics & optional buffer tuning (Layer 9).
+  5. Boss Challenge in-game VFX (Layers 10-11):
+     - Default-ON lossless hardening: eliminates per-frame Material LocalKeyword
+       OFF->ON thrashing across all 12 Boss SpecialScene_*.Update() controllers.
+     - Optional default-OFF tuning: boss_vfx_rt_scale & judgement_vfx_rt_scale
+       to downscale heavy URP RenderGraph post-effect RTs on low-spec/CrossOver.
 
 --- Windows Installation ---
 1. Open Steam -> Right-click "In Falsus" -> Manage -> Browse local files.
@@ -115,7 +120,7 @@ Confirm you see:
   [OK] Reflected enum CursorMode.Locked = ...
   [OK] Reflected GameScene audio clock tracker: ... -> Layer 6 active
   [OK] Reflected enum InputEventType.MousePosition = ...
-  [READY] Installed and activated 29 optimization hooks.
+  [READY] Installed and activated 36 optimization hooks.
 
 Note: This patch strictly preserves 100% vanilla gameplay judgment — raw gameplay
 mouse packets, timestamps, and Flick direction reversals are never altered or coalesced.

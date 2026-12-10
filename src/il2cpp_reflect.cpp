@@ -309,6 +309,51 @@ void* Il2CppReflect::ResolveMethodByFirstParamType(const Il2CppImage* image,
     return nullptr;
 }
 
+void* Il2CppReflect::ResolveMethodByParamTypeSubstring(const Il2CppImage* image,
+                                                       const char* ns,
+                                                       const char* className,
+                                                       const char* methodName,
+                                                       int paramCount,
+                                                       uint32_t paramIndex,
+                                                       const char* typeNameSubstring) const {
+    if (!class_get_methods_ || !method_get_name_ || !method_get_param_count_ ||
+        !method_get_param_ || !type_get_name_ || !typeNameSubstring) {
+        return nullptr;
+    }
+
+    Il2CppClass* klass = FindClass(image, ns, className);
+    if (!klass) {
+        PerfFixLog("[WARN] Class not found: %s.%s", ns ? ns : "", className);
+        return nullptr;
+    }
+
+    void* iter = nullptr;
+    while (const MethodInfo* mi = class_get_methods_(klass, &iter)) {
+        const char* mn = method_get_name_(mi);
+        if (!mn || std::strcmp(mn, methodName) != 0) continue;
+        if (static_cast<int>(method_get_param_count_(mi)) != paramCount) continue;
+        if (paramIndex >= static_cast<uint32_t>(paramCount)) continue;
+
+        const Il2CppType* tp = method_get_param_(mi, paramIndex);
+        if (!tp) continue;
+        char* tname = type_get_name_(tp);
+        bool match = (tname && std::strstr(tname, typeNameSubstring) != nullptr);
+        if (tname && il2cpp_free_) {
+            il2cpp_free_(tname);
+        }
+        if (match) {
+            char label[256]{};
+            std::snprintf(label, sizeof(label), "%s.%s::%s(param[%u]~%s, params=%d)",
+                          ns ? ns : "", className, methodName, paramIndex, typeNameSubstring, paramCount);
+            return GetValidatedMethodPointer(mi, label);
+        }
+    }
+
+    PerfFixLog("[WARN] Overload not found: %s.%s::%s(param[%u]~%s, params=%d)",
+               ns ? ns : "", className, methodName, paramIndex, typeNameSubstring, paramCount);
+    return nullptr;
+}
+
 FieldInfo* Il2CppReflect::FindField(Il2CppClass* klass, const char* fieldName) const {
     if (!klass || !fieldName || !class_get_field_from_name_) return nullptr;
     return class_get_field_from_name_(klass, fieldName);

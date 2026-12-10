@@ -4,7 +4,7 @@ Fixes major official performance & stability bugs in **In Falsus** (Unity `6000.
 
 1. **High-polling-rate mouse & BongoCat overlay FPS drops (Layers 1–5)** — stops per-packet full-scene `Physics.SyncTransforms` + 3× `ScreenPointToRay` + `RaycastNonAlloc`, deduplicates `Cursor.set_visible` / `set_lockState` globally with focus-transition safety, caches `Display.main` / `Display` / `Screen` / `Application.platform` queries, coalesces redundant menu mouse moves, and batches per-packet gameplay cursor `Transform` / `Material` / `Component.transform` calls.
 2. **Multi-hour FPS degradation / OOM & CrossOver latency drift (Layers 6 & 8)** — fixes `GameScene::OnDestroy()` leaking 1000 Hz audio clock threads & FMOD handles per song/retry, and destroys leaked native `RenderTexture` objects that `C2DVideoPlayer.OnDestroy()`, `GenericMeshVideoPlayer.OnDestroy()`, and `JudgementLineMeshEffect.OnDisable()` only `Release()`d.
-3. **Boss Challenge / 2560×1440 VP8 CG video lag (Layer 7)** — enforces `VideoPlayer.skipOnDrop = true` and caps oversized 2K video `RenderTexture`s to screen resolution (lossless, never skips videos), plus optional low-spec `VideoRtMaxHeight` and downsampled blur toggles.
+3. **Boss Challenge CG videos (Layer 7) & Boss VFX shaders/RenderGraph (Layers 10–11)** — enforces `VideoPlayer.skipOnDrop = true` and caps oversized 2K VP8 video `RenderTexture`s (lossless, never skips videos), eliminates per-frame `Material.DisableKeyword → EnableKeyword` thrashing across all 12 Boss `SpecialScene_*` controllers (up to 22 redundant native calls/frame → 0, lossless), and provides optional default-off `VideoRtMaxHeight`, `ReducePostProcessBlur`, `BossVfxRtScalePercent`, and `JudgementVfxRtScalePercent` tuning for integrated GPUs & CrossOver.
 4. **Wine / CrossOver FMOD diagnostics (Layer 9)** — logs Wine version and FMOD DSP buffer configuration with optional default-off buffer tuning.
 
 ---
@@ -15,7 +15,7 @@ Fixes major official performance & stability bugs in **In Falsus** (Unity `6000.
 
 1. **高回报率鼠标 / BongoCat 叠加窗体掉帧（Layer 1–5）**：跳过打歌时无用的全场景 PhysX 同步与射线检测、全局去重 `Cursor.set_visible/lockState`（含焦点切换防脱同步）、缓存 `Display.main` / 分辨率 / 平台查询、仅在菜单合并鼠标移动、并在打歌期间帧内批处理光标 `Transform` / `Material` / `Component.transform`。
 2. **长时游玩内存暴涨与 Mac CrossOver 逐局延迟漂移（Layer 6 & 8）**：补全 `GameScene::OnDestroy()` 遗漏的 1000 Hz 音频时钟线程与 FMOD 句柄释放，并回收 `C2DVideoPlayer` / `GenericMeshVideoPlayer` / `JudgementLineMeshEffect` 只 `Release()` 未 `Object.Destroy()` 的原生 `RenderTexture` 泄漏。
-3. **魔王曲 2K (2560×1440) VP8 过场 CG 与特效卡顿（Layer 7）**：默认保护 `VideoPlayer.skipOnDrop = true` 并将超分辨率视频 `RenderTexture` 无损封顶至屏幕分辨率（绝不跳过视频）；另提供默认关闭的 `VideoRtMaxHeight` 与降采样模糊选项供低配/CrossOver 按需开启。
+3. **魔王曲 2K VP8 过场 CG（Layer 7）与局内魔王曲特效（Layer 10–11）**：默认保护 `VideoPlayer.skipOnDrop = true` 并将 2K 视频 `RenderTexture` 无损封顶至屏幕分辨率（绝不跳过视频）；新增 **Layer 10** 无损消除全部 12 首魔王曲 `SpecialScene_*` 每帧最多 22 次的 `Material.DisableKeyword → EnableKeyword` 材质关键字颠簸；另提供默认关闭的 `VideoRtMaxHeight`、降采样模糊及 **Layer 11** `BossVfxRtScalePercent` / `JudgementVfxRtScalePercent` 后处理分辨率缩放供低配/CrossOver 按需开启。
 4. **Wine / CrossOver 音频缓冲诊断（Layer 9）**：记录 Wine 版本与 FMOD DSP 缓冲配置，支持可选（默认关闭）缓冲覆盖。
 
 ---
@@ -50,6 +50,9 @@ Settings live in `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg` (editable
 | `VideoAndVfx` | `VideoRtCapToScreen` | `true` | Layer 7A (lossless): cap 2560×1440 video RenderTextures to screen resolution |
 | `VideoAndVfx` | `VideoRtMaxHeight` | `0` | Layer 7B (optional): lower video RT height cap (`0` = off, e.g. `720` or `540`) |
 | `VideoAndVfx` | `ReducePostProcessBlur` | `false` | Layer 7B (optional): force downsampled blur path instead of full-res HQ blur |
+| `VideoAndVfx` | `FixBossVfxKeywordThrash` | `true` | Layer 10 (lossless): eliminate per-frame Boss `SpecialScene_*` `Material` `LocalKeyword` `OFF→ON` thrashing |
+| `VideoAndVfx` | `BossVfxRtScalePercent` | `100` | Layer 11 (optional): scale `_SpecialScene_*_TempRT` & HQ Blur RTs (`100` = vanilla; e.g. `75` or `50`) |
+| `VideoAndVfx` | `JudgementVfxRtScalePercent` | `100` | Layer 11 (optional): scale `_JudgementLine_*` & `_BackgroundDiamond_*` blur RTs (`100` = vanilla) |
 | `Memory` | `FixRenderTextureLeak` | `true` | Layer 8 (lossless): `Object.Destroy()` leaked RenderTextures on teardown |
 | `Audio` | `FmodDspBufferLength` | `0` | Layer 9 (optional): override FMOD DSP buffer length (`0` = vanilla `256`) |
 | `Audio` | `FmodDspNumBuffers` | `0` | Layer 9 (optional): override FMOD DSP buffer count (`0` = vanilla `3`) |

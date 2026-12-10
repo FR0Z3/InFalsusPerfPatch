@@ -25,11 +25,11 @@
 
 ---
 
-## 技术复盘：`GameAssembly.dll` 八大性能与资源缺陷实证
+## 技术复盘：`GameAssembly.dll` 十大性能与资源缺陷实证
 
 > 完整二进制指纹（Steam BuildID `26151514` / SHA-256）、逐行原始 x86-64 反汇编、全文件 Xref 交叉引用统计与官方修复建议详见 [docs/TECHNICAL_ANALYSIS.md](docs/TECHNICAL_ANALYSIS.md)；如果想看面向普通玩家的通俗解释，请看 [docs/PLAIN_EXPLAINER.md](docs/PLAIN_EXPLAINER.md)。
 
-通过对 `GameAssembly.dll`（`v1.0.7b`，Unity `6000.3.9f1` / IL2CPP，SHA-256 `0314adae...`）中 `Game.Input.dll`、`Game.dll` 与 `Game.Audio.dll` 的静态反汇编与运行时遥测分析，以下八大二进制缺陷直接构成了游戏的主要 CPU、显存/内存与帧率瓶颈（另附 CrossOver/FMOD 音画同步与 BongoCat 置顶悬浮窗联动分析见技术报告）：
+通过对 `GameAssembly.dll`（`v1.0.7b`，Unity `6000.3.9f1` / IL2CPP，SHA-256 `0314adae...`）中 `Game.Input.dll`、`Game.dll`、`Game.Audio.dll` 与 `Game.Common.Rendering.dll` 的静态反汇编与运行时遥测分析，以下十大二进制缺陷直接构成了游戏的主要 CPU、显存/内存与帧率瓶颈（另附 CrossOver/FMOD 音画同步与 BongoCat 置顶悬浮窗联动分析见技术报告）：
 
 ### 缺陷一：反转布尔条件 —— 打歌时每一帧重复调用系统光标 API
 位于 `ifapp.Game.Input.InputManager.Update()` 末尾（`RVA 0x4d8f50 .. 0x4d9019`）。对照正常逻辑 `CursorMode == 0` 与打歌态 `CursorMode == 2` 的原始汇编可见明显的复制粘贴反转：
@@ -70,8 +70,14 @@
 ### 缺陷七（v1.3.0 新增）：`C2DVideoPlayer` / `GenericMeshVideoPlayer` / `JudgementLineMeshEffect` 原生 `RenderTexture` 泄漏
 位于 `C2DVideoPlayer::OnDestroy`（`0x6ac40a`）、`GenericMeshVideoPlayer::OnDestroy`（`0x6ad72b`）及 `JudgementLineMeshEffect::OnDisable`（`0x475902` / `0x475937` / `0x47596f`）：三者均仅调用 `RenderTexture.Release()` 并置空引用，**从未调用 `UnityEngine.Object.Destroy(rt)`**，而全游戏 `Resources.UnloadUnusedAssets()` 调用数为 `0`（被 IL2CPP 裁剪），导致原生 `RenderTexture` 对象在长时游玩中持续累积。
 
-### 缺陷八（v1.3.0 新增）：魔王曲 2K（2560×1440）VP8 纯 CPU 软解视频与固定原生分辨率 `RenderTexture`
-11 个魔王曲过场 Bundle（`145.6–169.9 MB`/个，总计 `1.72 GB`）均为 `2560×1440 V_VP8`，Unity Windows/Wine 走 `libvpx` 纯 CPU 软解（无 GPU 硬件加速），且无视 1080p/720p 显示器固定分配 2560×1440 `RenderTexture`、全程未保护 `VideoPlayer.skipOnDrop = true`。完整反汇编与等价 C# 代码见 [docs/TECHNICAL_ANALYSIS.md](docs/TECHNICAL_ANALYSIS.md#缺陷-7v130-新增c2dvideoplayer--genericmeshvideoplayer--judgementlinemesheffect-只调用-rendertexturerelease-遗漏-objectdestroy)。
+### 缺陷八（v1.3.0 新增，魔王曲 CG 视频卡）：魔王曲 2K（2560×1440）VP8 纯 CPU 软解视频与固定原生分辨率 `RenderTexture`
+11 个魔王曲过场 Bundle（`145.6–169.9 MB`/个，总计 `1.72 GB`）均为 `2560×1440 V_VP8`，Unity Windows/Wine 走 `libvpx` 纯 CPU 软解（无 GPU 硬件加速），且无视 1080p/720p 显示器固定分配 2560×1440 `RenderTexture`、全程未保护 `VideoPlayer.skipOnDrop = true`。
+
+### 缺陷九（v1.4.0 新增，魔王曲局内特效卡）：全部 12 首魔王曲每帧对同一材质先 `DisableKeyword` 再 `EnableKeyword`
+全部 12 套魔王曲演出控制器 `SpecialScene_*::Update()`（`0x5fe40c..0x67b6e6`）每帧无条件调用 `Material.DisableKeyword(in LocalKeyword)` **3–11 次**（全二进制共 **79 处**），5 条指令后只要权重 `> 0` 又立刻调用 `EnableKeyword`（共 **78 处**）——即使特效稳态不变，单帧最高仍执行 **22 次** `ON → OFF → ON` 关键字翻转，反复击穿 Unity 原生 `Material` 关键字缓存与 PSO 查找。
+
+### 缺陷十（v1.4.0 新增，魔王曲局内特效卡）：全游戏 0 次 Shader 预热 + 多套全分辨率 URP RenderGraph 后处理叠加
+全二进制 `Shader.WarmupAllShaders()` 与 `ShaderVariantCollection.WarmUp()` 调用数均为 **`0`**（首次命中新 3–11 关键字组合时触发渲染线程同步编译卡顿）；同时高潮段通过 `Hub::AddRenderGraph`（15 处注册点）与 `UniversalRenderer.CreateRenderGraphTexture`（30 处）叠加全分辨率 `_SpecialScene_*_TempRT` 双全屏 Blit、`BlurRenderPass`（6 RT）、`JudgementLineMeshEffect`（8 Pass / 4 RT）与 `BackgroundDiamond`（5 Pass / 4 RT）。完整反汇编与等价代码见 [docs/TECHNICAL_ANALYSIS.md](docs/TECHNICAL_ANALYSIS.md)。
 
 ---
 
@@ -86,7 +92,7 @@
    ```bash
    python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
    ```
-   将自动校验 SHA-256、PE 节区、`0x4d9000` 反转指令字节（`84 db 74 05`）、全局 `0xE8` 交叉引用、`GameScene::OnDestroy()` 缺失 `+0x1e8`、`RenderTexture` 销毁遗漏与未封顶视频 RT / FMOD `256×3` 配置，在 `v1.0.7b` 上输出 `Summary: 8/8 checks verified against binary.`。
+   将自动校验 SHA-256、PE 节区、`0x4d9000` 反转指令字节（`84 db 74 05`）、全局 `0xE8` 交叉引用、`GameScene::OnDestroy()` 缺失 `+0x1e8`、`RenderTexture` 销毁遗漏、未封顶视频 RT / FMOD `256×3` 配置、12 首魔王曲材质关键字颠簸（79/78 处）与 0 次 Shader 预热，在 `v1.0.7b` 上输出 `Summary: 10/10 checks verified against binary.`。
 3. **真实 `v1.0.1` 实机遥测（10 秒打歌窗口 + 退局回收）**：
    ```text
    [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
@@ -96,7 +102,7 @@
 
 ---
 
-## 九层修复架构（29 个 Hook，100% 零判定改变）
+## 十一层修复架构（36 个 Hook，100% 零判定改变）
 
 ```mermaid
 flowchart LR
@@ -110,13 +116,15 @@ flowchart LR
     MenuPhys --> Flush
     Scene["GameScene::OnDestroy()<br/>(歌曲结束 / 重开 / 退出)"] --> Reap["[Layer 6] 补齐遗漏的音频时钟线程停止与 FMOD 句柄释放<br/>(isRunning=false -> mre.Set -> Join(500ms) -> Dispose)"]
     Video["VideoPlayer / Boss CG<br/>& RenderTexture 生命周期"] --> VidFix["[Layer 7] 强制 skipOnDrop + 按屏幕分辨率等比封顶 2560×1440 RT（绝不跳过视频）<br/>[Layer 8] 补全 C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect 的 Object.Destroy(rt)<br/>[Layer 9] Wine/CrossOver 检测 + 可选 FMOD DSP 缓冲覆盖"]
+    BossVfx["GameScene::Update() /<br/>12 套魔王曲 SpecialScene_* 特效"] --> VfxFix["[Layer 10] 无损材质 LocalKeyword 事务差量去重（每帧最多 22 次 OFF->ON 颠簸 -> 0）<br/>[Layer 11] 可选白名单缩放 _SpecialScene_*_TempRT / 判定线模糊 RenderGraph 纹理"]
 ```
 
 ### 为什么 100% 不影响原版判定与成绩合法性？
 - **打歌输入流绝对零篡改**：永不合并、丢弃或改写打歌期间（`CursorMode.Locked`）的任何原始 `MousePosition` 数据包，每一个包的 `StopwatchTime`、`DeltaVector2Value`、方向反转触发的 `FlickWindow.Clear()`、音频时钟同步与逐包 `EvaluateChart()` 均与原版 **bit-for-bit 完全一致**。
 - **绝不跳过任何视频**：Layer 7 仅保证解码滞后时安全丢帧（`skipOnDrop=true`）并把超出显示器的 2560×1440 离屏 RT 等比缩放到屏幕尺寸，任何过场 / 魔王曲 BGA 均完整播放。
 - **Layer 6 & Layer 8 仅在销毁旧对象/场景时运行**：严格后置执行，**绝不触碰活跃音频线程或正在渲染的 `RenderTexture`**；且具备前向兼容性，若未来官方修复了泄漏会自动无操作。
-- **零硬编码偏移、零混淆符号名、零后台线程**：全部 29 个 Hook、IL2CPP ABI 头尺寸、枚举常量、`InputEvent` / `RingBuffer<T>`、`RenderTexture` 字段及 `GameScene` 音频追踪器布局均通过未混淆公开符号在运行时动态结构反射；初始化线程完成后立即退出（**0 常驻后台线程**），不修改任何游戏原文件或存档。
+- **Layer 10 严格保证 0 画面差异**：延迟的 `DisableKeyword` 在 `GameScene::Update()` 退出前 100% 落盘（早于 `LateUpdate` 与渲染），`Unknown` 初始态永不吞掉 `EnableKeyword`，`IsKeywordEnabled` 读前自动定点 Flush，`set_shader` 与 `GameScene::OnDestroy` 自动清缓存。
+- **零硬编码偏移、零混淆符号名、零后台线程**：全部 36 个 Hook、IL2CPP ABI 头尺寸、枚举常量、`InputEvent` / `RingBuffer<T>`、`RenderTextureDescriptor`、`RenderTexture` 字段及 `GameScene` 音频追踪器布局均通过未混淆公开符号在运行时动态结构反射；初始化线程完成后立即退出（**0 常驻后台线程**），不修改任何游戏原文件或存档。
 
 ---
 
@@ -184,15 +192,15 @@ flowchart LR
 
 ## 验证日志与配置说明
 
-启动游戏并游玩一小段后，检查游戏目录下的 `infalsus_perf_fix.log`，看到以下关键行即表示全部 6 层修复与动态反射均已激活：
+启动游戏并游玩一小段后，检查游戏目录下的 `infalsus_perf_fix.log`，看到以下关键行即表示全部优化层与动态反射均已激活：
 
 ```text
-In Falsus Performance Patch starting (hid.dll proxy)
+In Falsus Performance Patch v1.4.0 starting (hid.dll proxy)
 [INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 29 optimization hooks. Init thread exiting (0 background threads).
+[READY] Installed and activated 36 optimization hooks. Init thread exiting (0 background threads).
 ```
 
 *(若与 BepInEx 6 共存，启动日志中还会看到 `[INFO] BepInEx / CoreCLR environment active: ...` 与 `[INFO] BepInEx compat: UnityWndClass detected; ...`，表示已自动启用 BepInEx 协同启动等待。)*
@@ -219,6 +227,9 @@ In Falsus Performance Patch starting (hid.dll proxy)
 | `fix_rt_leak` | `1` | Layer 8（默认开启，无损）：在 `C2DVideoPlayer.OnDestroy`、`GenericMeshVideoPlayer.OnDestroy`、`JudgementLineMeshEffect.OnDisable` 后补调 `Object.Destroy()` 回收泄漏的原生 `RenderTexture` |
 | `fmod_dsp_buffer_length` | `0` | Layer 9（默认关闭，可选）：覆盖 FMOD DSP Buffer 采样数（`0` = 保持原版 `256`；CrossOver 音频抖动时可尝试 `512`） |
 | `fmod_dsp_num_buffers` | `0` | Layer 9（默认关闭，可选）：覆盖 FMOD DSP Buffer 数量（`0` = 保持原版 `3`；CrossOver 可尝试 `4`；注：根治每局 +80~90ms 错位靠 Layer 6–8） |
+| `fix_boss_vfx_keyword_thrash` | `1` | Layer 10（默认开启，100% 无损）：消除全部 12 首魔王曲 `SpecialScene_*::Update()` 每帧最多 22 次的 `Material.DisableKeyword → EnableKeyword` 材质关键字颠簸 |
+| `boss_vfx_rt_scale` | `100` | Layer 11（默认关闭 = `100`，核显 / CrossOver 可选）：按百分比缩放 `_SpecialScene_*_TempRT` 与 `_BlurHighQualityTemp` 离屏后处理分辨率（`50`–`100`，如设为 `75` 或 `50` 可大幅降低魔王曲高潮段 GPU 像素填充率） |
+| `judgement_vfx_rt_scale` | `100` | Layer 11（默认关闭 = `100`，可选）：按百分比缩放 `JudgementLineMeshEffect`（8 Pass）与 `BackgroundDiamond`（5 Pass）模糊 RT 分辨率（`50`–`100`） |
 | `il2cpp_init_grace_ms` | `300` | 纯原版模式下 IL2CPP 运行时就绪后的启动宽限时间（ms） |
 | `init_timeout_sec` | `60` | 纯原版模式下等待 `GameAssembly.dll` 与程序集就绪的最大超时（秒） |
 | `bepinex_compat_mode` | `auto` | BepInEx 协同模式（`auto` = 自动探测 `doorstop_config.ini`/`coreclr.dll`，`1` = 强制等待主窗口就绪，`0` = 关闭） |
@@ -253,6 +264,7 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix && rm -f /tmp/test_audio_leak_fix
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat && rm -f /tmp/test_bepinex_compat
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v13_features.cpp -o /tmp/test_v13_features && /tmp/test_v13_features && rm -f /tmp/test_v13_features
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v14_boss_vfx.cpp -o /tmp/test_v14_boss_vfx && /tmp/test_v14_boss_vfx && rm -f /tmp/test_v14_boss_vfx
 ```
 
 ---

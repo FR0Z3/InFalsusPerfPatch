@@ -1,3 +1,4 @@
+#include "boss_vfx_opt.h"
 #include "config.h"
 #include "video_opt.h"
 
@@ -162,6 +163,15 @@ void LoadPerfFixConfig(const std::wstring& exeDir) {
             else if (key == "fmod_dsp_num_buffers") {
                 g_cfg.fmod_dsp_num_buffers = mousefix::ClampFmodDspNumBuffers(ParseInt(val, 0));
             }
+            else if (key == "fix_boss_vfx_keyword_thrash") {
+                g_cfg.fix_boss_vfx_keyword_thrash = ParseBool(val, true);
+            }
+            else if (key == "boss_vfx_rt_scale") {
+                g_cfg.boss_vfx_rt_scale = mousefix::ClampBossVfxRtScale(ParseInt(val, 100));
+            }
+            else if (key == "judgement_vfx_rt_scale") {
+                g_cfg.judgement_vfx_rt_scale = mousefix::ClampBossVfxRtScale(ParseInt(val, 100));
+            }
             else if (key == "gameplay_coalesce_ms") {
                 if (ParseDouble(val, 0.0) > 0.0) {
                     g_cfg.legacy_gameplay_coalesce_ignored = true;
@@ -224,6 +234,11 @@ void ApplyExternalPerfFixConfig(const PerfFixExternalConfig& cfg, bool initialLo
         g_cfg.fix_rt_leak = (cfg.fix_rt_leak != 0);
         g_cfg.fmod_dsp_buffer_length = mousefix::ClampFmodDspBufferLength(cfg.fmod_dsp_buffer_length);
         g_cfg.fmod_dsp_num_buffers = mousefix::ClampFmodDspNumBuffers(cfg.fmod_dsp_num_buffers);
+    }
+    if (mousefix::HasExternalConfigV3Fields(cfg)) {
+        g_cfg.fix_boss_vfx_keyword_thrash = (cfg.fix_boss_vfx_keyword_thrash != 0);
+        g_cfg.boss_vfx_rt_scale = mousefix::ClampBossVfxRtScale(cfg.boss_vfx_rt_scale);
+        g_cfg.judgement_vfx_rt_scale = mousefix::ClampBossVfxRtScale(cfg.judgement_vfx_rt_scale);
     }
     g_cfg.log_enabled = (cfg.log_enabled != 0);
     g_cfg.log_stats_interval_sec = mousefix::ClampNonNegative(cfg.log_stats_interval_sec);

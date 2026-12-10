@@ -2,7 +2,7 @@
 
 **Language / 语言**: [简体中文](TECHNICAL_ANALYSIS.md) | English | [Plain-Language Explainer (ZH)](PLAIN_EXPLAINER.md) | [Back to README](../README.en.md)
 
-> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the eight binary performance/resource defects (plus cross-platform FMOD & overlay mechanics) found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
+> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the ten binary performance/resource defects (plus cross-platform FMOD & overlay mechanics) found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
 >
 > No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py)) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
 
@@ -34,7 +34,7 @@ Every instruction quoted below can be checked directly in IDA Pro, Ghidra, Binar
 
 ---
 
-## 2. Disassembly Evidence for All Eight Binary Defects (+ CrossOver Audio / Overlay Mechanics)
+## 2. Disassembly Evidence for All Ten Binary Defects (+ CrossOver Audio / Overlay Mechanics)
 
 ### Defect #1: Inverted Boolean Check in `InputManager.Update()` + Empty-Queue Event Replay
 
@@ -435,6 +435,45 @@ if (this.renderTexture)
 
 ---
 
+### Defect #9 (v1.4.0 — Boss VFX Root Cause #1): Per-Frame `Material.DisableKeyword → EnableKeyword` Thrashing Across All 12 Boss `SpecialScene_*::Update()`
+
+> **Key Distinction**: Boss CG lag (intro cutscenes) is caused by Defect #8 (`2560×1440` CPU-decoded VP8 WebM videos), whereas in-song Boss VFX lag is caused by Defects #9 and #10 below inside the 12 `SpecialScene_*` shader/RenderGraph controllers.
+
+- **Call chain**: `GameScene::Update()` (`0x705c60` → `0x705dee`) → `Gameplay::Update()` (`0x5f9490` → `0x5f98bd: call [rax+0x188]`) → all 12 Boss `SpecialScene_*::Update()` (`0x5fe40c..0x67b6e6`).
+- **Disassembly (`SpecialScene_1::Update`, `0x5fe4dd..0x5fe576`, repeated across all 12 Boss scenes)**:
+
+```asm
+1805fe4dd: 48 8d 93 b0 00 00 00  lea    rdx, [rbx+0xb0]          ; in LocalKeyword (24 bytes)
+1805fe4e7: e8 44 94 ba 01        call   0x1821a7930              ; [BUG] Material::DisableKeyword(kw) unconditionally every frame
+1805fe4f9: f3 0f 10 40 10        movss  xmm0, DWORD PTR [rax+0x10]
+1805fe501: 0f 2f c7              comiss xmm0, xmm7               ; if (weight > 0.0f)
+1805fe504: 76 75                 jbe    0x1805fe57b
+1805fe520: e8 db 97 ba 01        call   0x1821a7d00              ; [BUG] immediately re-calls EnableKeyword(kw) 5 insns later!
+1805fe576: e8 45 0e bb 01        call   0x1821af3c0              ; Material::SetFloat(propId, weight)
+```
+
+- **Whole-binary Xref counts**: All **79** `Material::DisableKeyword(in LocalKeyword)` and **78** `Material::EnableKeyword(in LocalKeyword)` call sites in `GameAssembly.dll` live inside these 12 Boss controllers (`[3, 4, 11, 8, 11, 6, 3, 6, 7, 10, 6, 4]` disables / `[3, 4, 11, 8, 11, 5, 3, 6, 7, 10, 6, 4]` enables — up to **22 redundant `ON → OFF → ON` keyword mutations per frame** on the same `Material` during steady-state Boss VFX!).
+- **Layer 10 fix (default ON, 100% lossless)**: Scopes deferred `DisableKeyword` to `GameScene::Update()` via `MaterialKeywordGuard` (`src/material_keyword_guard.h`), cancelling matched steady-state `Disable → Enable` pairs to **0 native calls** while flushing any unmatched disables before `LateUpdate()` / rendering and maintaining strict `IsKeywordEnabled` / `set_shader` / `GameScene.OnDestroy` coherence.
+
+---
+
+### Defect #10 (v1.4.0 — Boss VFX Root Cause #2 & #3): Zero Shader Warmup Callers + Stacked Full-Res URP RenderGraph Blits
+
+- **Zero Shader Warmup**: Whole-binary Xrefs confirm **`0` callers** of `Shader::WarmupAllShaders()` (`0x21bdcd0`) and **`0` callers** of `ShaderVariantCollection::WarmUp()` (`0x22133d0` / `0x221343a`). First-time Boss Challenge plays trigger synchronous D3D11 / DXVK / D3DMetal shader variant / PSO compilation hitches as new 3–11 keyword combinations activate mid-song. *(By design, the patch does NOT blindly call `Shader.WarmupAllShaders()` at startup to avoid 15–60s launch freezes; upstream should ship a curated `ShaderVariantCollection` warmed during song transitions.)*
+- **Full-Res Stacked URP RenderGraph Passes**: `Hub::AddRenderGraph` (`0x468e50`, **15** registrations: 12 Boss `_SpecialScene_*_TempRT` full-res `Apply + CopyBack` dual-blit passes at `RenderPassEvent=600` + `JudgementLineMeshEffect` 8-pass/4-RT blur + `BackgroundDiamond` 5-pass/4-RT blur + `LatentDualityBackgroundV1`), plus **30** `UniversalRenderer::CreateRenderGraphTexture` (`0x20708b0`) call sites across `Game` & `Game.Common.Rendering`.
+
+```asm
+; SpecialScene_1 RenderGraph pass (0x603625..0x603717): full-res _SpecialScene_*_TempRT + 2x full-screen blit
+180603690: 4c 8b 0d 09 f8 bb 02  mov    r9, [rip+0x2bbf809]      ; "_SpecialScene_Chronophobia_TempRT"
+1806036cb: e8 e0 d1 a6 01        call   0x1820708b0              ; UniversalRenderer::CreateRenderGraphTexture(fullResDesc)
+1806036f1: e8 da be ff ff        call   0x1805ff5d0              ; Pass 1: Blit activeColor -> TempRT (Boss Shader)
+180603717: e8 54 00 00 00        call   0x180603770              ; Pass 2: Blit TempRT -> activeColor (CopyBack)
+```
+
+- **Layer 11 fix (default OFF = `100`, optional low-spec / CrossOver tuning)**: Hooks `UniversalRenderer::CreateRenderGraphTexture` with dynamic `RenderTextureDescriptor` reflection and strict prefix allowlist (`_SpecialScene_*`, `_BlurHighQualityTemp`, `_JudgementLine_*`, `_BackgroundDiamond_*`) to optionally downscale offscreen Boss/Judgement VFX RTs (`boss_vfx_rt_scale`, `judgement_vfx_rt_scale`), never touching camera color, depth, shadow, or UI targets.
+
+---
+
 ## 3. Zero-Trust Independent Verification (No Patch Required)
 
 ### Method A: 60-Second Vanilla Repro (Task Manager Only)
@@ -480,7 +519,18 @@ Verified output against official `v1.0.7b` (BuildID `26151514`):
        FMOD_default_dsp_256_bytes_0x443236: c744245000010000
        FMOD_default_numbuf_3_bytes_0x44323e: c784248800000003000000
        FMOD_setDSPBufferSize_call_0x443398: 0x43bd30
-Summary: 8/8 checks verified against binary.
+[PASS] Bug #9 (v1.4.0): All 12 Boss SpecialScene_*.Update() thrash Material.DisableKeyword -> EnableKeyword every frame
+       Material_DisableLocalKeyword_global_callers: 79
+       Material_EnableLocalKeyword_global_callers: 78
+       per_boss_scene_disable_counts: [3, 4, 11, 8, 11, 6, 3, 6, 7, 10, 6, 4]
+       per_boss_scene_enable_counts: [3, 4, 11, 8, 11, 5, 3, 6, 7, 10, 6, 4]
+       max_keyword_transitions_per_frame: 22
+[PASS] Bug #10 (v1.4.0): Zero Shader warmup callers + 15 custom RenderGraph passes / 30 Game/Rendering RG textures
+       Shader_WarmupAllShaders_callers: 0
+       ShaderVariantCollection_WarmUp_callers: 0
+       Hub_AddRenderGraph_callers: 15
+       CreateRenderGraphTexture_game_and_rendering_callers: 30
+Summary: 10/10 checks verified against binary.
 ```
 
 ### Method C: Unedited Live Telemetry (`v1.0.1` `infalsus_perf_fix.log`)
@@ -513,7 +563,7 @@ Every RVA dynamically resolved via public IL2CPP reflection matches the static d
 | --- | --- | --- |
 | Gameplay `RingBuffer<InputEvent>` | **100% raw pass-through** | Layer 4 only runs when `CursorLockMode != Locked` |
 | `StopwatchTime` & `DeltaVector2Value` | **Untouched** | Delivered bit-for-bit identically to `Gameplay.OnMouseMove` |
-| `FlickWindow` & `EvaluateChart()` | **Zero hooks, zero edits** | None of the 29 hooks touch charting, timing, scoring, or save data |
+| `FlickWindow` & `EvaluateChart()` | **Zero hooks, zero edits** | None of the 36 hooks touch charting, timing, scoring, or save data |
 | `Physics` / `Raycast` skips | Restricted to `CursorMode.Locked` | `Gameplay.OnMouseMove` ignores raycast hits; menus keep full raycasting |
 | Visual `Transform` / `Material` batching | Per-frame dedup + on-demand `get_position` sync + pre-render flush | Final rendered frame matches vanilla with zero judgment impact |
 | `AudioClockTracker` cleanup | **Post-hook** on `GameScene::OnDestroy()` only | Runs only after scene teardown; becomes a silent no-op if fixed upstream |

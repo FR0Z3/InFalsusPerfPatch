@@ -26,6 +26,11 @@ struct PerfFixConfig {
     // v1.3.0 Layer 9: Wine/CrossOver FMOD DSP buffer optional override (default 0 = vanilla)
     int fmod_dsp_buffer_length = 0;
     int fmod_dsp_num_buffers = 0;
+    // v1.4.0 Layer 10: Lossless Boss VFX Material LocalKeyword thrash elimination (default ON)
+    bool fix_boss_vfx_keyword_thrash = true;
+    // v1.4.0 Layer 11: Optional low-spec / CrossOver Boss VFX RenderGraph RT resolution scale (default 100 = OFF)
+    int boss_vfx_rt_scale = 100;
+    int judgement_vfx_rt_scale = 100;
     bool legacy_gameplay_coalesce_ignored = false;
     bool loaded_legacy_config_file = false;
     bool managed_by_host = false;

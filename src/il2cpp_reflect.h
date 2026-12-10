@@ -71,6 +71,14 @@ public:
                                         int paramCount,
                                         const char* firstParamTypeName) const;
 
+    void* ResolveMethodByParamTypeSubstring(const Il2CppImage* image,
+                                            const char* ns,
+                                            const char* className,
+                                            const char* methodName,
+                                            int paramCount,
+                                            uint32_t paramIndex,
+                                            const char* typeNameSubstring) const;
+
     FieldInfo* FindField(Il2CppClass* klass, const char* fieldName) const;
     int32_t GetFieldOffset(FieldInfo* field) const;
     int32_t ResolveFieldOffset(Il2CppClass* klass, const char* fieldName) const;

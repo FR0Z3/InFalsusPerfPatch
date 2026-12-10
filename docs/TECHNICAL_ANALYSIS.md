@@ -2,7 +2,7 @@
 
 **语言 / Language**: 简体中文 | [English](TECHNICAL_ANALYSIS.en.md) | [通俗科普版（人话吐槽版）](PLAIN_EXPLAINER.md) | [返回 README](../README.md)
 
-> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）八大二进制性能与资源缺陷（以及跨平台 FMOD / 置顶悬浮窗联动机制）的**完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具原版复现步骤与实机运行日志**。
+> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）十大二进制性能与资源缺陷（以及跨平台 FMOD / 置顶悬浮窗联动机制）的**完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具原版复现步骤与实机运行日志**。
 >
 > 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)，供任何人直接对照自己的正版 Steam 文件独立复核。
 
@@ -34,7 +34,7 @@
 
 ---
 
-## 二、八大二进制缺陷与跨平台机制反汇编实证
+## 二、十大二进制缺陷与跨平台机制反汇编实证
 
 ### 缺陷 1：`InputManager.Update()` 末尾反转布尔条件 + 空队列每帧回放
 
@@ -513,9 +513,92 @@ int numBuffers = 3;
 fmodSystem.setDSPBufferSize(bufferLength, numBuffers);
 
 // ifapp_fmod_native.dll 音频时钟外推（独立于渲染帧率）
-// 当主线程因缺陷 1-8 卡顿时，音频时钟仍按硬件 QPC 准确前进 -> 表现为画面落后、音画错位
+// 当主线程因缺陷 1-10 卡顿时，音频时钟仍按硬件 QPC 准确前进 -> 表现为画面落后、音画错位
 long calculatedSamples = lastDspSamples + TicksToSamples(nowQpc - lastQpcTicks, sampleRate);
 ```
+
+---
+
+### 缺陷 9（v1.4.0 新增，魔王曲特效卡顿根因一）：全部 12 首魔王曲 `SpecialScene_*::Update()` 每帧对同一材质先全量 `DisableKeyword` 再立刻 `EnableKeyword`
+
+> **重要区分**：「魔王曲 CG 卡（过场视频）」源于缺陷 8 的 `2560×1440` VP8 纯 CPU 软解视频，而「魔王曲特效卡（局内演出特效）」源于下述两项完全独立的局内着色器/渲染管线问题（缺陷 9 & 缺陷 10）。
+
+- **调用链**：`GameScene::Update()`（`RVA 0x705c60` → `0x705dee`）→ `Gameplay::Update()`（`RVA 0x5f9490` → `0x5f98bd: call [rax+0x188]`）→ 12 套魔王曲控制器 `SpecialScene_*::Update()`（`Chronophobia`, `CodeLeviathan`, `ColdSea`, `EnigmaV2`, `Kiretsu`, `Kuukaku`, `LatentDuality`, `Memoire`, `Phylaxron`, `Tactom`, `Tokonagi`, `Zetta`，`RVA 0x5fe40c..0x67b6e6`）。
+- **涉及原生目标**：
+  - `UnityEngine.Material::DisableKeyword(in LocalKeyword)` = `RVA 0x21a7930`（icall `UnityEngine.Material::DisableLocalKeyword_Injected`）
+  - `UnityEngine.Material::EnableKeyword(in LocalKeyword)` = `RVA 0x21a7d00`（icall `UnityEngine.Material::EnableLocalKeyword_Injected`）
+  - `UnityEngine.Rendering.LocalKeyword` 实测布局为 24 字节：`+0x00 m_SpaceInfo (IntPtr)`、`+0x08 m_Name (Il2CppString*)`、`+0x10 m_Index (uint32)`。
+
+#### 原始 x86-64 反汇编（以 `SpecialScene_1::Update` `0x5fe4dd..0x5fe576` 为例，其余 11 首完全一致）
+
+```asm
+; 每帧先无条件禁用全部特效 Keyword（3~11 次），5 条指令后只要权重 > 0 又立刻重新启用！
+1805fe4dd: 48 8d 93 b0 00 00 00  lea    rdx, [rbx+0xb0]          ; in LocalKeyword (如 USE_BLUR / USE_GLITCH)
+1805fe4e4: 45 33 c0              xor    r8d, r8d
+1805fe4e7: e8 44 94 ba 01        call   0x1821a7930              ; [BUG] Material::DisableKeyword(kw) 每帧无条件先关
+1805fe4ec: 48 8b 43 48           mov    rax, QWORD PTR [rbx+0x48]
+1805fe4f9: f3 0f 10 40 10        movss  xmm0, DWORD PTR [rax+0x10] ; weight = curve.CurrentValue
+1805fe4fe: 0f 57 ff              xorps  xmm7, xmm7
+1805fe501: 0f 2f c7              comiss xmm0, xmm7               ; if (weight > 0.0f)
+1805fe504: 76 75                 jbe    0x1805fe57b
+1805fe516: 48 8d 93 b0 00 00 00  lea    rdx, [rbx+0xb0]
+1805fe520: e8 db 97 ba 01        call   0x1821a7d00              ; [BUG] 5 条指令后同一帧立刻重新 EnableKeyword(kw)!
+1805fe576: e8 45 0e bb 01        call   0x1821af3c0              ; Material::SetFloat(propId, weight)
+```
+
+全二进制 Xref 统计证实：全游戏全部 **79 处** `DisableKeyword(in LocalKeyword)` 与 **78 处** `EnableKeyword(in LocalKeyword)` 均集中在上述 12 个魔王曲 `Update()` 中，逐曲次数分别为：
+- `DisableKeyword`：`[3, 4, 11, 8, 11, 6, 3, 6, 7, 10, 6, 4]`（合计 **79**）
+- `EnableKeyword`：`[3, 4, 11, 8, 11, 5, 3, 6, 7, 10, 6, 4]`（合计 **78**）
+- 在 `SpecialScene_3` / `SpecialScene_5` 等重特效曲目中，即使特效持续稳定不变，每帧仍会对同一 `Material` 执行最多 **`11 + 11 = 22` 次** `ON → OFF → ON` 关键字状态翻转，反复击穿原生 `Material::m_ShaderKeywords` 缓存与 Shader SubProgram / PSO 查找表。
+
+#### 等价 C# 逻辑与官方修复建议
+
+```csharp
+// 当前逻辑（12 个 SpecialScene_*.Update() 每帧反复执行）：
+bgMat.DisableKeyword(kwBlur);      // ON -> OFF
+bgMat.DisableKeyword(kwGlitch);    // ON -> OFF
+// ... 最多 11 次 DisableKeyword ...
+if (blurWeight > 0f) {
+    bgMat.EnableKeyword(kwBlur);   // 5 条指令后 OFF -> ON!
+    bgMat.SetFloat(idBlur, blurWeight);
+}
+
+// 官方修复建议（改用状态差量判断，稳态帧 0 次关键字变更）：
+bool wantBlur = blurWeight > 0f;
+if (wantBlur != _prevBlurEnabled) {
+    bgMat.SetKeyword(kwBlur, wantBlur);
+    _prevBlurEnabled = wantBlur;
+}
+```
+
+- **本补丁 Layer 10 方案（默认开启，100% 无损）**：Hook `GameScene::Update()` 作为事务边界，配合 `Material.DisableKeyword` / `EnableKeyword` / `SetKeyword` / `IsKeywordEnabled` / `set_shader` 状态机（`src/material_keyword_guard.h`）。`DisableKeyword` 在 `GameScene::Update()` 内延迟至退出前统一 Flush；若紧接着收到同一关键字的 `EnableKeyword` 且已知状态为 `Enabled`，双双直接抵消（**0 次原生调用**），并将未配对的 `DisableKeyword` 在 `LateUpdate()` 与渲染开始前 100% 落盘；初始 `Unknown` 状态永不静默吞掉 `EnableKeyword`，`GameScene::OnDestroy()` 自动清空状态表防止跨曲目地址复用。
+
+---
+
+### 缺陷 10（v1.4.0 新增，魔王曲特效卡顿根因二 & 三）：全游戏 0 次 Shader 预热 + 多套全分辨率 URP RenderGraph 后处理叠加
+
+- **零 Shader 预热实证**：全二进制 `0xE8` 扫描证实：
+  - `UnityEngine.Shader::WarmupAllShaders()`（`RVA 0x21bdcd0`）：全局调用数 = **`0`**；
+  - `UnityEngine.ShaderVariantCollection::WarmUp()`（`RVA 0x22133d0` / `0x221343a`）：全局调用数 = **`0`**。
+  - 当玩家**首次**进入某首拥有 3–11 个局部 Shader Keyword 的魔王曲、时间轴第一次命中新关键字组合或叠加 `Glass` / `Blur` / `AnalogGlitch` / `Crt` 时，D3D11 / DXVK / D3DMetal 会在渲染线程同步编译新的 Shader Variant / GPU PSO，引发几十至数百毫秒的瞬间卡顿。
+  - *注（设计权衡）*：本补丁**不会**盲目在启动时调用 `Shader.WarmupAllShaders()`（否则会把全游戏未使用的上千变体全部编译，拖慢首次启动 15–60 秒并暴涨显存）；建议官方在构建期收集各魔王曲时间轴实际命中的 `ShaderVariantCollection` 并在选曲/过场加载阶段按曲目异步预热。
+- **全分辨率多 Pass URP RenderGraph 叠加实证**：
+  - `Hub::AddRenderGraph`（`RVA 0x468e50`）全局共 **15 处**注册点：12 首魔王曲（在 `RenderPassEvent = 600 / AfterRenderingPostProcessing` 注册全分辨率 `_SpecialScene_*_TempRT` + Apply & CopyBack **双全屏 Blit**），叠加 `JudgementLineMeshEffect`（`0x4763d2`，8 个 Pass + 4 张模糊 RT）、`BackgroundDiamond`（`0x471350`，5 个 Pass + 4 张模糊 RT）与 `LatentDualityBackgroundV1`；
+  - `UniversalRenderer::CreateRenderGraphTexture(RenderGraph, RenderTextureDescriptor, string, ...)`（`RVA 0x20708b0`）在 `Game` 与 `Game.Common.Rendering` 中共 **30 处**调用点（其中 `BlurRenderPass` 独占 6 处）。
+
+#### 原始 x86-64 反汇编（`SpecialScene_1` 全屏 RenderGraph Pass `0x603625..0x603717`）
+
+```asm
+; SpecialScene_1 RenderGraph 回调：按完整相机分辨率分配 _SpecialScene_Chronophobia_TempRT 并执行 2 次全屏 Blit
+180603625: e8 a6 7f a7 01        call   0x18207b5d0              ; resourceData.activeColorTexture
+180603663: e8 78 ed be 01        call   0x1821f23e0              ; desc.depthBufferBits = 0 (保持 100% 相机宽高!)
+180603690: 4c 8b 0d 09 f8 bb 02  mov    r9, [rip+0x2bbf809]      ; name = "_SpecialScene_Chronophobia_TempRT"
+1806036cb: e8 e0 d1 a6 01        call   0x1820708b0              ; UniversalRenderer::CreateRenderGraphTexture(...)
+1806036f1: e8 da be ff ff        call   0x1805ff5d0              ; Pass 1: Blit activeColor -> _SpecialScene_*_TempRT (Boss Shader)
+180603717: e8 54 00 00 00        call   0x180603770              ; Pass 2: Blit _SpecialScene_*_TempRT -> activeColor (CopyBack)
+```
+
+- **本补丁 Layer 11 方案（默认关闭 = `100`，核显 / CrossOver 可选）**：Hook `UniversalRenderer::CreateRenderGraphTexture`（动态反射 `RenderTextureDescriptor` 大小与 `width`/`height` 偏移，零硬编码），通过严格前缀白名单仅对 `_SpecialScene_*` / `_BlurHighQualityTemp`（`boss_vfx_rt_scale`）与 `_JudgementLine_*` / `_BackgroundDiamond_*`（`judgement_vfx_rt_scale`）提供可选分辨率缩放（如 `75` 或 `50`），永不触碰相机颜色、深度、阴影与 UI 纹理。
 
 ---
 
@@ -592,8 +675,19 @@ ImageBase : 0x180000000
        FMOD_default_dsp_256_bytes_0x443236: c744245000010000
        FMOD_default_numbuf_3_bytes_0x44323e: c784248800000003000000
        FMOD_setDSPBufferSize_call_0x443398: 0x43bd30
+[PASS] Bug #9 (v1.4.0): All 12 Boss SpecialScene_*.Update() thrash Material.DisableKeyword -> EnableKeyword every frame
+       Material_DisableLocalKeyword_global_callers: 79
+       Material_EnableLocalKeyword_global_callers: 78
+       per_boss_scene_disable_counts: [3, 4, 11, 8, 11, 6, 3, 6, 7, 10, 6, 4]
+       per_boss_scene_enable_counts: [3, 4, 11, 8, 11, 5, 3, 6, 7, 10, 6, 4]
+       max_keyword_transitions_per_frame: 22
+[PASS] Bug #10 (v1.4.0): Zero Shader warmup callers + 15 custom RenderGraph passes / 30 Game/Rendering RG textures
+       Shader_WarmupAllShaders_callers: 0
+       ShaderVariantCollection_WarmUp_callers: 0
+       Hub_AddRenderGraph_callers: 15
+       CreateRenderGraphTexture_game_and_rendering_callers: 30
 ------------------------------------------------------------------------
-Summary: 8/8 checks verified against binary.
+Summary: 10/10 checks verified against binary.
 ========================================================================
 ```
 
@@ -639,7 +733,7 @@ Summary: 8/8 checks verified against binary.
 | --- | --- | --- |
 | 打歌态 `RingBuffer<InputEvent>` 队列 | **100% 原始直通（永不合包/丢包）** | `Layer 4` 仅在 `CursorLockMode != Locked` 时运行 |
 | `InputEvent.StopwatchTime` / `DeltaVector2Value` | **零修改** | 所有原始时间戳与增量原样送达 `Gameplay.OnMouseMove` |
-| `FlickWindow` 反向清空与 `EvaluateChart()` | **零修改、零 Hook** | 全部 29 个 Hook 中不含任何谱面、判定、分数或存档方法 |
+| `FlickWindow` 反向清空与 `EvaluateChart()` | **零修改、零 Hook** | 全部 36 个 Hook 中不含任何谱面、判定、分数或存档方法 |
 | `Physics.SyncTransforms` / `RaycastNonAlloc` 跳过 | 仅限 `CursorMode.Locked` 打歌态 | `Gameplay.OnMouseMove`（`0x5f6180`）不读取射线结果；菜单态完整保留射线检测 |
 | `Transform` / `Material` 视觉批处理 | 帧内去重 + `get_position` 写后读自动局部同步 + 渲染前完整 Flush | 视觉表现与原版每帧最终画面一致，且不参与判定计算 |
 | `AudioClockTracker` 线程回收 | 仅在 `GameScene::OnDestroy()` **后置执行** | 此时旧场景已卸载，绝不触碰活跃曲目；若官方未来修复，因 `isRunning` 已为 `false` 将自动无操作 |

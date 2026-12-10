@@ -14,9 +14,9 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.nanagokyuu.infalsusperfpatch";
     public const string PluginName = "In Falsus Performance Patch";
-    public const string PluginVersion = "1.3.0";
+    public const string PluginVersion = "1.4.0";
 
-    private const uint NativeApiVersion = 2;
+    private const uint NativeApiVersion = 3;
     private const int InitStarted = 0;
     private const int InitAlreadyActive = 1;
 
@@ -54,6 +54,11 @@ public sealed class Plugin : BasePlugin
         public int FmodDspBufferLength;
         public int FmodDspNumBuffers;
         public int ReservedV2Pad;
+        // API v3 (v1.4.0): Layers 10 & 11 Boss VFX optimization
+        public int FixBossVfxKeywordThrash;
+        public int BossVfxRtScale;
+        public int JudgementVfxRtScale;
+        public int ReservedV3Pad;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -91,6 +96,9 @@ public sealed class Plugin : BasePlugin
     private ConfigEntry<bool> _fixRtLeak = null!;
     private ConfigEntry<int> _fmodDspBufferLength = null!;
     private ConfigEntry<int> _fmodDspNumBuffers = null!;
+    private ConfigEntry<bool> _fixBossVfxKeywordThrash = null!;
+    private ConfigEntry<int> _bossVfxRtScale = null!;
+    private ConfigEntry<int> _judgementVfxRtScale = null!;
     private ConfigEntry<int> _bepInExInitTimeoutSec = null!;
     private ConfigEntry<int> _bepInExPostWindowGraceMs = null!;
     private ConfigEntry<bool> _logEnabled = null!;
@@ -274,6 +282,28 @@ public sealed class Plugin : BasePlugin
             false,
             "Layer 7B (optional, default false): Force BlurRendererFeature to use its built-in downsampled blur path instead of full-res HQ blur.");
 
+        _fixBossVfxKeywordThrash = Config.Bind(
+            "VideoAndVfx",
+            "FixBossVfxKeywordThrash",
+            true,
+            "Layer 10 (lossless, default true): Eliminate per-frame Material LocalKeyword OFF->ON thrashing across all 12 Boss SpecialScene_*.Update() controllers (up to 22 redundant native calls/frame -> 0).");
+
+        _bossVfxRtScale = Config.Bind(
+            "VideoAndVfx",
+            "BossVfxRtScalePercent",
+            100,
+            new ConfigDescription(
+                "Layer 11 (optional, default 100 = vanilla): Resolution scale (%) for Boss SpecialScene full-screen post-effect RTs (_SpecialScene_*_TempRT & HQ Blur). Try 75 or 50 on integrated GPUs / CrossOver.",
+                new AcceptableValueRange<int>(50, 100)));
+
+        _judgementVfxRtScale = Config.Bind(
+            "VideoAndVfx",
+            "JudgementVfxRtScalePercent",
+            100,
+            new ConfigDescription(
+                "Layer 11 (optional, default 100 = vanilla): Resolution scale (%) for JudgementLineMeshEffect & BackgroundDiamond multi-pass blur RTs.",
+                new AcceptableValueRange<int>(50, 100)));
+
         _fixRtLeak = Config.Bind(
             "Memory",
             "FixRenderTextureLeak",
@@ -370,7 +400,11 @@ public sealed class Plugin : BasePlugin
             FixRtLeak = _fixRtLeak.Value ? 1 : 0,
             FmodDspBufferLength = _fmodDspBufferLength.Value,
             FmodDspNumBuffers = _fmodDspNumBuffers.Value,
-            ReservedV2Pad = 0
+            ReservedV2Pad = 0,
+            FixBossVfxKeywordThrash = _fixBossVfxKeywordThrash.Value ? 1 : 0,
+            BossVfxRtScale = _bossVfxRtScale.Value,
+            JudgementVfxRtScale = _judgementVfxRtScale.Value,
+            ReservedV3Pad = 0
         };
     }
 

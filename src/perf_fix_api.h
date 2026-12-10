@@ -6,8 +6,10 @@
 extern "C" {
 
 constexpr uint32_t kPerfFixApiVersionV1 = 1;
-constexpr uint32_t kPerfFixApiVersion = 2;
+constexpr uint32_t kPerfFixApiVersionV2 = 2;
+constexpr uint32_t kPerfFixApiVersion = 3;
 constexpr uint32_t kPerfFixConfigSizeV1 = 80;
+constexpr uint32_t kPerfFixConfigSizeV2 = 112;
 
 enum PerfFixLogLevel : int32_t {
     kPerfFixLogInfo = 0,
@@ -57,12 +59,20 @@ struct PerfFixExternalConfig {
     int32_t fmod_dsp_buffer_length;   // Layer 9: optional FMOD DSP buffer length override (0 = vanilla)
     int32_t fmod_dsp_num_buffers;     // Layer 9: optional FMOD DSP buffer count override (0 = vanilla)
     int32_t reserved_v2_pad;          // Reserved (must be 0; keeps 8-byte alignment)
+
+    // API v3 additions (v1.4.0): Layers 10 & 11 Boss VFX optimization (appended at offset 112)
+    int32_t fix_boss_vfx_keyword_thrash; // Layer 10: lossless Material LocalKeyword OFF->ON dedup (default 1)
+    int32_t boss_vfx_rt_scale;           // Layer 11: optional % scale for _SpecialScene_* & HQ Blur RTs (default 100)
+    int32_t judgement_vfx_rt_scale;      // Layer 11: optional % scale for JudgementLine/BackgroundDiamond RTs (default 100)
+    int32_t reserved_v3_pad;             // Reserved (must be 0; keeps 16-byte alignment)
 };
 
 static_assert(offsetof(PerfFixExternalConfig, optimize_video_player) == kPerfFixConfigSizeV1,
               "PerfFixExternalConfig v1 prefix must remain 80 bytes");
-static_assert(sizeof(PerfFixExternalConfig) == 112,
-              "PerfFixExternalConfig v2 must stay 112 bytes on 64-bit platforms");
+static_assert(offsetof(PerfFixExternalConfig, fix_boss_vfx_keyword_thrash) == kPerfFixConfigSizeV2,
+              "PerfFixExternalConfig v2 prefix must remain 112 bytes");
+static_assert(sizeof(PerfFixExternalConfig) == 128,
+              "PerfFixExternalConfig v3 must stay 128 bytes on 64-bit platforms");
 
 } // extern "C"
 
@@ -73,6 +83,9 @@ inline bool IsValidExternalConfigHeader(const PerfFixExternalConfig* cfg) {
     if (cfg->api_version == kPerfFixApiVersion && cfg->struct_size == sizeof(PerfFixExternalConfig)) {
         return true;
     }
+    if (cfg->api_version == kPerfFixApiVersionV2 && cfg->struct_size == kPerfFixConfigSizeV2) {
+        return true;
+    }
     if (cfg->api_version == kPerfFixApiVersionV1 && cfg->struct_size == kPerfFixConfigSizeV1) {
         return true;
     }
@@ -80,6 +93,10 @@ inline bool IsValidExternalConfigHeader(const PerfFixExternalConfig* cfg) {
 }
 
 inline bool HasExternalConfigV2Fields(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version >= kPerfFixApiVersionV2 && cfg.struct_size >= kPerfFixConfigSizeV2;
+}
+
+inline bool HasExternalConfigV3Fields(const PerfFixExternalConfig& cfg) {
     return cfg.api_version >= kPerfFixApiVersion && cfg.struct_size >= sizeof(PerfFixExternalConfig);
 }
 

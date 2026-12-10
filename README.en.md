@@ -22,11 +22,11 @@
 
 ---
 
-## Technical Post-Mortem: Eight Performance & Resource Defects Verified in `GameAssembly.dll`
+## Technical Post-Mortem: Ten Performance & Resource Defects Verified in `GameAssembly.dll`
 
 > Full binary fingerprints (Steam BuildID `26151514` / SHA-256), annotated x86-64 disassembly excerpts, whole-binary xref counts, and suggested 1–5 line upstream fixes are documented in [docs/TECHNICAL_ANALYSIS.en.md](docs/TECHNICAL_ANALYSIS.en.md).
 
-Static disassembly and runtime telemetry of `Game.Input.dll`, `Game.dll`, and `Game.Audio.dll` inside `GameAssembly.dll` (`v1.0.7b`, Unity `6000.3.9f1` / IL2CPP, SHA-256 `0314adae...`) identify eight binary root causes (plus cross-platform FMOD `256×3` & BongoCat overlay interaction documented in the technical report):
+Static disassembly and runtime telemetry of `Game.Input.dll`, `Game.dll`, `Game.Audio.dll`, and `Game.Common.Rendering.dll` inside `GameAssembly.dll` (`v1.0.7b`, Unity `6000.3.9f1` / IL2CPP, SHA-256 `0314adae...`) identify ten binary root causes (plus cross-platform FMOD `256×3` & BongoCat overlay interaction documented in the technical report):
 
 1. **Defect #1 — Inverted Boolean Cursor Check + Empty-Queue Replay** (`InputManager.Update()`, `RVA 0x4d8f50 .. 0x4d9019`): compares `CursorMode == 0` vs `CursorMode == 2` side-by-side and reveals a copy-paste inversion:
    ```asm
@@ -45,7 +45,9 @@ Static disassembly and runtime telemetry of `Game.Input.dll`, `Game.dll`, and `G
    - A complete stop/dispose method (`0x43d590`) exists, but whole-binary xref scanning confirms it has **only 1 caller** (`0x70960f`, mid-scene replacement). `GameScene::OnDestroy()` disposes 7 other audio fields (`+0x170`..`+0x1c0`) and **omits `+0x1e8`**.
    - Because the running `ThreadStart` delegate pins `this` as a GC root, neither the thread nor its FMOD handle is ever reclaimed. After ~140 plays/retries (~2h 47m), ~140 permanent zombie threads hammer the OS scheduler (`Load Avg: 112.92`, `38%` kernel CPU, `0.54%` idle on a 14-core M4 Pro; memory grew from 2.4 GB to 3.8 GB).
 7. **Defect #7 (v1.3.0) — Native `RenderTexture` Leak in `C2DVideoPlayer`, `GenericMeshVideoPlayer` & `JudgementLineMeshEffect`** (`0x6ac40a`, `0x6ad72b`, `0x475902/37/6f`): all three call `RenderTexture.Release()` and null their fields **without ever calling `UnityEngine.Object.Destroy(rt)`**, while `Resources.UnloadUnusedAssets()` is completely stripped by IL2CPP (0 methods), accumulating leaked native `RenderTexture` objects across long sessions (10–20 h OOM).
-8. **Defect #8 (v1.3.0) — 2K (`2560×1440`) CPU-Decoded VP8 Boss BGAs with Uncapped `RenderTexture`s & 0 `skipOnDrop` Callers**: all 11 Boss intro bundles (145.6–169.9 MB each, 1.72 GB total) are `2560×1440 V_VP8` videos software-decoded via `libvpx` with fixed native-resolution RTs even on 1080p/720p displays and zero calls to `VideoPlayer.set_skipOnDrop` across the entire binary. Full disassembly and equivalent C#/C++ code are in [docs/TECHNICAL_ANALYSIS.en.md](docs/TECHNICAL_ANALYSIS.en.md).
+8. **Defect #8 (v1.3.0 — Boss CG Video Lag) — 2K (`2560×1440`) CPU-Decoded VP8 Boss BGAs with Uncapped `RenderTexture`s & 0 `skipOnDrop` Callers**: all 11 Boss intro bundles (145.6–169.9 MB each, 1.72 GB total) are `2560×1440 V_VP8` videos software-decoded via `libvpx` with fixed native-resolution RTs even on 1080p/720p displays and zero calls to `VideoPlayer.set_skipOnDrop` across the entire binary.
+9. **Defect #9 (v1.4.0 — In-Song Boss VFX Lag) — Per-Frame `Material.DisableKeyword → EnableKeyword` Thrashing Across All 12 Boss `SpecialScene_*::Update()`**: all 12 Boss controllers (`0x5fe40c..0x67b6e6`) unconditionally call `Material.DisableKeyword(in LocalKeyword)` **3–11 times** per frame (**79** global call sites) and immediately re-call `EnableKeyword` (**78** global sites) 5 instructions later whenever weight > 0 — up to **22 redundant `ON → OFF → ON` keyword state flips per frame** on the same `Material` even during steady-state effects.
+10. **Defect #10 (v1.4.0 — In-Song Boss VFX Lag) — Zero Shader Warmup Callers + Stacked Full-Res URP RenderGraph Blits**: whole-binary scans confirm **0** callers of `Shader.WarmupAllShaders()` and `ShaderVariantCollection.WarmUp()` (causing first-time Boss PSO compile hitches), alongside **15** `Hub::AddRenderGraph` registrations and **30** `UniversalRenderer.CreateRenderGraphTexture` allocations (full-res `_SpecialScene_*_TempRT` dual-blit passes + 8-pass `JudgementLineMeshEffect` + 5-pass `BackgroundDiamond` + 6-RT `BlurRenderPass`). Full disassembly & equivalent code are in [docs/TECHNICAL_ANALYSIS.en.md](docs/TECHNICAL_ANALYSIS.en.md).
 
 ---
 
@@ -60,7 +62,7 @@ You can verify all claims directly against your own unmodified Steam installatio
    ```bash
    python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
    ```
-   Independently verifies SHA-256, PE sections, `0x4d9000` inverted branch bytes (`84 db 74 05`), whole-binary `0xE8` xrefs, missing `+0x1e8` cleanup in `GameScene::OnDestroy()`, leaked `RenderTexture` teardowns, and uncapped video RTs / FMOD `256×3` DSP config (`Summary: 8/8 checks verified against binary.`).
+   Independently verifies SHA-256, PE sections, `0x4d9000` inverted branch bytes (`84 db 74 05`), whole-binary `0xE8` xrefs, missing `+0x1e8` cleanup in `GameScene::OnDestroy()`, leaked `RenderTexture` teardowns, uncapped video RTs / FMOD `256×3` DSP config, all 12 Boss `SpecialScene_*` keyword thrashing sites (79/78), and 0 Shader warmup callers (`Summary: 10/10 checks verified against binary.`).
 3. **Unedited Live `v1.0.1` Telemetry (10-Second Gameplay Window + Scene Exit)**:
    ```text
    [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
@@ -70,7 +72,7 @@ You can verify all claims directly against your own unmodified Steam installatio
 
 ---
 
-## 9-Layer Fix Architecture (29 Hooks, 100% Judgment-Preserving)
+## 11-Layer Fix Architecture (36 Hooks, 100% Judgment-Preserving)
 
 ```mermaid
 flowchart LR
@@ -84,13 +86,15 @@ flowchart LR
     MenuPhys --> Flush
     Scene["GameScene::OnDestroy()<br/>(Song Exit / Retry / Unload)"] --> Reap["[Layer 6] Stop leaked 1000 Hz audio clock thread & dispose FMOD handle<br/>(isRunning=false -> mre.Set -> Join(500ms) -> Dispose)"]
     Video["VideoPlayer / Boss CG<br/>& RenderTexture Lifecycle"] --> VidFix["[Layer 7] Ensure skipOnDrop + cap oversized 2560×1440 RTs to screen (never skips videos)<br/>[Layer 8] Object.Destroy(rt) on C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect<br/>[Layer 9] Wine/CrossOver detection + optional FMOD DSP buffer override"]
+    BossVfx["GameScene::Update() /<br/>12 Boss SpecialScene_* VFX"] --> VfxFix["[Layer 10] Lossless Material LocalKeyword diff guard (22 OFF->ON flips/frame -> 0)<br/>[Layer 11] Optional allowlist resolution scaling for _SpecialScene_* / JudgementLine RenderGraph RTs"]
 ```
 
 ### Guaranteed 100% Vanilla Gameplay Judgment
 - **Zero Alteration to Gameplay Input**: Gameplay `MousePosition` packets (`CursorMode.Locked`) are **never coalesced, dropped, delayed, or modified** — every raw packet, exact `StopwatchTime`, `DeltaVector2Value`, Flick direction reversal (`FlickWindow.Clear()`), and `EvaluateChart()` tick executes identically to vanilla.
 - **Never Skips Videos**: Layer 7 strictly ensures `skipOnDrop=true` and caps oversized 2560×1440 offscreen RTs to screen resolution — all intros and Boss BGAs play in full.
 - **Layer 6 & Layer 8 Only Run on Teardown**: Run *after* vanilla `OnDestroy()` / `OnDisable()` — never touch active audio threads or live `RenderTexture`s, and automatically become no-ops if an upstream patch fixes the leak itself.
-- **Zero Hardcoded Offsets / Zero Obfuscated Symbols / Zero Background Threads**: All 29 hooks and runtime struct/field/enum layouts are discovered dynamically via public IL2CPP reflection; the init thread exits immediately after attaching hooks.
+- **Layer 10 Guarantees Zero Visual Difference**: Deferred `DisableKeyword` calls flush deterministically on `GameScene::Update()` exit (prior to `LateUpdate()` and rendering), `Unknown` states never suppress `EnableKeyword`, `IsKeywordEnabled` flushes before reading, and `set_shader` / `GameScene::OnDestroy()` clear cached state.
+- **Zero Hardcoded Offsets / Zero Obfuscated Symbols / Zero Background Threads**: All 36 hooks and runtime struct/field/enum layouts are discovered dynamically via public IL2CPP reflection; the init thread exits immediately after attaching hooks.
 
 ---
 
@@ -159,12 +163,12 @@ Grab `hid.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfPatch.zip` (or
 After launching the game, confirm `infalsus_perf_fix.log` contains:
 
 ```text
-In Falsus Performance Patch starting (hid.dll proxy)
+In Falsus Performance Patch v1.4.0 starting (hid.dll proxy)
 [INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 29 optimization hooks. Init thread exiting (0 background threads).
+[READY] Installed and activated 36 optimization hooks. Init thread exiting (0 background threads).
 ```
 
 *(When coexisting with BepInEx 6, the log also records `[INFO] BepInEx / CoreCLR environment active: ...` and `[INFO] BepInEx compat: UnityWndClass detected; ...`, confirming automatic startup synchronization.)*
@@ -189,6 +193,9 @@ In Falsus Performance Patch starting (hid.dll proxy)
 | `fix_rt_leak` | `1` | Layer 8 (default ON, lossless): `Object.Destroy()` leaked native `RenderTexture`s in `C2DVideoPlayer`, `GenericMeshVideoPlayer`, and `JudgementLineMeshEffect` |
 | `fmod_dsp_buffer_length` | `0` | Layer 9 (default OFF, optional): override FMOD DSP buffer length (`0` = vanilla `256`; e.g. `512` for Wine/CrossOver) |
 | `fmod_dsp_num_buffers` | `0` | Layer 9 (default OFF, optional): override FMOD DSP buffer count (`0` = vanilla `3`; e.g. `4` for Wine/CrossOver) |
+| `fix_boss_vfx_keyword_thrash` | `1` | Layer 10 (default ON, 100% lossless): eliminate per-frame `Material.DisableKeyword → EnableKeyword` thrashing in all 12 Boss `SpecialScene_*.Update()` controllers (up to 22 calls/frame → 0) |
+| `boss_vfx_rt_scale` | `100` | Layer 11 (default OFF = `100`, optional low-spec / CrossOver): resolution scale (`50`–`100`%) for `_SpecialScene_*_TempRT` & `_BlurHighQualityTemp` RenderGraph RTs |
+| `judgement_vfx_rt_scale` | `100` | Layer 11 (default OFF = `100`, optional): resolution scale (`50`–`100`%) for `JudgementLineMeshEffect` & `BackgroundDiamond` multi-pass blur RTs |
 | `il2cpp_init_grace_ms` | `300` | Grace delay (ms) after IL2CPP runtime signals ready (vanilla mode) |
 | `init_timeout_sec` | `60` | Startup timeout (seconds) waiting for `GameAssembly.dll` and assemblies (vanilla mode) |
 | `bepinex_compat_mode` | `auto` | BepInEx coexistence mode (`auto` = detect `doorstop_config.ini`/`coreclr.dll`, `1` = force window-wait, `0` = disable) |
@@ -217,6 +224,7 @@ clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_visual_batch.cpp -
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_audio_leak_fix.cpp -o /tmp/test_audio_leak_fix && /tmp/test_audio_leak_fix && rm -f /tmp/test_audio_leak_fix
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat && rm -f /tmp/test_bepinex_compat
 clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v13_features.cpp -o /tmp/test_v13_features && /tmp/test_v13_features && rm -f /tmp/test_v13_features
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v14_boss_vfx.cpp -o /tmp/test_v14_boss_vfx && /tmp/test_v14_boss_vfx && rm -f /tmp/test_v14_boss_vfx
 ```
 
 ---
