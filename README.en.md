@@ -7,8 +7,8 @@
 > A lightweight runtime performance & stability patch for **In Falsus** (Unity 6000 / IL2CPP, `v1.3.0`) that fixes:  
 > 1. **High-polling-rate mouse & BongoCat overlay FPS drops** (Layers 1–5)  
 > 2. **Multi-hour slowdown / OOM & CrossOver per-song A/V drift** (Layers 6 & 8: 1000 Hz audio thread leak + native `RenderTexture` leaks)  
-> 3. **Boss Challenge 2560×1440 CPU-decoded VP8 CG & VFX stutter** (Layer 7: lossless `skipOnDrop` + screen-capped video `RenderTexture`, never skips videos; optional low-spec height cap & downsampled blur)  
-> 4. **Wine / CrossOver FMOD DSP diagnostics & optional tuning** (Layer 9)  
+> 3. **Boss Challenge 2560×1440 CPU-decoded VP8 CG & VFX stutter** (Layer 7: `skipOnDrop` in known scenes other than startup and title and optional screen-capped video `RenderTexture`; optional lower height cap and downsampled blur)
+> 4. **FMOD high sample rate compatibility & optional DSP buffer tuning** (Layer 9)
 >
 > Supports **Windows**, **Linux / Steam Deck (Proton)**, and **macOS (CrossOver / Whisky / Wine)** — drop-in automatic activation, zero edits to original game files, **100% vanilla gameplay judgment preservation**, **conflict-free BepInEx 6 (IL2CPP) & multi-mod coexistence**, and immune to future obfuscation updates.
 
@@ -72,7 +72,7 @@ You can verify all claims directly against your own unmodified Steam installatio
 
 ---
 
-## 11-Layer Fix Architecture (36 Hooks, 100% Judgment-Preserving)
+## 11-Layer Fix Architecture (Up to 38 Hooks by Default, 100% Judgment-Preserving)
 
 ```mermaid
 flowchart LR
@@ -85,16 +85,16 @@ flowchart LR
     SkipPhys --> Flush["Flush final visual state before rendering<br/>[Layer 2] Focus-aware process-wide Cursor.set_* dedup (BongoCat-safe)"]
     MenuPhys --> Flush
     Scene["GameScene::OnDestroy()<br/>(Song Exit / Retry / Unload)"] --> Reap["[Layer 6] Stop leaked 1000 Hz audio clock thread & dispose FMOD handle<br/>(isRunning=false -> mre.Set -> Join(500ms) -> Dispose)"]
-    Video["VideoPlayer / Boss CG<br/>& RenderTexture Lifecycle"] --> VidFix["[Layer 7] Ensure skipOnDrop + cap oversized 2560×1440 RTs to screen (never skips videos)<br/>[Layer 8] Object.Destroy(rt) on C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect<br/>[Layer 9] Wine/CrossOver detection + optional FMOD DSP buffer override"]
+    Video["VideoPlayer / Boss CG<br/>& RenderTexture Lifecycle"] --> VidFix["[Layer 7] Enable skipOnDrop in known scenes other than startup and title + optionally cap oversized video RTs<br/>[Layer 8] Object.Destroy(rt) on C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect<br/>[Layer 9] FMOD high sample rate compatibility (192 kHz mixer limit) + optional DSP buffer override"]
     BossVfx["GameScene::Update() /<br/>12 Boss SpecialScene_* VFX"] --> VfxFix["[Layer 10] Lossless Material LocalKeyword diff guard (22 OFF->ON flips/frame -> 0)<br/>[Layer 11] Optional allowlist resolution scaling for _SpecialScene_* / JudgementLine RenderGraph RTs"]
 ```
 
 ### Guaranteed 100% Vanilla Gameplay Judgment
 - **Zero Alteration to Gameplay Input**: Gameplay `MousePosition` packets (`CursorMode.Locked`) are **never coalesced, dropped, delayed, or modified** — every raw packet, exact `StopwatchTime`, `DeltaVector2Value`, Flick direction reversal (`FlickWindow.Clear()`), and `EvaluateChart()` tick executes identically to vanilla.
-- **Never Skips Videos**: Layer 7 strictly ensures `skipOnDrop=true` and caps oversized 2560×1440 offscreen RTs to screen resolution — all intros and Boss BGAs play in full.
+- **Does not skip entire videos**: Layer 7 lets players drop frames when playback falls behind (`skipOnDrop=true`), except in the startup and title scenes, for the title background clip `Main-Title-Bg-V3-Loop`, or when the scene or clip is unknown. Existing options still control video `RenderTexture` capping independently.
 - **Layer 6 & Layer 8 Only Run on Teardown**: Run *after* vanilla `OnDestroy()` / `OnDisable()` — never touch active audio threads or live `RenderTexture`s, and automatically become no-ops if an upstream patch fixes the leak itself.
 - **Layer 10 Guarantees Zero Visual Difference**: Deferred `DisableKeyword` calls flush deterministically on `GameScene::Update()` exit (prior to `LateUpdate()` and rendering), `Unknown` states never suppress `EnableKeyword`, `IsKeywordEnabled` flushes before reading, and `set_shader` / `GameScene::OnDestroy()` clear cached state.
-- **Zero Hardcoded Offsets / Zero Obfuscated Symbols / Zero Background Threads**: All 36 hooks and runtime struct/field/enum layouts are discovered dynamically via public IL2CPP reflection; the init thread exits immediately after attaching hooks.
+- **Zero Hardcoded Offsets / Zero Obfuscated Symbols / Zero Background Threads**: Hook targets and runtime struct/field/enum layouts are discovered dynamically via public IL2CPP reflection; the init thread exits immediately after attaching hooks.
 
 ---
 
@@ -160,7 +160,7 @@ Grab `hid.dll` and `infalsus_perf_fix.ini` from `dist/InFalsusPerfPatch.zip` (or
 
 ## Verification & Configuration
 
-After launching the game, confirm `infalsus_perf_fix.log` contains:
+After launching the game, see the startup log in `infalsus_perf_fix.log`. The number of installed hooks depends on configuration and symbol resolution:
 
 ```text
 In Falsus Performance Patch v1.4.0 starting (hid.dll proxy)
@@ -168,10 +168,14 @@ In Falsus Performance Patch v1.4.0 starting (hid.dll proxy)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 36 optimization hooks. Init thread exiting (0 background threads).
+[READY] Installed and activated 38 optimization hooks. Init thread exiting (0 background threads).
 ```
 
 *(When coexisting with BepInEx 6, the log also records `[INFO] BepInEx / CoreCLR environment active: ...` and `[INFO] BepInEx compat: UnityWndClass detected; ...`, confirming automatic startup synchronization.)*
+
+### FMOD high sample rate compatibility
+
+With the patch enabled, a successful `FMOD.System.getDriverInfo` result above 192000 Hz is reported to the game as 192000 Hz, so the game uses a valid FMOD software mixer rate and matching audio clock rate. The patch does not set the ASIO hardware rate directly; FMOD may still negotiate a device rate when opening the output. Set `INFALSUS_PERFPATCH_FMOD_TRACE=1` before launch to enable optional initialization tracing.
 
 ### `infalsus_perf_fix.ini` Settings
 
@@ -186,9 +190,9 @@ In Falsus Performance Patch v1.4.0 starting (hid.dll proxy)
 | `coalesce_menu_mouse` | `1` | Layer 4: coalesce consecutive `MousePosition` events per frame in unlocked menus only (gameplay never coalesced) |
 | `batch_gameplay_visuals` | `1` | Layer 5: batch/deduplicate redundant per-packet cursor `Transform` (with read-after-write `get_position` coherence), `Component.transform`, and `Material` writes during gameplay |
 | `fix_audio_thread_leak` | `1` | Layer 6: stop leaked 1000 Hz audio clock thread & dispose FMOD handle in `GameScene::OnDestroy()` |
-| `optimize_video_player` | `1` | Layer 7A (default ON, lossless): enforce `VideoPlayer.skipOnDrop=true` and enable video `RenderTexture` resolution cap (**never skips videos**) |
-| `video_rt_cap_to_screen` | `1` | Layer 7A (default ON, lossless): cap oversized 2560×1440 video `RenderTexture`s to current screen resolution |
-| `video_rt_max_height` | `0` | Layer 7B (default OFF, optional): hard max height for video `RenderTexture`s (`0` = screen cap only; e.g. `720` or `540`) |
+| `optimize_video_player` | `1` | Layer 7A (default ON): enable `skipOnDrop` only for known scenes and clips outside the startup/title exceptions above, and allow video `RenderTexture` capping via the options below |
+| `video_rt_cap_to_screen` | `1` | Layer 7A (default ON): when `optimize_video_player` is enabled, scale oversized `VideoPlayer.targetTexture` assignments down to fit the current screen, preserving aspect ratio. Not limited to Boss CGs; the `skipOnDrop` exceptions do not apply to this cap. |
+| `video_rt_max_height` | `0` | Layer 7B (default OFF): optional additional height limit (e.g. `720` or `540`), usable with or without the screen cap. `0` disables only the additional height limit. |
 | `reduce_post_process_blur` | `0` | Layer 7B (default OFF, optional): force `BlurRendererFeature` downsampled blur path instead of full-res HQ blur |
 | `fix_rt_leak` | `1` | Layer 8 (default ON, lossless): `Object.Destroy()` leaked native `RenderTexture`s in `C2DVideoPlayer`, `GenericMeshVideoPlayer`, and `JudgementLineMeshEffect` |
 | `fmod_dsp_buffer_length` | `0` | Layer 9 (default OFF, optional): override FMOD DSP buffer length (`0` = vanilla `256`; e.g. `512` for Wine/CrossOver) |

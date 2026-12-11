@@ -106,6 +106,9 @@ bool Il2CppReflect::Init(HMODULE gameAssembly) {
     array_header_size_ = reinterpret_cast<FnArrayHeaderSize>(resolve("il2cpp_array_object_header_size"));
     array_length_ = reinterpret_cast<FnArrayLength>(resolve("il2cpp_array_length"));
 
+    string_chars_ = reinterpret_cast<decltype(string_chars_)>(resolve("il2cpp_string_chars"));
+    string_length_ = reinterpret_cast<decltype(string_length_)>(resolve("il2cpp_string_length"));
+
     return IsReady();
 }
 
@@ -171,6 +174,14 @@ int32_t Il2CppReflect::GetArrayElementSize(Il2CppClass* elemClass) const {
         return class_value_size_(elemClass, &align);
     }
     return -1;
+}
+
+std::u16string_view Il2CppReflect::ReadString(const Il2CppString* str) const {
+    if (!str || !CanReadStrings()) return {};
+    const int32_t length = string_length_(str);
+    if (length <= 0) return {};
+    const char16_t* chars = string_chars_(str);
+    return chars ? std::u16string_view(chars, static_cast<size_t>(length)) : std::u16string_view{};
 }
 
 const Il2CppImage* Il2CppReflect::GetCorlib() const {

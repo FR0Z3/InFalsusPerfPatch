@@ -71,6 +71,13 @@ struct ReflectionAnchors {
 
     const char* nsFmod = "FMOD";
     const char* clsFmodSystem = "System";
+    const char* mtdGetNumDrivers = "getNumDrivers";
+    const char* mtdGetDriverInfo = "getDriverInfo";
+    const char* mtdSetOutput = "setOutput";
+    const char* mtdSetDriver = "setDriver";
+    const char* mtdSetSoftwareFormat = "setSoftwareFormat";
+    const char* mtdGetDspBufferSize = "getDSPBufferSize";
+    const char* mtdInit = "init";
     const char* mtdSetDspBufferSize = "setDSPBufferSize";
 
     const char* nsThreading = "System.Threading";
@@ -116,6 +123,12 @@ struct ReflectionAnchors {
 
     const char* clsComponent = "Component";
     const char* mtdGetTransform = "get_transform";
+    const char* mtdGetGameObject = "get_gameObject";
+    const char* clsGameObject = "GameObject";
+    const char* mtdGetScene = "get_scene";
+    const char* nsSceneManagement = "UnityEngine.SceneManagement";
+    const char* clsScene = "Scene";
+    const char* mtdGetName = "get_name";
 
     const char* clsRenderTexture = "RenderTexture";
     const char* mtdRtGetWidth = "get_width";
@@ -129,6 +142,7 @@ struct ReflectionAnchors {
     const char* mtdVpSetTargetTexture = "set_targetTexture";
     const char* mtdVpPrepare = "Prepare";
     const char* mtdVpPlay = "Play";
+    const char* mtdVpGetClip = "get_clip";
     const char* mtdVpGetSkipOnDrop = "get_skipOnDrop";
     const char* mtdVpSetSkipOnDrop = "set_skipOnDrop";
 
@@ -172,6 +186,12 @@ struct Il2CppRay {
 };
 static_assert(sizeof(Il2CppRay) == 24, "UnityEngine.Ray must be 24 bytes");
 
+// Unity 6000.3 x64: Scene wraps a single 32-bit SceneHandle. Validate its size at runtime.
+struct Il2CppScene {
+    int32_t handle;
+};
+static_assert(sizeof(Il2CppScene) == 4, "UnityEngine.SceneManagement.Scene must be 4 bytes");
+
 // Exact IL2CPP x64 calling signatures
 using FnInputManagerUpdate = void (*)(void* self, void* method);
 using FnOnInputSystemEvent = void (*)(void* self, void* eventPtr, void* device, void* method);
@@ -203,6 +223,9 @@ using FnRtGetDim = int32_t (*)(void* self, void* method);
 using FnRtSetDim = void (*)(void* self, int32_t value, void* method);
 using FnRtRelease = void (*)(void* self, void* method);
 using FnVpSetTargetTexture = void (*)(void* self, void* rt, void* method);
+using FnComponentGetGameObject = void* (*)(void* self, const MethodInfo* method);
+using FnGameObjectGetScene = Il2CppScene (*)(void* self, const MethodInfo* method);
+using FnSceneGetName = Il2CppString* (*)(Il2CppScene* self, const MethodInfo* method);
 using FnVpGetSkipOnDrop = uint8_t (*)(void* self, void* method);
 using FnVpSetSkipOnDrop = void (*)(void* self, uint8_t value, void* method);
 using FnSetBlur3 = void (*)(void* self, int32_t layerIndex, float blurAmount, uint8_t isHigherResolution, void* method);
@@ -273,6 +296,13 @@ FnRtSetDim g_fn_rt_set_width = nullptr;
 FnRtGetDim g_fn_rt_get_height = nullptr;
 FnRtSetDim g_fn_rt_set_height = nullptr;
 FnRtRelease g_fn_rt_release = nullptr;
+FnComponentGetGameObject g_fn_component_get_game_object = nullptr;
+FnGameObjectGetScene g_fn_game_object_get_scene = nullptr;
+FnSceneGetName g_fn_scene_get_name = nullptr;
+using FnVpGetClip = void* (*)(void* self, const MethodInfo* method);
+using FnObjectGetName = Il2CppString* (*)(void* self, const MethodInfo* method);
+FnVpGetClip g_fn_vp_get_clip = nullptr;
+FnObjectGetName g_fn_object_get_name = nullptr;
 FnVpGetSkipOnDrop g_fn_vp_get_skip_on_drop = nullptr;
 FnVpSetSkipOnDrop g_fn_vp_set_skip_on_drop = nullptr;
 FnMreSlimSet g_fn_mre_set = nullptr;
@@ -1252,11 +1282,55 @@ void* Hook_Component_get_transform(void* self, void* method) {
     return g_orig_component_get_transform(self, method);
 }
 
-void EnsureVideoSkipOnDrop(void* videoPlayer) {
-    if (!g_cfg.enabled || !g_cfg.optimize_video_player || !videoPlayer || !g_fn_vp_set_skip_on_drop) {
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+template <size_t N>
+void CopyVideoTraceName(std::u16string_view name, char (&out)[N]) {
+    size_t i = 0;
+    for (const auto ch : name) {
+        if (i == N - 1) break;
+        out[i++] = ch >= 32 && ch <= 126 ? static_cast<char>(ch) : '?';
+    }
+    out[i] = '\0';
+}
+#endif
+
+void EnsureVideoSkipOnDrop(void* videoPlayer, unsigned traceId) {
+    if (!g_cfg.enabled || !g_cfg.optimize_video_player || !g_fn_vp_set_skip_on_drop ||
+        !g_fn_component_get_game_object || !g_fn_game_object_get_scene || !g_fn_scene_get_name ||
+        !g_fn_vp_get_clip || !g_fn_object_get_name || g_unity_obj_cached_ptr_offset < 0 || !IsUnityObjectAlive(videoPlayer)) {
         return;
     }
+
+    // Use the player's owning scene, not the active scene (the game loads scenes additively).
+    void* gameObject = g_fn_component_get_game_object(videoPlayer, nullptr);
+    if (!IsUnityObjectAlive(gameObject)) return;
+    Il2CppScene scene = g_fn_game_object_get_scene(gameObject, nullptr);
+    const auto* sceneNameString = g_fn_scene_get_name(&scene, nullptr);
+    void* clip = g_fn_vp_get_clip(videoPlayer, nullptr);
+    const auto* clipNameString = IsUnityObjectAlive(clip) ? g_fn_object_get_name(clip, nullptr) : nullptr;
+    const auto sceneName = g_il2cpp.ReadString(sceneNameString);
+    const auto clipName = g_il2cpp.ReadString(clipNameString);
+    const bool forceAllowed = mousefix::CanForceVideoSkipOnDrop(sceneName, clipName);
+
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+    if (traceId) {
+        char sceneText[96];
+        char clipText[128];
+        CopyVideoTraceName(sceneName, sceneText);
+        CopyVideoTraceName(clipName, clipText);
+        PerfFixLog("[Video trace %u] scene=%s clip=%s policy=%s", traceId,
+                   sceneText[0] ? sceneText : "<unknown>", clipText[0] ? clipText : "<unknown>",
+                   forceAllowed ? "eligible" : "preserve");
+    }
+#else
+    (void)traceId;
+#endif
+
+    if (!forceAllowed) return;
     if (!g_fn_vp_get_skip_on_drop || g_fn_vp_get_skip_on_drop(videoPlayer, nullptr) == 0) {
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+        if (traceId) PerfFixLog("[Video trace %u] write skipOnDrop=true", traceId);
+#endif
         g_fn_vp_set_skip_on_drop(videoPlayer, 1, nullptr);
     }
 }
@@ -1287,14 +1361,37 @@ void Hook_VideoPlayer_set_targetTexture(void* self, void* rt, void* method) {
     g_orig_vp_set_target_texture(self, rt, method);
 }
 
+void RunVideoLifecycleHook(void* self, void* method, FnVoidSelf original, const char* api) {
+    unsigned traceId = 0;
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+    // Enough to cover startup/title without logging every later gameplay video.
+    static std::atomic<unsigned> calls{0};
+    if (g_cfg.enabled && g_cfg.optimize_video_player && calls.load(std::memory_order_relaxed) < 24) {
+        const unsigned i = calls.fetch_add(1, std::memory_order_relaxed);
+        if (i < 24) {
+            traceId = i + 1;
+            PerfFixLog("[Video trace %u] %s enter", traceId, api);
+        }
+    }
+#else
+    (void)api;
+#endif
+    EnsureVideoSkipOnDrop(self, traceId);
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+    if (traceId) PerfFixLog("[Video trace %u] %s call original", traceId, api);
+#endif
+    original(self, method);
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+    if (traceId) PerfFixLog("[Video trace %u] %s returned", traceId, api);
+#endif
+}
+
 void Hook_VideoPlayer_Prepare(void* self, void* method) {
-    EnsureVideoSkipOnDrop(self);
-    g_orig_vp_prepare(self, method);
+    RunVideoLifecycleHook(self, method, g_orig_vp_prepare, "Prepare");
 }
 
 void Hook_VideoPlayer_Play(void* self, void* method) {
-    EnsureVideoSkipOnDrop(self);
-    g_orig_vp_play(self, method);
+    RunVideoLifecycleHook(self, method, g_orig_vp_play, "Play");
 }
 
 void Hook_RuntimeRendererFeaturesAccess_SetBlur(void* self,
@@ -1372,6 +1469,136 @@ int32_t Hook_FmodSystem_setDSPBufferSize(void* selfPtr,
                    bufferLength, numBuffers);
     }
     return g_orig_fmod_set_dsp_buffer(selfPtr, effLen, effNum, method);
+}
+
+bool FmodInitTraceRequested() {
+    wchar_t value[2] = {};
+    return GetEnvironmentVariableW(L"INFALSUS_PERFPATCH_FMOD_TRACE", value, 2) == 1 && value[0] == L'1';
+}
+
+// These hooks observe the game's FMOD.System wrappers, not the driver or mixer thread.
+// Do not make extra FMOD calls: even a driver query can change enumeration state.
+struct FmodInitTrace {
+    const char* api;
+    const DWORD thread = GetCurrentThreadId();
+    const ULONGLONG start = GetTickCount64();
+
+    unsigned long long ElapsedMs() const {
+        return static_cast<unsigned long long>(GetTickCount64() - start);
+    }
+};
+
+using FnFmodGetNumDrivers = int32_t (*)(void*, int32_t*, void*);
+using FnFmodGetDriverInfo = int32_t (*)(void*, int32_t, void*, int32_t, void*, int32_t*, int32_t*, int32_t*, void*);
+using FnFmodSetOutput = int32_t (*)(void*, int32_t, void*);
+using FnFmodSetDriver = int32_t (*)(void*, int32_t, void*);
+using FnFmodSetSoftwareFormat = int32_t (*)(void*, int32_t, int32_t, int32_t, void*);
+using FnFmodGetDspBufferSize = int32_t (*)(void*, uint32_t*, int32_t*, void*);
+using FnFmodInit = int32_t (*)(void*, int32_t, uint32_t, void*, void*);
+
+FnFmodGetNumDrivers g_orig_fmod_get_num_drivers = nullptr;
+FnFmodGetDriverInfo g_orig_fmod_get_driver_info = nullptr;
+FnFmodSetOutput g_orig_fmod_set_output = nullptr;
+FnFmodSetDriver g_orig_fmod_set_driver = nullptr;
+FnFmodSetSoftwareFormat g_orig_fmod_set_software_format = nullptr;
+FnFmodGetDspBufferSize g_orig_fmod_get_dsp_buffer = nullptr;
+FnFmodInit g_orig_fmod_init = nullptr;
+bool g_fmod_init_trace_enabled = false;
+
+// The game reuses this rate for both setSoftwareFormat and its audio clock.
+// Limit the value passed to the game, not the ASIO driver or hardware clock.
+constexpr int32_t kFmodMaxSoftwareRateHz = 192000;
+
+int32_t Hook_FmodGetNumDrivers(void* self, int32_t* count, void* method) {
+    const FmodInitTrace trace{"getNumDrivers"};
+    PerfFixLog("[FMOD trace] tid=%lu %s enter", trace.thread, trace.api);
+    const int32_t result = g_orig_fmod_get_num_drivers(self, count, method);
+    if (result == 0 && count) {
+        PerfFixLog("[FMOD trace] tid=%lu %s exit result=%d count=%d elapsed_ms=%llu",
+                   trace.thread, trace.api, result, *count, trace.ElapsedMs());
+    } else {
+        PerfFixLog("[FMOD trace] tid=%lu %s exit result=%d elapsed_ms=%llu",
+                   trace.thread, trace.api, result, trace.ElapsedMs());
+    }
+    return result;
+}
+
+int32_t Hook_FmodGetDriverInfo(void* self, int32_t id, void* name, int32_t nameLen,
+                               void* guid, int32_t* rate, int32_t* mode, int32_t* channels, void* method) {
+    const bool traceEnabled = g_fmod_init_trace_enabled;
+    const FmodInitTrace trace{"getDriverInfo"};
+    if (traceEnabled) {
+        PerfFixLog("[FMOD trace] tid=%lu %s enter id=%d", trace.thread, trace.api, id);
+    }
+    const int32_t result = g_orig_fmod_get_driver_info(self, id, name, nameLen, guid, rate, mode, channels, method);
+    if (g_cfg.enabled && result == 0 && rate && *rate > kFmodMaxSoftwareRateHz) {
+        const int32_t deviceRate = *rate;
+        *rate = kFmodMaxSoftwareRateHz;
+        PerfFixLog("[FMOD compatibility] driver_index=%d reported_rate_hz=%d game_rate_hz=%d (capped at FMOD 192 kHz limit)",
+                   id, deviceRate, kFmodMaxSoftwareRateHz);
+    }
+    if (traceEnabled) {
+        if (result == 0 && rate && mode && channels) {
+            PerfFixLog("[FMOD trace] tid=%lu %s exit id=%d result=%d reported_rate_hz=%d speaker_mode=%d channels=%d elapsed_ms=%llu",
+                       trace.thread, trace.api, id, result, *rate, *mode, *channels, trace.ElapsedMs());
+        } else {
+            PerfFixLog("[FMOD trace] tid=%lu %s exit id=%d result=%d elapsed_ms=%llu",
+                       trace.thread, trace.api, id, result, trace.ElapsedMs());
+        }
+    }
+    return result;
+}
+
+int32_t Hook_FmodSetOutput(void* self, int32_t output, void* method) {
+    const FmodInitTrace trace{"setOutput"};
+    PerfFixLog("[FMOD trace] tid=%lu %s enter output_type=%d", trace.thread, trace.api, output);
+    const int32_t result = g_orig_fmod_set_output(self, output, method);
+    PerfFixLog("[FMOD trace] tid=%lu %s exit output_type=%d result=%d elapsed_ms=%llu",
+               trace.thread, trace.api, output, result, trace.ElapsedMs());
+    return result;
+}
+
+int32_t Hook_FmodSetDriver(void* self, int32_t driver, void* method) {
+    const FmodInitTrace trace{"setDriver"};
+    PerfFixLog("[FMOD trace] tid=%lu %s enter driver_index=%d", trace.thread, trace.api, driver);
+    const int32_t result = g_orig_fmod_set_driver(self, driver, method);
+    PerfFixLog("[FMOD trace] tid=%lu %s exit driver_index=%d result=%d elapsed_ms=%llu",
+               trace.thread, trace.api, driver, result, trace.ElapsedMs());
+    return result;
+}
+
+int32_t Hook_FmodSetSoftwareFormat(void* self, int32_t rate, int32_t mode, int32_t rawSpeakers, void* method) {
+    const FmodInitTrace trace{"setSoftwareFormat"};
+    PerfFixLog("[FMOD trace] tid=%lu %s enter requested_rate_hz=%d speaker_mode=%d raw_speakers=%d",
+               trace.thread, trace.api, rate, mode, rawSpeakers);
+    const int32_t result = g_orig_fmod_set_software_format(self, rate, mode, rawSpeakers, method);
+    PerfFixLog("[FMOD trace] tid=%lu %s exit requested_rate_hz=%d result=%d elapsed_ms=%llu",
+               trace.thread, trace.api, rate, result, trace.ElapsedMs());
+    return result;
+}
+
+int32_t Hook_FmodGetDspBufferSize(void* self, uint32_t* length, int32_t* count, void* method) {
+    const FmodInitTrace trace{"getDSPBufferSize"};
+    PerfFixLog("[FMOD trace] tid=%lu %s enter", trace.thread, trace.api);
+    const int32_t result = g_orig_fmod_get_dsp_buffer(self, length, count, method);
+    if (result == 0 && length && count) {
+        PerfFixLog("[FMOD trace] tid=%lu %s exit result=%d buffer=%ux%d elapsed_ms=%llu",
+                   trace.thread, trace.api, result, *length, *count, trace.ElapsedMs());
+    } else {
+        PerfFixLog("[FMOD trace] tid=%lu %s exit result=%d elapsed_ms=%llu",
+                   trace.thread, trace.api, result, trace.ElapsedMs());
+    }
+    return result;
+}
+
+int32_t Hook_FmodInit(void* self, int32_t maxChannels, uint32_t flags, void* extraDriverData, void* method) {
+    const FmodInitTrace trace{"init"};
+    PerfFixLog("[FMOD trace] tid=%lu %s enter max_channels=%d flags=0x%x",
+               trace.thread, trace.api, maxChannels, flags);
+    const int32_t result = g_orig_fmod_init(self, maxChannels, flags, extraDriverData, method);
+    PerfFixLog("[FMOD trace] tid=%lu %s exit result=%d elapsed_ms=%llu",
+               trace.thread, trace.api, result, trace.ElapsedMs());
+    return result;
 }
 
 const char* DetectWineVersion() {
@@ -2022,6 +2249,14 @@ DWORD WINAPI InitThreadProc(LPVOID) {
     void* fnVpPlay = nullptr;
     void* fnSetBlur = nullptr;
     void* fnFmodSetDspBuffer = nullptr;
+    void* fnFmodGetNumDrivers = nullptr;
+    void* fnFmodGetDriverInfo = nullptr;
+    void* fnFmodSetOutput = nullptr;
+    void* fnFmodSetDriver = nullptr;
+    void* fnFmodSetSoftwareFormat = nullptr;
+    void* fnFmodGetDspBuffer = nullptr;
+    void* fnFmodInit = nullptr;
+    bool traceFmodInit = false;
     void* fnMatDisableLocalKw = nullptr;
     void* fnMatEnableLocalKw = nullptr;
     void* fnMatSetLocalKw = nullptr;
@@ -2153,6 +2388,25 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetSkipOnDrop, 0));
             g_fn_vp_set_skip_on_drop = reinterpret_cast<FnVpSetSkipOnDrop>(
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpSetSkipOnDrop, 1));
+
+            g_fn_vp_get_clip = reinterpret_cast<FnVpGetClip>(
+                g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetClip, 0));
+            g_fn_object_get_name = reinterpret_cast<FnObjectGetName>(
+                g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsUnityObject, kAnchors.mtdGetName, 0));
+
+            const MethodInfo* getScene = g_il2cpp.FindMethodInfo(
+                coreImg, kAnchors.nsUnity, kAnchors.clsGameObject, kAnchors.mtdGetScene, 0);
+            Il2CppClass* sceneClass = g_il2cpp.FindClass(coreImg, kAnchors.nsSceneManagement, kAnchors.clsScene);
+            if (getScene && sceneClass && g_il2cpp.GetMethodReturnClass(getScene) == sceneClass &&
+                g_il2cpp.GetArrayElementSize(sceneClass) == static_cast<int32_t>(sizeof(Il2CppScene)) &&
+                g_il2cpp.CanReadStrings()) {
+                g_fn_component_get_game_object = reinterpret_cast<FnComponentGetGameObject>(
+                    g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsComponent, kAnchors.mtdGetGameObject, 0));
+                g_fn_game_object_get_scene = reinterpret_cast<FnGameObjectGetScene>(
+                    g_il2cpp.GetValidatedMethodPointer(getScene, "GameObject.get_scene"));
+                g_fn_scene_get_name = reinterpret_cast<FnSceneGetName>(
+                    g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsSceneManagement, kAnchors.clsScene, kAnchors.mtdGetName, 0));
+            }
         }
 
         if (const Il2CppImage* renderImg = g_il2cpp.FindImage(kAnchors.imgGameCommonRendering)) {
@@ -2160,9 +2414,26 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                 renderImg, kAnchors.nsGameCommonRendering, kAnchors.clsRuntimeRendererFeaturesAccess, kAnchors.mtdSetBlur, 3);
         }
 
+        traceFmodInit = FmodInitTraceRequested();
         if (const Il2CppImage* fmodImg = g_il2cpp.FindImage(kAnchors.imgFmodUnity)) {
             fnFmodSetDspBuffer = g_il2cpp.ResolveMethodPointer(
                 fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetDspBufferSize, 2);
+            fnFmodGetDriverInfo = g_il2cpp.ResolveMethodPointer(
+                fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdGetDriverInfo, 7);
+            if (traceFmodInit) {
+                fnFmodGetNumDrivers = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdGetNumDrivers, 1);
+                fnFmodSetOutput = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetOutput, 1);
+                fnFmodSetDriver = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetDriver, 1);
+                fnFmodSetSoftwareFormat = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetSoftwareFormat, 3);
+                fnFmodGetDspBuffer = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdGetDspBufferSize, 2);
+                fnFmodInit = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdInit, 3);
+            }
         }
 
         if (const Il2CppImage* urpImg = g_il2cpp.FindImage(kAnchors.imgUrpRuntime)) {
@@ -2185,6 +2456,10 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         }
 
         DiscoverDynamicLayouts(g_il2cpp, coreImg, gameImg, gameInputImg, miGetCursorLockMode);
+        if (g_cfg.optimize_video_player && (!g_fn_component_get_game_object || !g_fn_game_object_get_scene ||
+            !g_fn_scene_get_name || !g_fn_vp_get_clip || !g_fn_object_get_name || g_unity_obj_cached_ptr_offset < 0)) {
+            PerfFixLog("[WARN] Layer 7: cannot resolve VideoPlayer scene/clip identity; leaving skipOnDrop unchanged.");
+        }
     }
 
     if (g_stop_init.load(std::memory_order_acquire)) {
@@ -2391,6 +2666,39 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         if (TryCreateHook("FMOD.System.setDSPBufferSize", fnFmodSetDspBuffer,
                           reinterpret_cast<void*>(&Hook_FmodSystem_setDSPBufferSize),
                           reinterpret_cast<void**>(&g_orig_fmod_set_dsp_buffer))) ++installed;
+    }
+
+    g_fmod_init_trace_enabled = traceFmodInit;
+    const bool fmodRateHook = fnFmodGetDriverInfo &&
+        TryCreateHook("FMOD.System.getDriverInfo [rate compatibility]", fnFmodGetDriverInfo,
+                      reinterpret_cast<void*>(&Hook_FmodGetDriverInfo),
+                      reinterpret_cast<void**>(&g_orig_fmod_get_driver_info));
+    if (fmodRateHook) ++installed;
+    if (!fmodRateHook) {
+        PerfFixLog("[WARN] FMOD sample-rate compatibility hook unavailable.");
+    }
+
+    if (traceFmodInit) {
+        int traceHooks = fmodRateHook ? 1 : 0;
+        if (fnFmodGetNumDrivers && TryCreateHook("FMOD.System.getNumDrivers [trace]", fnFmodGetNumDrivers,
+                                                 reinterpret_cast<void*>(&Hook_FmodGetNumDrivers),
+                                                 reinterpret_cast<void**>(&g_orig_fmod_get_num_drivers))) ++traceHooks;
+        if (fnFmodSetOutput && TryCreateHook("FMOD.System.setOutput [trace]", fnFmodSetOutput,
+                                              reinterpret_cast<void*>(&Hook_FmodSetOutput),
+                                              reinterpret_cast<void**>(&g_orig_fmod_set_output))) ++traceHooks;
+        if (fnFmodSetDriver && TryCreateHook("FMOD.System.setDriver [trace]", fnFmodSetDriver,
+                                              reinterpret_cast<void*>(&Hook_FmodSetDriver),
+                                              reinterpret_cast<void**>(&g_orig_fmod_set_driver))) ++traceHooks;
+        if (fnFmodSetSoftwareFormat && TryCreateHook("FMOD.System.setSoftwareFormat [trace]", fnFmodSetSoftwareFormat,
+                                                      reinterpret_cast<void*>(&Hook_FmodSetSoftwareFormat),
+                                                      reinterpret_cast<void**>(&g_orig_fmod_set_software_format))) ++traceHooks;
+        if (fnFmodGetDspBuffer && TryCreateHook("FMOD.System.getDSPBufferSize [trace]", fnFmodGetDspBuffer,
+                                                 reinterpret_cast<void*>(&Hook_FmodGetDspBufferSize),
+                                                 reinterpret_cast<void**>(&g_orig_fmod_get_dsp_buffer))) ++traceHooks;
+        if (fnFmodInit && TryCreateHook("FMOD.System.init [trace]", fnFmodInit,
+                                        reinterpret_cast<void*>(&Hook_FmodInit),
+                                        reinterpret_cast<void**>(&g_orig_fmod_init))) ++traceHooks;
+        PerfFixLog("[INFO] FMOD init tracing requested: registered %d/7 trace points.", traceHooks);
     }
 
     MH_STATUS enSt = MH_EnableHook(MH_ALL_HOOKS);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string_view>
 
 namespace mousefix {
 
@@ -12,6 +13,14 @@ constexpr int32_t kMinFmodDspBufferLength = 256;
 constexpr int32_t kMaxFmodDspBufferLength = 2048;
 constexpr int32_t kMinFmodDspNumBuffers = 2;
 constexpr int32_t kMaxFmodDspNumBuffers = 8;
+
+inline constexpr bool CanForceVideoSkipOnDrop(std::u16string_view sceneName, std::u16string_view clipName) {
+    // Addressables can load the title under a generated scene name. Match the
+    // observed VideoClip name as well, and do not force the setting if either is unknown.
+    return !sceneName.empty() && !clipName.empty() &&
+           sceneName != u"StartUpScene" && sceneName != u"TitleScene" &&
+           clipName != u"Main-Title-Bg-V3-Loop";
+}
 
 inline int32_t ClampVideoMaxHeight(int32_t val) {
     if (val <= 0) return 0;

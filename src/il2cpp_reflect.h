@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 struct Il2CppDomain;
 struct Il2CppAssembly;
@@ -15,6 +16,7 @@ struct MethodInfo;
 struct FieldInfo;
 struct Il2CppType;
 struct Il2CppArray;
+struct Il2CppString;
 
 struct RingBufferFields {
     int32_t offArray = -1;
@@ -46,6 +48,9 @@ public:
     int32_t GetArrayHeaderSize() const;
     uint32_t GetArrayLength(const Il2CppArray* arr) const;
     int32_t GetArrayElementSize(Il2CppClass* elemClass) const;
+
+    bool CanReadStrings() const { return string_chars_ && string_length_; }
+    std::u16string_view ReadString(const Il2CppString* str) const;
 
     const Il2CppImage* GetCorlib() const;
     const Il2CppImage* FindImage(const char* imageName) const;
@@ -168,6 +173,8 @@ private:
     FnObjectHeaderSize object_header_size_ = nullptr;
     FnArrayHeaderSize array_header_size_ = nullptr;
     FnArrayLength array_length_ = nullptr;
+    const char16_t* (*string_chars_)(const Il2CppString*) = nullptr;
+    int32_t (*string_length_)(const Il2CppString*) = nullptr;
 
     uintptr_t module_base_ = 0;
     size_t module_size_ = 0;
