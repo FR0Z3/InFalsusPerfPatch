@@ -3,7 +3,7 @@
 In Falsus (v1.0.7b / Steam BuildID 26151514) Read-Only Static Bug Verifier
 =========================================================================
 
-Independently verifies all 10 performance defects directly against a local copy
+Independently verifies all 11 performance & stability defects directly against a local copy
 of `GameAssembly.dll` using only Python 3's standard library.
 
 - Strictly read-only: never modifies game files, never executes game code.
@@ -69,6 +69,8 @@ RVA = {
     "VideoPlayer::set_targetTexture": 0x25C4640,
     "VideoPlayer::set_skipOnDrop": 0x25C3EC0,
     "FMOD.System::setDSPBufferSize": 0x43BD30,
+    "FMOD.System::getDriverInfo": 0x43B6E0,
+    "FMOD.System::setSoftwareFormat": 0x43C050,
     "Material::DisableKeyword(LocalKeyword)": 0x21A7930,
     "Material::EnableKeyword(LocalKeyword)": 0x21A7D00,
     "Shader::WarmupAllShaders": 0x21BDCD0,
@@ -222,6 +224,8 @@ def verify_all(pe: PE64Image) -> Dict:
             RVA["ShaderVariantCollection::WarmUp_Injected"],
             RVA["Hub::AddRenderGraph"],
             RVA["UniversalRenderer::CreateRenderGraphTexture(desc)"],
+            RVA["FMOD.System::getDriverInfo"],
+            RVA["FMOD.System::setSoftwareFormat"],
         ]
     )
 
@@ -596,6 +600,40 @@ def verify_all(pe: PE64Image) -> Dict:
         }
     )
 
+    # --- Bug #11 (v1.4.2): FMOD.System.getDriverInfo sample rate passed unclamped to audio clock & setSoftwareFormat (>192 kHz fails with ERR_INVALID_PARAM) ---
+    fmod_driver_info_callers = xrefs[RVA["FMOD.System::getDriverInfo"]]
+    fmod_sw_fmt_callers = xrefs[RVA["FMOD.System::setSoftwareFormat"]]
+    fmod_init_get_driver = pe.resolve_rel32_branch(0x442EEC, 0xE8)
+    fmod_init_set_sw_fmt = pe.resolve_rel32_branch(0x442F8B, 0xE8)
+    # 0x442F08: mov ebx, DWORD PTR [rcx+0xc8] (8b 99 c8 00 00 00) -> feeds audio clock ratios (+0xD0 / +0xD8)
+    # 0x442F85: mov edx, DWORD PTR [rdx+0xc8] (8b 92 c8 00 00 00) -> feeds setSoftwareFormat(sampleRate, 0, 2)
+    fmod_clock_load_bytes = pe.read_bytes(0x442F08, 6)
+    fmod_sw_load_bytes = pe.read_bytes(0x442F85, 6)
+    fmod_init_slice = pe.read_bytes(0x442EEC, 0x442F90 - 0x442EEC)
+    has_192k_clamp_const = struct.pack("<I", 192000) in fmod_init_slice
+    bug11_ok = (
+        fmod_init_get_driver == RVA["FMOD.System::getDriverInfo"]
+        and fmod_init_set_sw_fmt == RVA["FMOD.System::setSoftwareFormat"]
+        and fmod_sw_fmt_callers == [0x442F8B]
+        and fmod_clock_load_bytes == bytes.fromhex("8b99c8000000")
+        and fmod_sw_load_bytes == bytes.fromhex("8b92c8000000")
+        and not has_192k_clamp_const
+    )
+    report["checks"].append(
+        {
+            "id": "bug11_fmod_unclamped_high_sample_rate",
+            "title": "Bug #11 (v1.4.2): FMOD.System.getDriverInfo rate passed unclamped (>192 kHz) to audio clock & setSoftwareFormat",
+            "passed": bug11_ok,
+            "evidence": {
+                "FMOD_getDriverInfo_callers": [hex(x) for x in fmod_driver_info_callers],
+                "FMOD_setSoftwareFormat_callers": [hex(x) for x in fmod_sw_fmt_callers],
+                "clock_rate_load_0x442f08": fmod_clock_load_bytes.hex(),
+                "sw_format_rate_load_0x442f85": fmod_sw_load_bytes.hex(),
+                "has_192000_clamp_constant_between_calls": has_192k_clamp_const,
+            },
+        }
+    )
+
     report["all_passed"] = all(c["passed"] for c in report["checks"])
     return report
 
@@ -627,7 +665,7 @@ def print_human(report: Dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only static verifier for the 10 documented bugs in In Falsus (GameAssembly.dll)."
+        description="Read-only static verifier for the 11 documented bugs in In Falsus (GameAssembly.dll)."
     )
     parser.add_argument("game_assembly_dll", help="Path to GameAssembly.dll")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")

@@ -14,7 +14,7 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.nanagokyuu.infalsusperfpatch";
     public const string PluginName = "In Falsus Performance Patch";
-    public const string PluginVersion = "1.4.1";
+    public const string PluginVersion = "1.4.2";
 
     private const uint NativeApiVersion = 3;
     private const int InitStarted = 0;
@@ -260,7 +260,7 @@ public sealed class Plugin : BasePlugin
             "VideoAndVfx",
             "OptimizeVideoPlayer",
             true,
-            "Layer 7A (lossless): Ensure VideoPlayer.skipOnDrop=true and enable video RenderTexture resolution capping (never skips videos).");
+            "Layer 7A: Enable VideoPlayer.skipOnDrop=true for identified scenes/clips outside StartUpScene, TitleScene, and Main-Title-Bg-V3-Loop, and enable video RenderTexture capping below (never skips videos).");
 
         _videoRtCapToScreen = Config.Bind(
             "VideoAndVfx",

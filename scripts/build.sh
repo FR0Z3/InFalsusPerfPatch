@@ -72,11 +72,15 @@ vanilla gameplay judgment, while staying 100% conflict-free with BepInEx 6
      - Destroys leaked native RenderTexture objects in C2DVideoPlayer.OnDestroy(),
        GenericMeshVideoPlayer.OnDestroy(), and JudgementLineMeshEffect.OnDisable().
   3. Boss CG 2560x1440 VP8 video & post-process overhead (Layer 7):
-     - Default-ON lossless hardening: ensures VideoPlayer.skipOnDrop=true and caps
+     - Default-ON hardening: enables VideoPlayer.skipOnDrop=true for identified
+       gameplay/Boss clips (preserving startup & title screens) and caps
        oversized 2K video RenderTextures to screen resolution (NEVER skips videos).
      - Optional default-OFF tuning: video_rt_max_height (e.g. 720/540) and
        reduce_post_process_blur (uses built-in downsampled blur path).
-  4. Wine / CrossOver FMOD DSP diagnostics & optional buffer tuning (Layer 9).
+  4. FMOD >192 kHz ASIO compatibility & Wine/CrossOver DSP diagnostics (Layer 9):
+     - Automatically caps getDriverInfo sample rates >192000 Hz to 192000 Hz so
+       high-rate ASIO DACs initialize cleanly without ERR_INVALID_PARAM.
+     - Optional default-OFF DSP buffer tuning & INFALSUS_PERFPATCH_FMOD_TRACE=1.
   5. Boss Challenge in-game VFX (Layers 10-11):
      - Default-ON lossless hardening: eliminates per-frame Material LocalKeyword
        OFF->ON thrashing across all 12 Boss SpecialScene_*.Update() controllers.

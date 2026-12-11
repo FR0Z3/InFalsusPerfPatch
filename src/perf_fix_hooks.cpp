@@ -1282,19 +1282,7 @@ void* Hook_Component_get_transform(void* self, void* method) {
     return g_orig_component_get_transform(self, method);
 }
 
-#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
-template <size_t N>
-void CopyVideoTraceName(std::u16string_view name, char (&out)[N]) {
-    size_t i = 0;
-    for (const auto ch : name) {
-        if (i == N - 1) break;
-        out[i++] = ch >= 32 && ch <= 126 ? static_cast<char>(ch) : '?';
-    }
-    out[i] = '\0';
-}
-#endif
-
-void EnsureVideoSkipOnDrop(void* videoPlayer, unsigned traceId) {
+void EnsureVideoSkipOnDrop(void* videoPlayer) {
     if (!g_cfg.enabled || !g_cfg.optimize_video_player || !g_fn_vp_set_skip_on_drop ||
         !g_fn_component_get_game_object || !g_fn_game_object_get_scene || !g_fn_scene_get_name ||
         !g_fn_vp_get_clip || !g_fn_object_get_name || g_unity_obj_cached_ptr_offset < 0 || !IsUnityObjectAlive(videoPlayer)) {
@@ -1310,27 +1298,10 @@ void EnsureVideoSkipOnDrop(void* videoPlayer, unsigned traceId) {
     const auto* clipNameString = IsUnityObjectAlive(clip) ? g_fn_object_get_name(clip, nullptr) : nullptr;
     const auto sceneName = g_il2cpp.ReadString(sceneNameString);
     const auto clipName = g_il2cpp.ReadString(clipNameString);
-    const bool forceAllowed = mousefix::CanForceVideoSkipOnDrop(sceneName, clipName);
-
-#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
-    if (traceId) {
-        char sceneText[96];
-        char clipText[128];
-        CopyVideoTraceName(sceneName, sceneText);
-        CopyVideoTraceName(clipName, clipText);
-        PerfFixLog("[Video trace %u] scene=%s clip=%s policy=%s", traceId,
-                   sceneText[0] ? sceneText : "<unknown>", clipText[0] ? clipText : "<unknown>",
-                   forceAllowed ? "eligible" : "preserve");
+    if (!mousefix::CanForceVideoSkipOnDrop(sceneName, clipName)) {
+        return;
     }
-#else
-    (void)traceId;
-#endif
-
-    if (!forceAllowed) return;
     if (!g_fn_vp_get_skip_on_drop || g_fn_vp_get_skip_on_drop(videoPlayer, nullptr) == 0) {
-#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
-        if (traceId) PerfFixLog("[Video trace %u] write skipOnDrop=true", traceId);
-#endif
         g_fn_vp_set_skip_on_drop(videoPlayer, 1, nullptr);
     }
 }
@@ -1361,37 +1332,14 @@ void Hook_VideoPlayer_set_targetTexture(void* self, void* rt, void* method) {
     g_orig_vp_set_target_texture(self, rt, method);
 }
 
-void RunVideoLifecycleHook(void* self, void* method, FnVoidSelf original, const char* api) {
-    unsigned traceId = 0;
-#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
-    // Enough to cover startup/title without logging every later gameplay video.
-    static std::atomic<unsigned> calls{0};
-    if (g_cfg.enabled && g_cfg.optimize_video_player && calls.load(std::memory_order_relaxed) < 24) {
-        const unsigned i = calls.fetch_add(1, std::memory_order_relaxed);
-        if (i < 24) {
-            traceId = i + 1;
-            PerfFixLog("[Video trace %u] %s enter", traceId, api);
-        }
-    }
-#else
-    (void)api;
-#endif
-    EnsureVideoSkipOnDrop(self, traceId);
-#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
-    if (traceId) PerfFixLog("[Video trace %u] %s call original", traceId, api);
-#endif
-    original(self, method);
-#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
-    if (traceId) PerfFixLog("[Video trace %u] %s returned", traceId, api);
-#endif
-}
-
 void Hook_VideoPlayer_Prepare(void* self, void* method) {
-    RunVideoLifecycleHook(self, method, g_orig_vp_prepare, "Prepare");
+    EnsureVideoSkipOnDrop(self);
+    g_orig_vp_prepare(self, method);
 }
 
 void Hook_VideoPlayer_Play(void* self, void* method) {
-    RunVideoLifecycleHook(self, method, g_orig_vp_play, "Play");
+    EnsureVideoSkipOnDrop(self);
+    g_orig_vp_play(self, method);
 }
 
 void Hook_RuntimeRendererFeaturesAccess_SetBlur(void* self,
@@ -1505,10 +1453,6 @@ FnFmodGetDspBufferSize g_orig_fmod_get_dsp_buffer = nullptr;
 FnFmodInit g_orig_fmod_init = nullptr;
 bool g_fmod_init_trace_enabled = false;
 
-// The game reuses this rate for both setSoftwareFormat and its audio clock.
-// Limit the value passed to the game, not the ASIO driver or hardware clock.
-constexpr int32_t kFmodMaxSoftwareRateHz = 192000;
-
 int32_t Hook_FmodGetNumDrivers(void* self, int32_t* count, void* method) {
     const FmodInitTrace trace{"getNumDrivers"};
     PerfFixLog("[FMOD trace] tid=%lu %s enter", trace.thread, trace.api);
@@ -1531,16 +1475,15 @@ int32_t Hook_FmodGetDriverInfo(void* self, int32_t id, void* name, int32_t nameL
         PerfFixLog("[FMOD trace] tid=%lu %s enter id=%d", trace.thread, trace.api, id);
     }
     const int32_t result = g_orig_fmod_get_driver_info(self, id, name, nameLen, guid, rate, mode, channels, method);
-    if (g_cfg.enabled && result == 0 && rate && *rate > kFmodMaxSoftwareRateHz) {
-        const int32_t deviceRate = *rate;
-        *rate = kFmodMaxSoftwareRateHz;
+    const int32_t reportedRate = (result == 0 && rate) ? *rate : 0;
+    if (g_cfg.enabled && rate && mousefix::ClampFmodReportedSampleRate(result, *rate)) {
         PerfFixLog("[FMOD compatibility] driver_index=%d reported_rate_hz=%d game_rate_hz=%d (capped at FMOD 192 kHz limit)",
-                   id, deviceRate, kFmodMaxSoftwareRateHz);
+                   id, reportedRate, *rate);
     }
     if (traceEnabled) {
         if (result == 0 && rate && mode && channels) {
-            PerfFixLog("[FMOD trace] tid=%lu %s exit id=%d result=%d reported_rate_hz=%d speaker_mode=%d channels=%d elapsed_ms=%llu",
-                       trace.thread, trace.api, id, result, *rate, *mode, *channels, trace.ElapsedMs());
+            PerfFixLog("[FMOD trace] tid=%lu %s exit id=%d result=%d reported_rate_hz=%d game_rate_hz=%d speaker_mode=%d channels=%d elapsed_ms=%llu",
+                       trace.thread, trace.api, id, result, reportedRate, *rate, *mode, *channels, trace.ElapsedMs());
         } else {
             PerfFixLog("[FMOD trace] tid=%lu %s exit id=%d result=%d elapsed_ms=%llu",
                        trace.thread, trace.api, id, result, trace.ElapsedMs());
@@ -2071,7 +2014,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         g_cfg.init_timeout_sec, g_cfg.bepinex_init_timeout_sec, bepinexDetected);
 
     PerfFixLog("========================================================");
-    PerfFixLog("In Falsus Performance Patch v1.4.1 starting (%s)", GetPerfFixLoaderLabel());
+    PerfFixLog("In Falsus Performance Patch v1.4.2 starting (%s)", GetPerfFixLoaderLabel());
     PerfFixLog("Config: enabled=%d, L1_physics=%d, L2_cursor=%d, L3_display=%d (refresh=%dms), "
                "L4_menu_coalesce=%d, L5_visual_batch=%d, L6_audio_leak=%d, "
                "L7_video=%d (cap_screen=%d, max_h=%d, reduce_blur=%d), L8_rt_leak=%d, "
@@ -2682,22 +2625,22 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         int traceHooks = fmodRateHook ? 1 : 0;
         if (fnFmodGetNumDrivers && TryCreateHook("FMOD.System.getNumDrivers [trace]", fnFmodGetNumDrivers,
                                                  reinterpret_cast<void*>(&Hook_FmodGetNumDrivers),
-                                                 reinterpret_cast<void**>(&g_orig_fmod_get_num_drivers))) ++traceHooks;
+                                                 reinterpret_cast<void**>(&g_orig_fmod_get_num_drivers))) { ++traceHooks; ++installed; }
         if (fnFmodSetOutput && TryCreateHook("FMOD.System.setOutput [trace]", fnFmodSetOutput,
                                               reinterpret_cast<void*>(&Hook_FmodSetOutput),
-                                              reinterpret_cast<void**>(&g_orig_fmod_set_output))) ++traceHooks;
+                                              reinterpret_cast<void**>(&g_orig_fmod_set_output))) { ++traceHooks; ++installed; }
         if (fnFmodSetDriver && TryCreateHook("FMOD.System.setDriver [trace]", fnFmodSetDriver,
                                               reinterpret_cast<void*>(&Hook_FmodSetDriver),
-                                              reinterpret_cast<void**>(&g_orig_fmod_set_driver))) ++traceHooks;
+                                              reinterpret_cast<void**>(&g_orig_fmod_set_driver))) { ++traceHooks; ++installed; }
         if (fnFmodSetSoftwareFormat && TryCreateHook("FMOD.System.setSoftwareFormat [trace]", fnFmodSetSoftwareFormat,
                                                       reinterpret_cast<void*>(&Hook_FmodSetSoftwareFormat),
-                                                      reinterpret_cast<void**>(&g_orig_fmod_set_software_format))) ++traceHooks;
+                                                      reinterpret_cast<void**>(&g_orig_fmod_set_software_format))) { ++traceHooks; ++installed; }
         if (fnFmodGetDspBuffer && TryCreateHook("FMOD.System.getDSPBufferSize [trace]", fnFmodGetDspBuffer,
                                                  reinterpret_cast<void*>(&Hook_FmodGetDspBufferSize),
-                                                 reinterpret_cast<void**>(&g_orig_fmod_get_dsp_buffer))) ++traceHooks;
+                                                 reinterpret_cast<void**>(&g_orig_fmod_get_dsp_buffer))) { ++traceHooks; ++installed; }
         if (fnFmodInit && TryCreateHook("FMOD.System.init [trace]", fnFmodInit,
                                         reinterpret_cast<void*>(&Hook_FmodInit),
-                                        reinterpret_cast<void**>(&g_orig_fmod_init))) ++traceHooks;
+                                        reinterpret_cast<void**>(&g_orig_fmod_init))) { ++traceHooks; ++installed; }
         PerfFixLog("[INFO] FMOD init tracing requested: registered %d/7 trace points.", traceHooks);
     }
 

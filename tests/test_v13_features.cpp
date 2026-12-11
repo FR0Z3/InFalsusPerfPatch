@@ -49,6 +49,34 @@ static void TestVideoSkipOnDropScenePolicy() {
     assert(CanForceVideoSkipOnDrop(u"generated-scene-name", u"AnotherClip"));
 }
 
+static void TestFmodSampleRateCompatibility() {
+    int32_t rate = 384000;
+    assert(ClampFmodReportedSampleRate(0, rate) == true);
+    assert(rate == 192000);
+
+    rate = 768000;
+    assert(ClampFmodReportedSampleRate(0, rate) == true);
+    assert(rate == 192000);
+
+    // At or below FMOD's 192 kHz limit: untouched
+    rate = 192000;
+    assert(ClampFmodReportedSampleRate(0, rate) == false);
+    assert(rate == 192000);
+
+    rate = 48000;
+    assert(ClampFmodReportedSampleRate(0, rate) == false);
+    assert(rate == 48000);
+
+    rate = 0;
+    assert(ClampFmodReportedSampleRate(0, rate) == false);
+    assert(rate == 0);
+
+    // Non-OK FMOD result: never rewrite
+    rate = 384000;
+    assert(ClampFmodReportedSampleRate(31 /* FMOD_ERR_INVALID_PARAM */, rate) == false);
+    assert(rate == 384000);
+}
+
 static void TestVideoResolutionCapping() {
     int32_t outW = 0, outH = 0;
 
@@ -197,9 +225,10 @@ static void TestComponentTransformCache() {
 int main() {
     TestCursorDedupGuard();
     TestVideoSkipOnDropScenePolicy();
+    TestFmodSampleRateCompatibility();
     TestVideoResolutionCapping();
     TestRenderTextureLeakFix();
     TestComponentTransformCache();
-    std::printf("All v1.3.0 feature unit tests passed!\n");
+    std::printf("All v1.3.0+ feature unit tests passed!\n");
     return 0;
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.2
+- **Layer 9 — FMOD >192 kHz ASIO Sample-Rate Compatibility** (contributed by `@FR0Z3` in PR #1):
+  - Clamps successful `FMOD.System.getDriverInfo()` sample rates above `192000 Hz` (e.g. `384 kHz` ASIO DACs) to `192000 Hz` before the game computes its audio clock ratios and calls `FMOD.System.setSoftwareFormat()`, preventing `FMOD_ERR_INVALID_PARAM` audio init failures and startup hangs while keeping rhythm-game audio clock timing consistent.
+  - Added opt-in `INFALSUS_PERFPATCH_FMOD_TRACE=1` environment variable for FMOD initialization tracing (logs both raw `reported_rate_hz` and effective `game_rate_hz`).
+- **Layer 7A — Narrowed `VideoPlayer.skipOnDrop` Scope** (contributed by `@FR0Z3` in PR #1):
+  - Preserves vanilla `skipOnDrop` for `StartUpScene`, `TitleScene`, the title background clip `Main-Title-Bg-V3-Loop`, and unresolved scene/clip cases to avoid visible frame drops on the title background after window focus switches, while keeping Boss CG and gameplay video optimization active (RT resolution capping remains independent).
+- Extended `scripts/verify_bugs.py` to `11/11` read-only static disassembly checks (adding Defect #11: unclamped FMOD sample rate), added unit tests for `ClampFmodReportedSampleRate`, and streamlined `README.md` / `README.en.md`.
+
 ## 1.4.1
 - **Critical Startup Fix (`hid.dll` Proxy Self-Recursion Hang)**:
   - Fixed a bug in `src/dll_proxy.cpp` where passing bare `L"hid.dll"` to `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` matched the already-loaded local proxy DLL in Windows/Wine's `LdrLoadDll` module list, causing `HidD_GetHidGuid` during `<RI> Initializing input.` to jump back to itself forever and hang game startup.
