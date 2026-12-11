@@ -2,9 +2,31 @@
 
 **语言 / Language**: 简体中文 | [English](TECHNICAL_ANALYSIS.en.md) | [通俗科普版（人话吐槽版）](PLAIN_EXPLAINER.md) | [返回 README](../README.md)
 
-> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）十大二进制性能与资源缺陷（以及跨平台 FMOD / 置顶悬浮窗联动机制）的**完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具原版复现步骤与实机运行日志**。
+> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）**十一项二进制性能与稳定性缺陷**（及 BongoCat / CrossOver 联动放大机制）的完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具复现步骤与实机运行遥测。
 >
-> 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)，供任何人直接对照自己的正版 Steam 文件独立复核。
+> 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)（`11/11` 项一键核验），供任何人直接对照自己的正版 Steam 文件独立复核。
+
+### 文档目录与十一大缺陷总览
+
+| 编号 | 所属模块 | 缺陷摘要 | 核心定位（`GameAssembly.dll` RVA） | 对应补丁层 |
+| :---: | :--- | :--- | :--- | :--- |
+| **1** | 2.1 鼠标输入 | `InputManager.Update()` 反转 `!visible` 判断 + 空队列每帧回放（叠加 BongoCat 放大） | `0x4d8f7a` / `0x4d9000` / `0x4d8ae9` | Layer 2（默认开） |
+| **2** | 2.1 鼠标输入 | 逐包执行 `Physics.SyncTransforms` + 3× `ScreenPointToRay` + `RaycastNonAlloc` | `0x4d8cab` / `0x4d8cdf` / `0x4d8d9d` | Layer 1（默认开） |
+| **3** | 2.1 鼠标输入 | `OnInputSystemEvent` 逐包查 `Display` / `Screen` / 2× `Application.platform`（含死代码） | `0x4d6a86..0x4d70e6` | Layer 3（默认开） |
+| **4** | 2.1 鼠标输入 | 菜单态 512 格 `RingBuffer<InputEvent>` 未合并连续 `MousePosition` | `0x4d911a` / `0x4d8b98` | Layer 4（默认开） |
+| **5** | 2.1 鼠标输入 | 打歌态逐包刷写光标 `Transform` / `Component.transform` / `Material` 属性 | `0x676c21..0x676c76` / `0x6740d0` | Layer 5（默认开） |
+| **6** | 2.2 线程/显存 | `GameScene::OnDestroy()` 遗漏停止 `+0x1e8` 1000 Hz 音频时钟线程与 FMOD 句柄 | `0x704540` / `0x43d590` / `0x43da50` | Layer 6（默认开） |
+| **7** | 2.2 线程/显存 | 视频播放器与判定线 `RenderTexture` 仅 `Release()` 未 `Object.Destroy()`（0 处 `UnloadUnusedAssets`） | `0x6ac40a` / `0x6ad72b` / `0x475902` | Layer 8（默认开） |
+| **8** | 2.3 视频/特效 | 魔王曲 2K (2560×1440) VP8 纯 CPU 软解视频 + 固定原尺寸 RT + 0 处 `skipOnDrop` | `0x6ad22a` / `0x6ad25f` / `0x46bc80` | Layer 7（A开 / B可选） |
+| **9** | 2.3 视频/特效 | 全部 12 首魔王曲 `SpecialScene_*::Update()` 每帧先 `DisableKeyword` 再 `EnableKeyword`（最多 22 次/帧） | `0x5fe40c..0x67b6e6`（79 / 78 处） | Layer 10（默认开，无损） |
+| **10** | 2.3 视频/特效 | 全游戏 0 次 Shader 预热 + 15 处自定义 RenderGraph Pass / 30 处全分辨率后处理纹理 | `0x21bdcd0` / `0x468e50` / `0x20708b0` | Layer 11（默认关，可选） |
+| **11** | 2.4 音频系统 | `FMOD.System.getDriverInfo` 采样率未经 192 kHz 限幅直传音频时钟与 `setSoftwareFormat`（ASIO 罢工） | `0x442eec` → `0x442f08` → `0x442f8b` | Layer 9（192k 兼容默认开） |
+
+- [一、目标文件与二进制指纹](#一目标文件与二进制指纹chain-of-custody)
+- [二、十一大二进制缺陷与平台机制反汇编实证](#二十一大二进制缺陷与平台机制反汇编实证)（[2.1 鼠标输入](#21-鼠标输入与桌面合成器链路缺陷-15--bongocat-叠加机制) · [2.2 线程与显存泄漏](#22-长时游玩线程与显存泄漏缺陷-67) · [2.3 魔王曲视频与特效](#23-魔王曲-2k-视频与局内特效管线缺陷-810) · [2.4 音频子系统](#24-音频子系统asio-192-khz-采样率未限幅与-crossover-时钟机制缺陷-11)）
+- [三、零信任独立验证方法](#三零信任独立验证方法无需安装本补丁)
+- [四、判定零改动边界说明](#四判定零改动边界说明)
+- [五、代理入口选型（`hid.dll`）与 BepInEx 6 共存实证](#五代理入口选型hiddll与-bepinex-6-il2cpp-共存实证)
 
 ---
 
@@ -34,9 +56,11 @@
 
 ---
 
-## 二、十大二进制缺陷与跨平台机制反汇编实证
+## 二、十一大二进制缺陷与平台机制反汇编实证
 
-### 缺陷 1：`InputManager.Update()` 末尾反转布尔条件 + 空队列每帧回放
+### 2.1 鼠标输入与桌面合成器链路（缺陷 1–5 + BongoCat 叠加机制）
+
+#### 缺陷 1：`InputManager.Update()` 末尾反转布尔条件 + 空队列每帧回放
 
 - **函数**：`Game.Input.dll::ifapp.Game.Input.InputManager::Update()`
 - **位置**：入口 `RVA 0x4d88f0`；空队列回放 `RVA 0x4d8a49..0x4d8ae9`；光标状态同步 `RVA 0x4d8f50..0x4d9019`
@@ -107,7 +131,7 @@ if (visible || lockState != CursorLockMode.Locked)
 
 ---
 
-### 缺陷 2：每个原始鼠标包串行执行 `Physics.SyncTransforms()` + 3 次 `ScreenPointToRay()` + `RaycastNonAlloc()`
+#### 缺陷 2：每个原始鼠标包串行执行 `Physics.SyncTransforms()` + 3 次 `ScreenPointToRay()` + `RaycastNonAlloc()`
 
 - **函数**：`InputManager::Update()` 消费循环（`RVA 0x4d8c3f..0x4d8da2`）及 `InputManager::ProcessEventOnInputReceiver()`（`RVA 0x4d72e0..0x4d7980`）
 - **全二进制 Xref 统计**：
@@ -140,7 +164,7 @@ if (visible || lockState != CursorLockMode.Locked)
 
 ---
 
-### 缺陷 3：`OnInputSystemEvent()` 高频回调中反复跨边界查询 Display / Screen / Platform
+#### 缺陷 3：`OnInputSystemEvent()` 高频回调中反复跨边界查询 Display / Screen / Platform
 
 - **函数**：`InputManager::OnInputSystemEvent(InputEventPtr, InputDevice)`（`RVA 0x4d65c0..0x4d72d5`）
 - **特征**：该函数挂接在 `UnityEngine.InputSystem` 的底层事件回调上，随 OS 原始鼠标回报率（125–8000 Hz）触发。
@@ -218,7 +242,7 @@ if (scrollY != 0f)
 
 ---
 
-### 缺陷 4：菜单态未合包 + `RingBuffer<InputEvent>` 布局
+#### 缺陷 4：菜单态未合包 + `RingBuffer<InputEvent>` 布局
 
 - **位置**：`InputManager::.ctor`（`RVA 0x4d9090`）与 `InputManager::Update` 消费循环（`RVA 0x4d8b90`）
 
@@ -237,7 +261,7 @@ if (scrollY != 0f)
 
 ---
 
-### 缺陷 5：打歌态逐包同步刷写光标 `Transform` 与 `Material` 属性
+#### 缺陷 5：打歌态逐包同步刷写光标 `Transform` 与 `Material` 属性
 
 - **调用链**：`Gameplay::OnMouseMove`（`RVA 0x5f6180`）→ `SetGhostCursorPos`（`RVA 0x676b50`）与 `UpdateSkyCursorMat`（`RVA 0x6740d0`）
 
@@ -262,9 +286,16 @@ Unity 每帧只提交渲染一次画面。在单帧包含数十至上百个鼠�
 
 将光标位置与材质参数的视觉更新从逐包事件回调 `OnMouseMove` 移至 `LateUpdate()`（每帧执行一次），保留逐包逻辑仅用于输入采样与判定。
 
+#### 补充说明：BongoCat 置顶悬浮窗放大机制
+- BongoCat 挂全局 `WH_MOUSE_LL` 低级鼠标钩子并在游戏上方叠加透明置顶窗体（`WS_EX_TOPMOST | WS_EX_LAYERED`）实时重绘，会强制 Windows DWM 退出 Independent Flip / DirectFlip，使桌面合成器对高频光标/渲染提交更敏感。
+- 移动幅度越大、速度越快 → 单帧内产生更多原始鼠标包 → 直接放大上述缺陷 1–5；同时 `InputManager` 外部仍存在额外 `Cursor::set_visible` 调用点（`StoryScene::_OvA` `0x542b67`、`StoryScene::_hP` `0x543fb4`、协程 `0x5676e5`），且 `Track::_BBA`（`0x673013`/`0x673047`）在打歌态每包仍调用 2 次 `Component::get_transform`（`0x21fa4f0`）。
+- 因此补丁将 Layer 2 扩展为**全进程焦点感知去重**（`Application.isFocused` 切换时自动穿透 1 次防止光标脱同步），在 Layer 3 补充缓存 `Display.get_main()`（每包 4 次），并在 Layer 5 增加打歌帧内 `Component.get_transform()` 只读缓存。
+
 ---
 
-### 缺陷 6：`GameScene::OnDestroy()` 遗漏释放 1000 Hz 音频时钟线程与 FMOD 句柄
+### 2.2 长时游玩线程与显存泄漏（缺陷 6–7）
+
+#### 缺陷 6：`GameScene::OnDestroy()` 遗漏释放 1000 Hz 音频时钟线程与 FMOD 句柄
 
 这是导致**长时间游玩（1–3 小时）后整机越来越卡、录屏掉帧、内存持续上涨**的根本原因。反汇编证据由三段相互咬合的铁证构成：
 
@@ -353,7 +384,7 @@ this.audioClockTracker = null;
 
 ---
 
-### 缺陷 7（v1.3.0 新增）：`C2DVideoPlayer` / `GenericMeshVideoPlayer` / `JudgementLineMeshEffect` 只调用 `RenderTexture.Release()` 遗漏 `Object.Destroy()`
+#### 缺陷 7：`C2DVideoPlayer` / `GenericMeshVideoPlayer` / `JudgementLineMeshEffect` 只调用 `RenderTexture.Release()` 遗漏 `Object.Destroy()`
 
 - **函数与位置**：
   - `Game.dll::ifapp.Game.UI.C2DVideoPlayer::OnDestroy()`：`RVA 0x6ac180..0x6ac4d4`（`RenderTexture::Release` 调用点 `0x6ac40a`）
@@ -415,7 +446,11 @@ if (this.renderTexture)
 
 ---
 
-### 缺陷 8（v1.3.0 新增）：魔王曲 2K（2560×1440）VP8 纯 CPU 软解视频 + 固定原生尺寸 `RenderTexture` + 高清全分辨率模糊
+### 2.3 魔王曲 2K 视频与局内特效管线（缺陷 8–10）
+
+> **重要区分**：「魔王曲 CG 卡（过场视频）」源于缺陷 8 的 `2560×1440` VP8 纯 CPU 软解视频，而「魔王曲特效卡（局内演出特效）」源于缺陷 9 & 缺陷 10 两项独立的局内着色器/渲染管线问题。
+
+#### 缺陷 8：魔王曲 2K（2560×1440）VP8 纯 CPU 软解视频 + 固定原生尺寸 `RenderTexture` + 高清全分辨率模糊
 
 - **资源与函数位置**：
   - Addressables 资产目录 `infalsus_Data/StreamingAssets/aa/StandaloneWindows64/*.bundle`（11 个魔王曲 `*-BGAIntro.webm` Bundle，单包 **`145.6 MB – 169.9 MB`**，合计 **`1.72 GB`**）；
@@ -457,8 +492,12 @@ this.renderTexture = rt;
 this.videoPlayer.targetTexture = rt;
 this.videoPlayer.Prepare();
 
-// Layer 7A（默认开启，零画质损失，绝不跳过视频）：
-// 1. 在 VideoPlayer.Prepare / Play 前确保 videoPlayer.skipOnDrop = true;
+// Layer 7A（默认开启，绝不跳过视频）：
+// 1. 在 VideoPlayer.Prepare / Play 前检查播放器所属场景与 VideoClip 名称：
+//    - 静态扫描全二进制证实 VideoPlayer::set_url 调用数为 0，全部视频均走 VideoPlayer.clip（set_clip 紧邻 Prepare 之前）；
+//    - GameObject::get_scene(0) (0x2205820) 通过 EAX 返回 4 字节 SceneHandle，Scene::get_name(0) (0x222fd30) 读取场景名；
+//    - 对 StartUpScene、TitleScene、标题背景 Main-Title-Bg-V3-Loop 及无法识别的场景/片段保留原版 skipOnDrop（避免切窗回标题背景掉帧）；
+//    - 对魔王曲过场 CG 等其他已识别视频启用 videoPlayer.skipOnDrop = true。
 // 2. 在 VideoPlayer.set_targetTexture(rt) 前，若 rt 宽高超出当前 Screen.width x Screen.height（或可选 video_rt_max_height）：
 //      rt.Release();
 //      rt.width  = cappedWidth;   // 等比缩放并对齐偶数（如 2560x1440 -> 1920x1080，显存带宽直降 44%）
@@ -469,59 +508,7 @@ this.videoPlayer.Prepare();
 
 ---
 
-### 缺陷 9 与平台放大机制实证（v1.3.0 新增）：CrossOver 逐局音画漂移与 BongoCat 鼠标叠加卡顿
-
-1. **CrossOver / Wine 为什么出现“画面卡但音乐不卡、每打一首歌延迟漂移 +80~90ms 直到只能重开”**：
-   - 反汇编 `infalsus_Data/Plugins/x86_64/ifapp_fmod_native.dll`（`0x180001f50` / `0x1800020f0`）证实：音频时钟通过 FMOD DSP 读回调更新 Seqlock（`0x18001bc64`），再由 `ifapp_fmod_clock_tracking_try_get_calculated` 用 `QueryPerformanceCounter` 外推真实时间，**完全独立于 Unity 渲染帧率**。
-   - 反汇编 `Game.Audio` 初始化（`0x443236..0x44339d`）证实：默认 FMOD DSP 缓冲配置为 **`256 samples × 3 buffers`（仅 ~16 ms）**。
-   - 当原版每首歌通过缺陷 6 泄漏 1 条 1000 Hz `AudioClockTracker` 线程 + ~10 MB 内存、并通过缺陷 7 泄漏 3+ 张原生 `RenderTexture` 时，低内存 Mac + CrossOver/Rosetta 2 的渲染/呈帧队列延迟会**随游玩局数线性叠加**，而硬件时钟驱动的 FMOD 音乐毫不卡顿，最终表现为“每打一首歌必须把延迟调高 80–90 ms，直到彻底玩不下去必须重开”。
-2. **BongoCat 为什么导致“一动鼠标必掉帧，移动幅度越大越卡成 PPT”**：
-   - BongoCat 挂全局 `WH_MOUSE_LL` 低级鼠标钩子并在游戏上方叠加透明置顶窗体（`WS_EX_TOPMOST | WS_EX_LAYERED`）实时重绘猫爪，会强制 Windows DWM 退出 Independent Flip / DirectFlip。
-   - 移动幅度越大/速度越快 → 每帧产生更多非零原始鼠标包 → 直接放大原版缺陷 1–5；同时 `InputManager` 外部仍存在额外 `Cursor::set_visible` 调用点（`StoryScene::_OvA` `0x542b67`、`StoryScene::_hP` `0x543fb4`、协程 `0x5676e5`），且 `Track::_BBA`（`0x673013`/`0x673047`）在打歌态每包仍调用 2 次 `Component::get_transform`（`0x21fa4f0`）。
-   - 因此 v1.3.0 将 Layer 2 扩展为**全进程焦点感知去重**（`Application.isFocused` 切换时自动穿透 1 次防止光标脱同步），在 Layer 3 补充缓存 `Display.get_main()`（每包 4 次），并在 Layer 5 增加打歌帧内 `Component.get_transform()` 只读缓存。
-
-#### 原始 x86-64 汇编片段（FMOD DSP 缓冲配置 & `ifapp_fmod_native.dll` 时钟外推）
-
-```asm
-; --- (A) Game.Audio FMOD 默认 DSP Buffer 初始化 (0x443236 .. 0x44339d) ---
-180443236: c7 44 24 50 00 01 00 00 mov DWORD PTR [rsp+0x50], 0x100  ; 默认 bufferLength = 256 samples
-18044323e: c7 84 24 88 00 00 00 03 mov DWORD PTR [rsp+0x88], 0x3    ; 默认 numBuffers   = 3 (~16ms 总缓冲)
-; ... 若用户在设置中选择了合法档位则覆写 [rsp+0x50]，随后调用：
-18044338c: 44 8b 84 24 88 00 00 00 mov r8d, DWORD PTR [rsp+0x88]    ; numBuffers
-180443394: 8b 54 24 50             mov edx, DWORD PTR [rsp+0x50]    ; bufferLength
-180443398: e8 93 89 ff ff          call 0x18043bd30                 ; FMOD.System::setDSPBufferSize(len, num)
-
-; --- (B) ifapp_fmod_native.dll!ifapp_fmod_clock_tracking_try_get_calculated (0x1800021a0 .. 0x180002202) ---
-1800021a0: 8b 05 be 9a 01 00    mov    eax, DWORD PTR [rip+0x19abe] ; 读取 Seqlock 序号
-1800021a7: a8 01                test   al, 0x1                      ; 写入中则自旋重试
-1800021a9: 75 17                jne    0x1800021c2
-1800021ac: 48 8b 1d c5 9a 01 00 mov    rbx, QWORD PTR [rip+0x19ac5] ; lastDspSamples (由 FMOD DSP 回调写入)
-1800021b3: 48 8b 15 c6 9a 01 00 mov    rdx, QWORD PTR [rip+0x19ac6] ; lastQpcTicks
-1800021eb: 48 2b ea             sub    rbp, rdx                     ; deltaTicks = nowQpc - lastQpcTicks
-1800021f7: e8 44 fd ff ff       call   0x180001f40                  ; TicksToSamples(deltaTicks, sampleRate)
-1800021fc: 48 03 c3             add    rax, rbx                     ; calculatedSamples = lastDspSamples + delta
-1800021ff: 49 89 06             mov    QWORD PTR [r14], rax         ; 与 Unity 渲染帧率完全解耦!
-```
-
-#### 等价 C# / C++ 语义还原
-
-```csharp
-// FMOD 音频系统初始化（默认 256 x 3 = ~16ms）
-uint bufferLength = 256;
-int numBuffers = 3;
-// ... 查找用户音频设置档位 ...
-fmodSystem.setDSPBufferSize(bufferLength, numBuffers);
-
-// ifapp_fmod_native.dll 音频时钟外推（独立于渲染帧率）
-// 当主线程因缺陷 1-10 卡顿时，音频时钟仍按硬件 QPC 准确前进 -> 表现为画面落后、音画错位
-long calculatedSamples = lastDspSamples + TicksToSamples(nowQpc - lastQpcTicks, sampleRate);
-```
-
----
-
-### 缺陷 9（v1.4.0 新增，魔王曲特效卡顿根因一）：全部 12 首魔王曲 `SpecialScene_*::Update()` 每帧对同一材质先全量 `DisableKeyword` 再立刻 `EnableKeyword`
-
-> **重要区分**：「魔王曲 CG 卡（过场视频）」源于缺陷 8 的 `2560×1440` VP8 纯 CPU 软解视频，而「魔王曲特效卡（局内演出特效）」源于下述两项完全独立的局内着色器/渲染管线问题（缺陷 9 & 缺陷 10）。
+#### 缺陷 9：全部 12 首魔王曲 `SpecialScene_*::Update()` 每帧对同一材质先全量 `DisableKeyword` 再立刻 `EnableKeyword`
 
 - **调用链**：`GameScene::Update()`（`RVA 0x705c60` → `0x705dee`）→ `Gameplay::Update()`（`RVA 0x5f9490` → `0x5f98bd: call [rax+0x188]`）→ 12 套魔王曲控制器 `SpecialScene_*::Update()`（`Chronophobia`, `CodeLeviathan`, `ColdSea`, `EnigmaV2`, `Kiretsu`, `Kuukaku`, `LatentDuality`, `Memoire`, `Phylaxron`, `Tactom`, `Tokonagi`, `Zetta`，`RVA 0x5fe40c..0x67b6e6`）。
 - **涉及原生目标**：
@@ -575,7 +562,7 @@ if (wantBlur != _prevBlurEnabled) {
 
 ---
 
-### 缺陷 10（v1.4.0 新增，魔王曲特效卡顿根因二 & 三）：全游戏 0 次 Shader 预热 + 多套全分辨率 URP RenderGraph 后处理叠加
+#### 缺陷 10：全游戏 0 次 Shader 预热 + 多套全分辨率 URP RenderGraph 后处理叠加
 
 - **零 Shader 预热实证**：全二进制 `0xE8` 扫描证实：
   - `UnityEngine.Shader::WarmupAllShaders()`（`RVA 0x21bdcd0`）：全局调用数 = **`0`**；
@@ -599,6 +586,67 @@ if (wantBlur != _prevBlurEnabled) {
 ```
 
 - **本补丁 Layer 11 方案（默认关闭 = `100`，核显 / CrossOver 可选）**：Hook `UniversalRenderer::CreateRenderGraphTexture`（动态反射 `RenderTextureDescriptor` 大小与 `width`/`height` 偏移，零硬编码），通过严格前缀白名单仅对 `_SpecialScene_*` / `_BlurHighQualityTemp`（`boss_vfx_rt_scale`）与 `_JudgementLine_*` / `_BackgroundDiamond_*`（`judgement_vfx_rt_scale`）提供可选分辨率缩放（如 `75` 或 `50`），永不触碰相机颜色、深度、阴影与 UI 纹理。
+
+---
+
+### 2.4 音频子系统：ASIO >192 kHz 采样率未限幅与 CrossOver 时钟机制（缺陷 11）
+
+#### 缺陷 11：`FMOD.System.getDriverInfo` 采样率未做 192 kHz 限幅，直接传入音频时钟与 `setSoftwareFormat`（ASIO 高采样率罢工）
+
+> 感谢社区贡献者 **[@FR0Z3](https://github.com/FR0Z3)** 在 [PR #1](https://github.com/Nanagokyuu/InFalsusPerfPatch/pull/1) 中发现并通过 384 kHz ASIO 设备（Fosi K7）实机定位该缺陷。
+
+- **全二进制 Xref 实证**：
+  - `FMOD.System::getDriverInfo(7)`（`RVA 0x43b6e0`，全类唯一重载）全局仅 2 处 `0xE8` 调用：`0x44271c`（设备枚举）与 `0x442eec`（音频核心初始化）；
+  - `FMOD.System::setSoftwareFormat(3)`（`RVA 0x43c050`）全二进制**唯一**调用点为 `0x442f8b`。
+- **根因**：FMOD Core 的 `FMOD_System_SetSoftwareFormat` 规定合法软件混音采样率上限为 **`192000 Hz`**（超出即返回 `FMOD_ERR_INVALID_PARAM`）。当玩家在 ASIO 模式下连接 352.8 / 384 / 768 kHz DAC 时，游戏将 `getDriverInfo` 写入静态字段 `[static+0xC8]` 的原始采样率**未经任何钳制**，先用于计算音频时钟换算常数（`+0xD0`、`+0xD8`），再直接传给 `setSoftwareFormat`，导致音频初始化失败甚至主线程卡死/启动失败。
+
+#### 原始 x86-64 反汇编（FMOD 采样率初始化 `0x442eec..0x442f94`、DSP 缓冲与原生时钟外推）
+
+```asm
+; --- (A) FMOD 采样率初始化：未做 192000 Hz 限幅即用于时钟换算并直传 setSoftwareFormat ---
+180442eec: e8 ef 87 ff ff          call   0x18043b6e0                ; FMOD.System::getDriverInfo(..., out [static+0xC8], ...)
+180442ef5: e8 56 18 00 00          call   0x180444750                ; CheckResult(res)
+180442f08: 8b 99 c8 00 00 00       mov    ebx, DWORD PTR [rcx+0xc8]  ; ebx = 未限幅 sampleRate (如 384000)
+180442f10: e8 ab 68 09 00          call   0x1804d97c0                ; Stopwatch.Frequency
+180442f25: f2 0f 5e c8             divsd  xmm1, xmm0                 ; [static+0xD0] = (double)sampleRate / StopwatchFreq
+180442f59: f2 0f 59 c6             mulsd  xmm0, xmm6                 ; [static+0xD8] = (double)sampleRate * 0.001
+180442f85: 8b 92 c8 00 00 00       mov    edx, DWORD PTR [rdx+0xc8]  ; edx = 未限幅 sampleRate (如 384000)
+180442f8b: e8 c0 90 ff ff          call   0x18043c050                ; [BUG] FMOD.System::setSoftwareFormat(rate, 0, 2) -> ERR_INVALID_PARAM!
+180442f94: e8 b7 17 00 00          call   0x180444750                ; CheckResult(res)
+
+; --- (B) Game.Audio FMOD 默认 DSP Buffer 初始化 (0x443236 .. 0x44339d) ---
+180443236: c7 44 24 50 00 01 00 00 mov DWORD PTR [rsp+0x50], 0x100   ; 默认 bufferLength = 256 samples
+18044323e: c7 84 24 88 00 00 00 03 mov DWORD PTR [rsp+0x88], 0x3     ; 默认 numBuffers   = 3 (~16ms 总缓冲)
+180443398: e8 93 89 ff ff          call 0x18043bd30                  ; FMOD.System::setDSPBufferSize(len, num)
+
+; --- (C) ifapp_fmod_native.dll!ifapp_fmod_clock_tracking_try_get_calculated (0x1800021a0 .. 0x180002202) ---
+1800021a0: 8b 05 be 9a 01 00       mov    eax, DWORD PTR [rip+0x19abe] ; 读取 Seqlock 序号
+1800021a7: a8 01                   test   al, 0x1                      ; 写入中则自旋重试
+1800021ac: 48 8b 1d c5 9a 01 00    mov    rbx, QWORD PTR [rip+0x19ac5] ; lastDspSamples (由 FMOD DSP 回调写入)
+1800021b3: 48 8b 15 c6 9a 01 00    mov    rdx, QWORD PTR [rip+0x19ac6] ; lastQpcTicks
+1800021eb: 48 2b ea                sub    rbp, rdx                     ; deltaTicks = nowQpc - lastQpcTicks
+1800021f7: e8 44 fd ff ff          call   0x180001f40                  ; TicksToSamples(deltaTicks, sampleRate)
+1800021fc: 48 03 c3                add    rax, rbx                     ; calculatedSamples = lastDspSamples + delta
+1800021ff: 49 89 06                mov    QWORD PTR [r14], rax         ; 与 Unity 渲染帧率完全解耦!
+```
+
+#### 等价 C# 语义还原与为什么必须在 `getDriverInfo` 源头限幅
+
+```csharp
+// 当前二进制实际逻辑
+fmodSystem.getDriverInfo(driverId, out name, 256, out guid, out s_SampleRate, out mode, out channels);
+// BUG: 若 s_SampleRate == 384000，则以下两步全部基于超限值，紧接着 setSoftwareFormat 报 ERR_INVALID_PARAM
+s_SamplesPerTick = (double)s_SampleRate / Stopwatch.Frequency;  // [static+0xD0]
+s_SamplesPerMs   = (double)s_SampleRate * 0.001;                // [static+0xD8]
+fmodSystem.setSoftwareFormat(s_SampleRate, SPEAKERMODE.DEFAULT, 2);
+
+// 正确修复（本补丁 Layer 9 在 getDriverInfo 成功返回后执行）：
+// 必须在写入 s_SampleRate 之前就限幅为 192000 Hz——若仅在 setSoftwareFormat 限幅，
+// 混音器运行在 192 kHz 而音频时钟系数仍按 384 kHz 计算，会直接导致 2 倍音画判定错位！
+if (result == FMOD.RESULT.OK && rate > 192000) rate = 192000;
+```
+
+- **附：macOS CrossOver 逐局延迟漂移机理**：正因为 `ifapp_fmod_native.dll`（上方片段 C）用硬件 QPC 外推音频时钟、完全独立于 Unity 渲染帧率，原版每局通过缺陷 6（1000 Hz 僵尸线程）与缺陷 7（未销毁 `RenderTexture`）累积的渲染排队延迟只会拖慢画面而不卡音乐，最终表现为每打一首音画错位增加 +80~90 ms。Layer 6 + Layer 8 从根源消除该漂移；Layer 9 另提供默认关闭的 DSP 缓冲调节开关与 `INFALSUS_PERFPATCH_FMOD_TRACE=1` 诊断模式。
 
 ---
 
@@ -686,40 +734,43 @@ ImageBase : 0x180000000
        ShaderVariantCollection_WarmUp_callers: 0
        Hub_AddRenderGraph_callers: 15
        CreateRenderGraphTexture_game_and_rendering_callers: 30
+[PASS] Bug #11 (v1.4.2): FMOD.System.getDriverInfo rate passed unclamped (>192 kHz) to audio clock & setSoftwareFormat
+       FMOD_getDriverInfo_callers: ['0x44271c', '0x442eec']
+       FMOD_setSoftwareFormat_callers: ['0x442f8b']
+       clock_rate_load_0x442f08: 8b99c8000000
+       sw_format_rate_load_0x442f85: 8b92c8000000
+       has_192000_clamp_constant_between_calls: False
 ------------------------------------------------------------------------
-Summary: 10/10 checks verified against binary.
+Summary: 11/11 checks verified against binary.
 ========================================================================
 ```
 
-### 方法 C：实机运行遥测日志与 A/B 对比（`v1.0.1` 未删改日志摘录）
+### 方法 C：实机运行遥测日志与 A/B 对比（真实魔王曲 + 普通曲实测摘录）
 
-以下是 `v1.0.1` 补丁在真实游玩一局曲目并退出时的原始 `infalsus_perf_fix.log` 摘录。可以看到：
-1. 运行时通过 IL2CPP 公开元数据动态解析出的全部 RVA 与上文静态反汇编 **100% 逐字节吻合**；
-2. 打歌稳定期每 10 秒实际跳过了 **~1,800 次 `SyncTransforms` / `RaycastNonAlloc` / `Cursor.set_*`**、**~5,400 次 `ScreenPointToRay`**（精确 3:1），命中缓存 **~13,000 次 `Display/Screen` + ~2,000 次 `Platform`**，并批处理去重 **~15,000 次光标视觉属性写入**；
-3. 歌曲结束后立即精准捕获并干净回收了泄漏的音频时钟线程及 FMOD 句柄（`reaped AudioThreads=1 (handles=1)`）。
+以下是补丁在 macOS CrossOver（Wine 11.0）连续游玩一首魔王曲与一首普通曲的原始 `infalsus_perf_fix.log` 摘录。可以看到：
+1. 运行时通过公开 IL2CPP 元数据动态反射出的全部 RVA 与上文静态反汇编 **100% 逐字节吻合**；
+2. 魔王曲期间每 10 秒跳过约 **1,800 次 `SyncTransforms` / `RaycastNonAlloc` / `Cursor.set_*`**、**5,400 次 `ScreenPointToRay`**，缓存 **17,000+ 次 `Display/Screen`**，批处理 **17,000–19,000 次** 光标视觉 / `Component.transform` 调用，并消除 **12,500–14,600 次/10秒** 冗余 `Material` `LocalKeyword` 切换（切回普通曲后 `MatKwSkipped=0/0`，零误伤）；
+3. 启动与过场自动将 5 次 `2560×1440` 视频 RT 无损封顶至 `1920×1080`，歌曲结束时精准回收泄漏音频线程（`reaped AudioThreads=1, inner_disposed=1`）并销毁 8 个泄漏原生 `RenderTexture`。
 
 ```text
-[01:42:25.257] [OK] GameAssembly.dll @ 0x6fffe12f0000 (size=0x38e9000)
-[01:42:25.634] [OK] Resolved ifapp.Game.Input.InputManager::Update(0) -> 0x6fffe17c88f0 (RVA 0x4d88f0)
-[01:42:25.634] [OK] Resolved ifapp.Game.Input.InputManager::OnInputSystemEvent(2) -> 0x6fffe17c65c0 (RVA 0x4d65c0)
-[01:42:25.635] [OK] Resolved UnityEngine.Physics::SyncTransforms(0) -> 0x6fffe359d300 (RVA 0x22ad300)
-[01:42:25.635] [OK] Resolved UnityEngine.Physics::RaycastNonAlloc(UnityEngine.Ray, ...) -> 0x6fffe359ba60 (RVA 0x22aba60)
-[01:42:25.635] [OK] Resolved UnityEngine.Transform::get_position(0) -> 0x6fffe35271f0 (RVA 0x22371f0)
-[01:42:25.635] [OK] Resolved UnityEngine.Material::SetFloat(System.Int32, ...) -> 0x6fffe349f3c0 (RVA 0x21af3c0)
-[01:42:25.635] [OK] Resolved UnityEngine.Material::SetTextureOffset(System.Int32, ...) -> 0x6fffe34a0f50 (RVA 0x21b0f50)
-[01:42:25.635] [OK] Resolved UnityEngine.Material::set_color(1) -> 0x6fffe34a27f0 (RVA 0x21b27f0)
-[01:42:25.635] [OK] Resolved ifapp.Game.Scenes.GameScene::OnDestroy(0) -> 0x6fffe19f4540 (RVA 0x704540)
-[01:42:25.635] [INFO] Reflected IL2CPP ABI: objectHeader=0x10, arrayHeader=0x20, unityCachedPtr=0x10
-[01:42:25.637] [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
-[01:42:25.658] [READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
-...
-[01:43:27.977] [STATS 10s] skipped: SyncTransforms=1801, Raycast=1801, ScreenToRay=5403, CursorVis=1796, CursorLock=1796 | cached: Display/Screen=12530, Platform=1724 | batched Visual=14038 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
-[01:43:37.979] [STATS 10s] skipped: SyncTransforms=1808, Raycast=1808, ScreenToRay=5424, CursorVis=1798, CursorLock=1798 | cached: Display/Screen=12946, Platform=2098 | batched Visual=13880 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
-[01:43:47.980] [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
-[01:43:57.981] [STATS 10s] skipped: SyncTransforms=1774, Raycast=1774, ScreenToRay=5322, CursorVis=1753, CursorLock=1753 | cached: Display/Screen=12698, Platform=2054 | batched Visual=15531 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
-[01:44:09.394] [OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)
-[01:44:17.985] [STATS 10s] skipped: SyncTransforms=37, Raycast=0, ScreenToRay=0, CursorVis=0, CursorLock=0 | cached: Display/Screen=3030, Platform=74 | batched Visual=0 | coalesced menu=0 | reaped AudioThreads=1 (handles=1)
+[19:33:44.587] [OK] GameAssembly.dll @ 0x6fffe12e0000 (size=0x38e9000)
+[19:33:44.969] [OK] Reflected RenderTextureDescriptor layout: size=52, width=+0x0, height=+0x4
+[19:33:44.971] [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
+[19:33:44.971] [OK] Reflected C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect RenderTexture fields (1 / 1 / 3)
+[19:33:45.020] [READY] Installed and activated 35 optimization hooks. Init thread exiting (0 background threads).
+[19:33:46.712] [INFO] Layer 9: FMOD.System.setDSPBufferSize called (256x3, vanilla preserved)
+[19:33:47.416] [INFO] Layer 7A: capped VideoPlayer RenderTexture 2560x1440 -> 1920x1080 (screen=1920x1080, maxH=0)
+[19:33:53.059] [OK] Layer 8 active: destroyed 1 leaked native RenderTexture(s) in C2DVideoPlayer.OnDestroy
+... (魔王曲游玩中) ...
+[19:35:47.349] [STATS 10s] skipped: SyncTransforms=1809, Raycast=1809, ScreenToRay=5427, CursorVis=1760, CursorLock=1760 | cached: Display/Screen=17058, Platform=3102 | batched Visual=17006 | coalesced menu=0 | reaped AudioThreads=0 (handles=0) | VideoRTsCapped=0, BlurHQDowngraded=0, LeakedRTsDestroyed=0 | MatKwSkipped=10623/3737, BossVfxRTsScaled=0
+[19:37:37.376] [STATS 10s] skipped: SyncTransforms=1823, Raycast=1823, ScreenToRay=5469, CursorVis=1774, CursorLock=1774 | cached: Display/Screen=16882, Platform=2972 | batched Visual=17625 | coalesced menu=0 | reaped AudioThreads=0 (handles=0) | VideoRTsCapped=0, BlurHQDowngraded=0, LeakedRTsDestroyed=0 | MatKwSkipped=10775/3844, BossVfxRTsScaled=0
+[19:38:08.066] [OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)
+[19:38:17.385] [STATS 10s] skipped: SyncTransforms=399, Raycast=0, ScreenToRay=0, CursorVis=2, CursorLock=2 | cached: Display/Screen=6598, Platform=1002 | batched Visual=0 | coalesced menu=2 | reaped AudioThreads=1 (handles=1) | VideoRTsCapped=0, BlurHQDowngraded=0, LeakedRTsDestroyed=3 | MatKwSkipped=318/53, BossVfxRTsScaled=0
+... (普通曲游玩中：Layer 10 零误伤) ...
+[19:39:27.402] [STATS 10s] skipped: SyncTransforms=1806, Raycast=1806, ScreenToRay=5418, CursorVis=1770, CursorLock=1770 | cached: Display/Screen=16140, Platform=2652 | batched Visual=17010 | coalesced menu=0 | reaped AudioThreads=0 (handles=0) | VideoRTsCapped=0, BlurHQDowngraded=0, LeakedRTsDestroyed=0 | MatKwSkipped=0/0, BossVfxRTsScaled=0
 ```
+
+> *(注：Windows 下 384 kHz ASIO 设备实机验证记录见 PR #1：`[FMOD compatibility] driver_index=0 reported_rate_hz=384000 game_rate_hz=192000 (capped at FMOD 192 kHz limit)`，游戏 `Player.log` 确认以 `sampleRate:192000` 正常初始化。)*
 
 > **标准 A/B 对比方法**：在 `infalsus_perf_fix.ini` 中将 `enabled=0` 与 `enabled=1` 切换对比，并可将 `log_hitch_ms=20` 打开以逐帧记录卡顿拆分，即可在自己的 Windows / Linux / Steam Deck / macOS 机器上获取可复现的 A/B 帧率与线程数对比数据。
 
@@ -733,10 +784,11 @@ Summary: 10/10 checks verified against binary.
 | --- | --- | --- |
 | 打歌态 `RingBuffer<InputEvent>` 队列 | **100% 原始直通（永不合包/丢包）** | `Layer 4` 仅在 `CursorLockMode != Locked` 时运行 |
 | `InputEvent.StopwatchTime` / `DeltaVector2Value` | **零修改** | 所有原始时间戳与增量原样送达 `Gameplay.OnMouseMove` |
-| `FlickWindow` 反向清空与 `EvaluateChart()` | **零修改、零 Hook** | 全部 36 个 Hook 中不含任何谱面、判定、分数或存档方法 |
+| `FlickWindow` 反向清空与 `EvaluateChart()` | **零修改、零 Hook** | 全部 Hook 集合中不含任何谱面、判定、分数或存档方法 |
 | `Physics.SyncTransforms` / `RaycastNonAlloc` 跳过 | 仅限 `CursorMode.Locked` 打歌态 | `Gameplay.OnMouseMove`（`0x5f6180`）不读取射线结果；菜单态完整保留射线检测 |
-| `Transform` / `Material` 视觉批处理 | 帧内去重 + `get_position` 写后读自动局部同步 + 渲染前完整 Flush | 视觉表现与原版每帧最终画面一致，且不参与判定计算 |
-| `AudioClockTracker` 线程回收 | 仅在 `GameScene::OnDestroy()` **后置执行** | 此时旧场景已卸载，绝不触碰活跃曲目；若官方未来修复，因 `isRunning` 已为 `false` 将自动无操作 |
+| `Transform` / `Material` 视觉批处理（Layer 5 & 10） | 帧内去重 + 读前自动同步 + 渲染前完整 Flush | 视觉表现与原版每帧最终画面一致，且不参与判定计算 |
+| `AudioClockTracker` & `RenderTexture` 清理（Layer 6 & 8） | 仅在 `OnDestroy()` / `OnDisable()` **后置执行** | 绝不触碰活跃曲目或正在渲染的纹理；若官方未来修复将自动无操作 |
+| `FMOD.System.getDriverInfo` >192 kHz 限幅（Layer 9） | 仅在成功返回且 `>192000 Hz` 时生效 | 发生在时钟换算常数（`+0xD0`/`+0xD8`）与 `setSoftwareFormat` 之前，确保音频时钟与混音器完全一致 |
 
 ---
 
@@ -752,3 +804,6 @@ Summary: 10/10 checks verified against binary.
    - 反汇编 `UnityPlayer.dll`（`0x18077c580` / `0x180775b2f..0x180775b3d`）证实引擎通过 `GetProcAddress("il2cpp_init")` 调用 `GameAssembly.dll!il2cpp_init`（`0x1803822c0` → `Runtime::Init` `0x180310ff0..0x180312130`）；
    - `g_corlib`（`0x1833516a0`）与 `s_MainThread`（`0x183351610`）在 `Runtime::Init` 返回前即变为非空。BepInEx Doorstop 拦截 `il2cpp_init` 启动 `.NET CoreCLR` 并运行 Cpp2IL / Il2CppInterop（首次分析 56.8 MB `GameAssembly.dll` + 9.78 MB metadata v39 耗时可超过 60 秒）与 `IL2CPPChainloader`；
    - 因此，本补丁在检测到 `doorstop_config.ini`（enabled）或 `coreclr.dll` 时自动延长启动超时（默认 `180s`），并通过纯 OS 级 `EnumWindows` 等待 `UnityPlayer.dll` 创建主窗口 `L"UnityWndClass"`（`UnityPlayer.dll` 文件偏移 `0x1da05a8`）并额外等待 `bepinex_post_window_grace_ms`（默认 `1500ms`），确保在 `IL2CPPChainloader` 与所有 HarmonyX/Dobby 补丁完成后再调用 MinHook，避免 `SuspendThread` 死锁竞争，并安全链入已被外部 Hook 的重合函数入口。
+3. **系统代理转发的 `LdrLoadDll` 自递归防坑（`v1.4.1` 加固记录）**：
+   - Unity 在 `<RI> Initializing input.` 阶段首次调用 `HidD_GetHidGuid()`。若代理 DLL 通过裸文件名 `LoadLibraryExW(L"hid.dll", ..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 加载原版 DLL，Windows 与 Wine 的 `LdrLoadDll` 均会先匹配已加载模块列表并返回本地代理自身句柄，导致所有跳板自跳死循环。
+   - 因此 `src/dll_proxy.cpp` 始终通过 `GetSystemDirectoryW` 拼接 `System32` 绝对路径加载真实 DLL，并施加双重自保护（`g_self_module` 句柄校验 + `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)` 函数地址校验），彻底杜绝转发自递归。

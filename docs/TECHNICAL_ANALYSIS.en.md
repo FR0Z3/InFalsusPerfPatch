@@ -2,9 +2,31 @@
 
 **Language / 语言**: [简体中文](TECHNICAL_ANALYSIS.md) | English | [Plain-Language Explainer (ZH)](PLAIN_EXPLAINER.md) | [Back to README](../README.en.md)
 
-> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the ten binary performance/resource defects (plus cross-platform FMOD & overlay mechanics) found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
+> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the **eleven** binary performance & stability defects (plus BongoCat / CrossOver platform amplifier mechanics) found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
 >
-> No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py)) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
+> No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py), `11/11` checks) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
+
+### Contents & Overview of All 11 Defects
+
+| # | Area | Summary | Key `GameAssembly.dll` RVAs | Patch Layer |
+| :---: | :--- | :--- | :--- | :--- |
+| **1** | 2.1 Mouse / Input | Inverted `!visible` check in `InputManager.Update()` + empty-queue replay (amplified by BongoCat) | `0x4d8f7a` / `0x4d9000` / `0x4d8ae9` | Layer 2 (Default ON) |
+| **2** | 2.1 Mouse / Input | Per-packet `Physics.SyncTransforms` + 3× `ScreenPointToRay` + `RaycastNonAlloc` | `0x4d8cab` / `0x4d8cdf` / `0x4d8d9d` | Layer 1 (Default ON) |
+| **3** | 2.1 Mouse / Input | Per-packet `Display` / `Screen` / 2× `Application.platform` queries (dead macOS scroll flip) | `0x4d6a86..0x4d70e6` | Layer 3 (Default ON) |
+| **4** | 2.1 Mouse / Input | Uncoalesced 512-slot `RingBuffer<InputEvent>` in unlocked menus | `0x4d911a` / `0x4d8b98` | Layer 4 (Default ON) |
+| **5** | 2.1 Mouse / Input | Per-packet gameplay cursor `Transform` / `Component.transform` / `Material` write storm | `0x676c21..0x676c76` / `0x6740d0` | Layer 5 (Default ON) |
+| **6** | 2.2 Leaks | `GameScene::OnDestroy()` omits stopping `+0x1e8` 1000 Hz audio clock thread & FMOD handle | `0x704540` / `0x43d590` / `0x43da50` | Layer 6 (Default ON) |
+| **7** | 2.2 Leaks | Video players & `JudgementLineMeshEffect` call `RT.Release()` without `Object.Destroy()` | `0x6ac40a` / `0x6ad72b` / `0x475902` | Layer 8 (Default ON) |
+| **8** | 2.3 Video / VFX | 2560×1440 CPU-decoded VP8 Boss CGs + uncapped 2K target RT + 0 `skipOnDrop` callers | `0x6ad22a` / `0x6ad25f` / `0x46bc80` | Layer 7 (A ON / B opt) |
+| **9** | 2.3 Video / VFX | All 12 Boss `SpecialScene_*::Update()` thrash `DisableKeyword → EnableKeyword` (up to 22×/frame) | `0x5fe40c..0x67b6e6` (79 / 78 sites) | Layer 10 (Default ON) |
+| **10** | 2.3 Video / VFX | Zero shader warmup callers + 15 custom RenderGraph passes / 30 full-res post-effect RTs | `0x21bdcd0` / `0x468e50` / `0x20708b0` | Layer 11 (Default OFF) |
+| **11** | 2.4 Audio | `FMOD.System.getDriverInfo` rate passed unclamped (>192 kHz) to clock math & `setSoftwareFormat` | `0x442eec` → `0x442f08` → `0x442f8b` | Layer 9 (192k ON) |
+
+- [1. Binary Fingerprints](#1-binary-fingerprints-chain-of-custody)
+- [2. Disassembly Evidence for All 11 Defects](#2-disassembly-evidence-for-all-eleven-binary-defects) ([2.1 Mouse / Input](#21-mouse-input--compositor-pipeline-defects-15--bongocat) · [2.2 Thread & RT Leaks](#22-long-session-thread--rendertexture-leaks-defects-67) · [2.3 Boss CG & VFX](#23-boss-2k-video--in-song-vfx-pipeline-defects-810) · [2.4 Audio Subsystem](#24-audio-subsystem-asio-192-khz-rate-bug--crossover-clock-mechanics-defect-11))
+- [3. Zero-Trust Independent Verification](#3-zero-trust-independent-verification-no-patch-required)
+- [4. Proof of 100% Vanilla Gameplay Judgment Preservation](#4-proof-of-100-vanilla-gameplay-judgment-preservation)
+- [5. Proxy Selection (`hid.dll`) & BepInEx 6 Coexistence Forensics](#5-proxy-selection-hiddll--bepinex-6-il2cpp-coexistence-forensics)
 
 ---
 
@@ -34,9 +56,11 @@ Every instruction quoted below can be checked directly in IDA Pro, Ghidra, Binar
 
 ---
 
-## 2. Disassembly Evidence for All Ten Binary Defects (+ CrossOver Audio / Overlay Mechanics)
+## 2. Disassembly Evidence for All Eleven Binary Defects
 
-### Defect #1: Inverted Boolean Check in `InputManager.Update()` + Empty-Queue Event Replay
+### 2.1 Mouse Input & Compositor Pipeline (Defects #1–#5 + BongoCat)
+
+#### Defect #1: Inverted Boolean Check in `InputManager.Update()` + Empty-Queue Event Replay
 
 - **Method**: `Game.Input.dll::ifapp.Game.Input.InputManager::Update()`
 - **Location**: Entry `RVA 0x4d88f0`; empty-queue replay `RVA 0x4d8a49..0x4d8ae9`; cursor sync `RVA 0x4d8f50..0x4d9019`
@@ -107,7 +131,7 @@ if (visible || lockState != CursorLockMode.Locked)
 
 ---
 
-### Defect #2: Per-Packet `Physics.SyncTransforms()` + 3× `ScreenPointToRay()` + `RaycastNonAlloc()`
+#### Defect #2: Per-Packet `Physics.SyncTransforms()` + 3× `ScreenPointToRay()` + `RaycastNonAlloc()`
 
 - **Methods**: `InputManager::Update()` dispatch loop (`RVA 0x4d8c3f..0x4d8da2`) and `InputManager::ProcessEventOnInputReceiver()` (`RVA 0x4d72e0..0x4d7980`)
 - **Whole-Binary Xref Counts**:
@@ -139,7 +163,7 @@ At 8000 Hz and 60 FPS (~133 packets/frame), this executes **133 full-scene PhysX
 
 ---
 
-### Defect #3: Per-Packet Display / Screen / Platform Queries in `OnInputSystemEvent()`
+#### Defect #3: Per-Packet Display / Screen / Platform Queries in `OnInputSystemEvent()`
 
 - **Method**: `InputManager::OnInputSystemEvent(InputEventPtr, InputDevice)` (`RVA 0x4d65c0..0x4d72d5`)
 
@@ -210,7 +234,7 @@ Because `scroll.y != 0f` is not checked first, `#if UNITY_EDITOR_OSX || UNITY_ST
 
 ---
 
-### Defect #4: Non-Coalesced Menu Queue & `RingBuffer<InputEvent>` Layout
+#### Defect #4: Non-Coalesced Menu Queue & `RingBuffer<InputEvent>` Layout
 
 - **Locations**: `InputManager::.ctor` (`RVA 0x4d9090`) and `InputManager::Update` (`RVA 0x4d8b90`)
 
@@ -228,7 +252,7 @@ Every raw `MousePosition` packet in unlocked menus is dispatched individually to
 
 ---
 
-### Defect #5: Per-Packet Gameplay Cursor `Transform` & `Material` Write Storm
+#### Defect #5: Per-Packet Gameplay Cursor `Transform` & `Material` Write Storm
 
 - **Call Chain**: `Gameplay::OnMouseMove` (`RVA 0x5f6180`) → `SetGhostCursorPos` (`RVA 0x676b50`) & `UpdateSkyCursorMat` (`RVA 0x6740d0`)
 
@@ -245,9 +269,15 @@ Every raw `MousePosition` packet in unlocked menus is dispatched individually to
 
 Live 10-second gameplay telemetry measures **~15,500 redundant Transform/Material writes per 10 seconds** eliminated by batching until frame render. Moving visual cursor/material updates to `LateUpdate()` fixes this cleanly upstream.
 
+#### Platform Note: Why BongoCat Overlays Amplify Defects #1–#5
+- BongoCat installs a global `WH_MOUSE_LL` hook and renders a topmost transparent layered window (`WS_EX_TOPMOST | WS_EX_LAYERED`), forcing Windows DWM out of DirectFlip / Independent Flip. Larger/faster mouse sweeps produce more raw packets per frame, amplifying Defects #1–#5 plus external `Cursor.set_visible` calls (`StoryScene` `0x542b67` / `0x543fb4`, coroutine `0x5676e5`), 4× per-packet `Display.get_main()` (`0x21998e0`), and 2× per-packet `Component.get_transform()` in `Track::_BBA` (`0x673013` / `0x673047`).
+- The patch addresses this with process-wide focus-aware `Cursor` deduplication (`Application.isFocused`), `Display.get_main()` caching in Layer 3, and per-frame `Component.get_transform()` caching in Layer 5 (still 0 gameplay coalescing).
+
 ---
 
-### Defect #6: Permanent 1000 Hz Audio Clock Thread & FMOD Handle Leak in `GameScene::OnDestroy()`
+### 2.2 Long-Session Thread & `RenderTexture` Leaks (Defects #6–#7)
+
+#### Defect #6: Permanent 1000 Hz Audio Clock Thread & FMOD Handle Leak in `GameScene::OnDestroy()`
 
 #### Proof A: `GameScene::OnDestroy()` Disposes 7 Audio Fields, Omitting `+0x1e8`
 
@@ -326,7 +356,7 @@ this.audioClockTracker = null;
 
 ---
 
-### Defect #7 (Added in v1.3.0): Native `RenderTexture` Leak (`Release()` Without `Object.Destroy()`)
+#### Defect #7: Native `RenderTexture` Leak (`Release()` Without `Object.Destroy()`)
 
 - **Functions & Locations**:
   - `Game.dll::ifapp.Game.UI.C2DVideoPlayer::OnDestroy()` (`RVA 0x6ac180..0x6ac4d4`, calls `RenderTexture::Release` at `0x6ac40a`)
@@ -378,7 +408,11 @@ if (this.renderTexture)
 
 ---
 
-### Defect #8 (Added in v1.3.0): 2560×1440 CPU-Decoded VP8 Boss CG Videos + Uncapped Target `RenderTexture` + Full-Res HQ Blur
+### 2.3 Boss 2K Video & In-Song VFX Pipeline (Defects #8–#10)
+
+> **Key Distinction**: Boss CG lag (intro cutscenes) is caused by Defect #8 (`2560×1440` CPU-decoded VP8 WebM videos), whereas in-song Boss VFX lag is caused by Defects #9 and #10 inside the 12 `SpecialScene_*` shader/RenderGraph controllers.
+
+#### Defect #8: 2560×1440 CPU-Decoded VP8 Boss CG Videos + Uncapped Target `RenderTexture` + Full-Res HQ Blur
 
 - **Assets & Functions**:
   - 11 Boss intro BGA Addressables bundles (`Albedo/CodeLeviathan/Enigma/Zetta/PhylaXron/...-BGAIntro.webm`) are **145.6–169.9 MB each** (**1.72 GB total**). Parsing their WebM EBML headers confirms **`V_VP8`** at **`2560 × 1440`** (some with alpha).
@@ -400,44 +434,20 @@ if (this.renderTexture)
 ```
 
 ```csharp
-// Layer 7A (default ON, lossless, NEVER skips videos):
-// - Enforces videoPlayer.skipOnDrop = true on Prepare() / Play()
+// Layer 7A (default ON, NEVER skips videos):
+// - Static xref scan confirms 0 callers of VideoPlayer::set_url; 100% of game videos use VideoPlayer.clip
+//   (set_clip is called immediately before Prepare()). GameObject::get_scene(0) (0x2205820) returns a 4-byte
+//   SceneHandle in EAX, verified dynamically at runtime via GetArrayElementSize(Scene) == 4.
+// - Enables videoPlayer.skipOnDrop = true on Prepare() / Play() for identified scenes/clips outside
+//   StartUpScene, TitleScene, and Main-Title-Bg-V3-Loop (preserving vanilla intro/title playback).
 // - Caps oversized 2560x1440 RenderTexture to current Screen.width x Screen.height before Prepare()
-//   (44% fewer pixels at 1080p, 75% fewer at 720p; optional video_rt_max_height for low-spec)
+//   (44% fewer pixels at 1080p, 75% fewer at 720p; optional video_rt_max_height for low-spec).
 // Layer 7B (default OFF): optional SetBlur(..., isHigherResolution: false) uses built-in downsampled blur.
 ```
 
 ---
 
-### Defect #9 & Platform Amplifiers (Added in v1.3.0): CrossOver A/V Offset Drift & BongoCat Mouse Overlay Stutter
-
-- **CrossOver / Wine Progressive +80–90 ms Per-Song A/V Desync**:
-  - `ifapp_fmod_native.dll!ifapp_fmod_clock_tracking_try_get_calculated` (`0x1800021a0..0x180002202`) extrapolates audio time via a DSP-callback seqlock + `QueryPerformanceCounter`, completely independent of Unity's render framerate.
-  - `Game.Audio` initializes FMOD with default **`256 samples × 3 buffers` (~16 ms)** (`0x443236..0x443398` → `FMOD.System::setDSPBufferSize` `0x43bd30`).
-  - On low-RAM macOS CrossOver, each leaked 1000 Hz `AudioClockTracker` thread (Defect #6) + leaked native `RenderTexture`s (Defect #7) compounds render/present queue latency every single song while hardware-clocked audio keeps playing smoothly — producing severe A/V desync until restart.
-- **BongoCat Overlay + Mouse Movement Amplitude Scaling**:
-  - BongoCat installs a global `WH_MOUSE_LL` hook and renders a topmost transparent layered window (`WS_EX_TOPMOST | WS_EX_LAYERED`), forcing Windows DWM out of DirectFlip/Independent Flip. Larger/faster mouse sweeps produce more raw packets per frame, amplifying Defects #1–#5 plus external `Cursor.set_visible` calls (`StoryScene` `0x542b67` / `0x543fb4`, coroutine `0x5676e5`), 4× per-packet `Display.get_main()` (`0x21998e0`), and 2× per-packet `Component.get_transform()` in `Track::_BBA` (`0x673013` / `0x673047`).
-  - v1.3.0 expands Layer 2 to process-wide focus-aware cursor deduplication (`Application.isFocused`), adds `Display.get_main()` caching to Layer 3, and adds per-frame `Component.get_transform()` caching to Layer 5 (still 0 gameplay coalescing).
-
-```asm
-; Game.Audio FMOD default DSP buffer (0x443236 .. 0x443398)
-180443236: c7 44 24 50 00 01 00 00 mov DWORD PTR [rsp+0x50], 0x100  ; 256 samples
-18044323e: c7 84 24 88 00 00 00 03 mov DWORD PTR [rsp+0x88], 0x3    ; 3 buffers (~16ms)
-180443398: e8 93 89 ff ff          call 0x18043bd30                 ; FMOD.System::setDSPBufferSize(256, 3)
-
-; ifapp_fmod_native.dll clock extrapolation (0x1800021ac .. 0x1800021ff)
-1800021ac: 48 8b 1d c5 9a 01 00 mov    rbx, QWORD PTR [rip+0x19ac5] ; lastDspSamples
-1800021b3: 48 8b 15 c6 9a 01 00 mov    rdx, QWORD PTR [rip+0x19ac6] ; lastQpcTicks
-1800021eb: 48 2b ea             sub    rbp, rdx                     ; deltaTicks = nowQpc - lastQpcTicks
-1800021f7: e8 44 fd ff ff       call   0x180001f40                  ; TicksToSamples(deltaTicks, sampleRate)
-1800021fc: 48 03 c3             add    rax, rbx                     ; audioSamples independent of Unity FPS
-```
-
----
-
-### Defect #9 (v1.4.0 — Boss VFX Root Cause #1): Per-Frame `Material.DisableKeyword → EnableKeyword` Thrashing Across All 12 Boss `SpecialScene_*::Update()`
-
-> **Key Distinction**: Boss CG lag (intro cutscenes) is caused by Defect #8 (`2560×1440` CPU-decoded VP8 WebM videos), whereas in-song Boss VFX lag is caused by Defects #9 and #10 below inside the 12 `SpecialScene_*` shader/RenderGraph controllers.
+#### Defect #9: Per-Frame `Material.DisableKeyword → EnableKeyword` Thrashing Across All 12 Boss `SpecialScene_*::Update()`
 
 - **Call chain**: `GameScene::Update()` (`0x705c60` → `0x705dee`) → `Gameplay::Update()` (`0x5f9490` → `0x5f98bd: call [rax+0x188]`) → all 12 Boss `SpecialScene_*::Update()` (`0x5fe40c..0x67b6e6`).
 - **Disassembly (`SpecialScene_1::Update`, `0x5fe4dd..0x5fe576`, repeated across all 12 Boss scenes)**:
@@ -457,7 +467,7 @@ if (this.renderTexture)
 
 ---
 
-### Defect #10 (v1.4.0 — Boss VFX Root Cause #2 & #3): Zero Shader Warmup Callers + Stacked Full-Res URP RenderGraph Blits
+#### Defect #10: Zero Shader Warmup Callers + Stacked Full-Res URP RenderGraph Blits
 
 - **Zero Shader Warmup**: Whole-binary Xrefs confirm **`0` callers** of `Shader::WarmupAllShaders()` (`0x21bdcd0`) and **`0` callers** of `ShaderVariantCollection::WarmUp()` (`0x22133d0` / `0x221343a`). First-time Boss Challenge plays trigger synchronous D3D11 / DXVK / D3DMetal shader variant / PSO compilation hitches as new 3–11 keyword combinations activate mid-song. *(By design, the patch does NOT blindly call `Shader.WarmupAllShaders()` at startup to avoid 15–60s launch freezes; upstream should ship a curated `ShaderVariantCollection` warmed during song transitions.)*
 - **Full-Res Stacked URP RenderGraph Passes**: `Hub::AddRenderGraph` (`0x468e50`, **15** registrations: 12 Boss `_SpecialScene_*_TempRT` full-res `Apply + CopyBack` dual-blit passes at `RenderPassEvent=600` + `JudgementLineMeshEffect` 8-pass/4-RT blur + `BackgroundDiamond` 5-pass/4-RT blur + `LatentDualityBackgroundV1`), plus **30** `UniversalRenderer::CreateRenderGraphTexture` (`0x20708b0`) call sites across `Game` & `Game.Common.Rendering`.
@@ -471,6 +481,42 @@ if (this.renderTexture)
 ```
 
 - **Layer 11 fix (default OFF = `100`, optional low-spec / CrossOver tuning)**: Hooks `UniversalRenderer::CreateRenderGraphTexture` with dynamic `RenderTextureDescriptor` reflection and strict prefix allowlist (`_SpecialScene_*`, `_BlurHighQualityTemp`, `_JudgementLine_*`, `_BackgroundDiamond_*`) to optionally downscale offscreen Boss/Judgement VFX RTs (`boss_vfx_rt_scale`, `judgement_vfx_rt_scale`), never touching camera color, depth, shadow, or UI targets.
+
+---
+
+### 2.4 Audio Subsystem: ASIO >192 kHz Rate Bug & CrossOver Clock Mechanics (Defect #11)
+
+#### Defect #11: `FMOD.System.getDriverInfo` Sample Rate Passed Unclamped (>192 kHz) to Audio Clock & `setSoftwareFormat`
+
+> Discovered and verified on a 384 kHz ASIO DAC (Fosi K7) by **[@FR0Z3](https://github.com/FR0Z3)** in [PR #1](https://github.com/Nanagokyuu/InFalsusPerfPatch/pull/1).
+
+- **Whole-binary Xref counts**: `FMOD.System::getDriverInfo(7)` (`RVA 0x43b6e0`, sole overload) has 2 callers (`0x44271c` enumeration, `0x442eec` audio core init); `FMOD.System::setSoftwareFormat(3)` (`RVA 0x43c050`) has **1 sole caller** (`0x442f8b`).
+- **Root cause**: FMOD Core enforces a maximum software mixer rate of **`192000 Hz`** (`FMOD_ERR_INVALID_PARAM` above 192 kHz). On >192 kHz ASIO devices (e.g. 384 kHz), the game stores the unclamped rate in `[static+0xC8]`, derives its audio clock conversion ratios (`+0xD0`, `+0xD8`) from it, and passes it directly into `setSoftwareFormat` — failing audio init and hanging startup.
+
+```asm
+; --- (A) Unclamped getDriverInfo -> audio clock math -> setSoftwareFormat (0x442eec..0x442f94) ---
+180442eec: e8 ef 87 ff ff          call   0x18043b6e0                ; FMOD.System::getDriverInfo(..., out [static+0xC8], ...)
+180442f08: 8b 99 c8 00 00 00       mov    ebx, DWORD PTR [rcx+0xc8]  ; unclamped sampleRate (e.g. 384000)
+180442f25: f2 0f 5e c8             divsd  xmm1, xmm0                 ; [static+0xD0] = (double)sampleRate / StopwatchFreq
+180442f59: f2 0f 59 c6             mulsd  xmm0, xmm6                 ; [static+0xD8] = (double)sampleRate * 0.001
+180442f85: 8b 92 c8 00 00 00       mov    edx, DWORD PTR [rdx+0xc8]  ; unclamped sampleRate (e.g. 384000)
+180442f8b: e8 c0 90 ff ff          call   0x18043c050                ; [BUG] FMOD.System::setSoftwareFormat(rate, 0, 2) -> ERR_INVALID_PARAM!
+
+; --- (B) Game.Audio FMOD default DSP buffer (0x443236 .. 0x443398) ---
+180443236: c7 44 24 50 00 01 00 00 mov DWORD PTR [rsp+0x50], 0x100   ; 256 samples
+18044323e: c7 84 24 88 00 00 00 03 mov DWORD PTR [rsp+0x88], 0x3     ; 3 buffers (~16ms)
+180443398: e8 93 89 ff ff          call 0x18043bd30                  ; FMOD.System::setDSPBufferSize(256, 3)
+
+; --- (C) ifapp_fmod_native.dll clock extrapolation (0x1800021ac .. 0x1800021ff) ---
+1800021ac: 48 8b 1d c5 9a 01 00    mov    rbx, QWORD PTR [rip+0x19ac5] ; lastDspSamples
+1800021b3: 48 8b 15 c6 9a 01 00    mov    rdx, QWORD PTR [rip+0x19ac6] ; lastQpcTicks
+1800021eb: 48 2b ea                sub    rbp, rdx                     ; deltaTicks = nowQpc - lastQpcTicks
+1800021f7: e8 44 fd ff ff          call   0x180001f40                  ; TicksToSamples(deltaTicks, sampleRate)
+1800021fc: 48 03 c3                add    rax, rbx                     ; audioSamples independent of Unity FPS
+```
+
+- **Why clamping at `getDriverInfo` (not `setSoftwareFormat`) is essential**: Clamping only in `setSoftwareFormat` would leave the game's audio clock factors (`+0xD0`, `+0xD8`) computed at 384 kHz while FMOD mixes at 192 kHz, causing a 2× rhythm timing desync. Clamping successful `getDriverInfo` results above `192000 Hz` keeps both software mixer and audio clock strictly synchronized without directly touching hardware rates.
+- **CrossOver / Wine progressive A/V drift note**: Because `ifapp_fmod_native.dll` (excerpt C) extrapolates audio time via hardware QPC completely independently of Unity FPS, per-song leaks from Defects #6 and #7 compound render-queue latency on low-RAM macOS CrossOver while audio remains unaffected (+80–90 ms/song drift). Layers 6 + 8 fix the root cause; Layer 9 also provides optional default-off DSP buffer overrides and `INFALSUS_PERFPATCH_FMOD_TRACE=1`.
 
 ---
 
@@ -530,29 +576,32 @@ Verified output against official `v1.0.7b` (BuildID `26151514`):
        ShaderVariantCollection_WarmUp_callers: 0
        Hub_AddRenderGraph_callers: 15
        CreateRenderGraphTexture_game_and_rendering_callers: 30
-Summary: 10/10 checks verified against binary.
+[PASS] Bug #11 (v1.4.2): FMOD.System.getDriverInfo rate passed unclamped (>192 kHz) to audio clock & setSoftwareFormat
+       FMOD_getDriverInfo_callers: ['0x44271c', '0x442eec']
+       FMOD_setSoftwareFormat_callers: ['0x442f8b']
+       clock_rate_load_0x442f08: 8b99c8000000
+       sw_format_rate_load_0x442f85: 8b92c8000000
+       has_192000_clamp_constant_between_calls: False
+Summary: 11/11 checks verified against binary.
 ```
 
-### Method C: Unedited Live Telemetry (`v1.0.1` `infalsus_perf_fix.log`)
+### Method C: Unedited Live Telemetry (Boss Song + Normal Song Playthrough)
 
-Every RVA dynamically resolved via public IL2CPP reflection matches the static disassembly 1-to-1, and live 10-second gameplay stats confirm the exact call ratios:
+Every RVA dynamically resolved via public IL2CPP reflection matches the static disassembly 1-to-1, and live 10-second gameplay stats confirm Layers 1–10 active with zero errors (12,500–14,600/10s Boss `LocalKeyword` flips eliminated, `0/0` in normal songs; 5× 2K video RTs capped to 1080p; 8 leaked native RTs destroyed; leaked audio clock thread reaped):
 
 ```text
-[01:42:25.634] [OK] Resolved ifapp.Game.Input.InputManager::Update(0) -> 0x6fffe17c88f0 (RVA 0x4d88f0)
-[01:42:25.635] [OK] Resolved UnityEngine.Physics::SyncTransforms(0) -> 0x6fffe359d300 (RVA 0x22ad300)
-[01:42:25.635] [OK] Resolved UnityEngine.Physics::RaycastNonAlloc(UnityEngine.Ray, ...) -> 0x6fffe359ba60 (RVA 0x22aba60)
-[01:42:25.635] [OK] Resolved UnityEngine.Transform::get_position(0) -> 0x6fffe35271f0 (RVA 0x22371f0)
-[01:42:25.635] [OK] Resolved UnityEngine.Material::SetFloat(System.Int32, ...) -> 0x6fffe349f3c0 (RVA 0x21af3c0)
-[01:42:25.635] [OK] Resolved UnityEngine.Material::SetTextureOffset(System.Int32, ...) -> 0x6fffe34a0f50 (RVA 0x21b0f50)
-[01:42:25.635] [OK] Resolved UnityEngine.Material::set_color(1) -> 0x6fffe34a27f0 (RVA 0x21b27f0)
-[01:42:25.635] [OK] Resolved ifapp.Game.Scenes.GameScene::OnDestroy(0) -> 0x6fffe19f4540 (RVA 0x704540)
-[01:42:25.637] [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
-[01:42:25.658] [READY] Installed and activated 20 optimization hooks. Init thread exiting (0 background threads).
-...
-[01:43:47.980] [STATS 10s] skipped: SyncTransforms=1812, Raycast=1812, ScreenToRay=5436, CursorVis=1787, CursorLock=1787 | cached: Display/Screen=13450, Platform=2578 | batched Visual=14792 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
-[01:43:57.981] [STATS 10s] skipped: SyncTransforms=1774, Raycast=1774, ScreenToRay=5322, CursorVis=1753, CursorLock=1753 | cached: Display/Screen=12698, Platform=2054 | batched Visual=15531 | coalesced menu=0 | reaped AudioThreads=0 (handles=0)
-[01:44:09.394] [OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)
-[01:44:17.985] [STATS 10s] skipped: SyncTransforms=37, Raycast=0, ScreenToRay=0, CursorVis=0, CursorLock=0 | cached: Display/Screen=3030, Platform=74 | batched Visual=0 | coalesced menu=0 | reaped AudioThreads=1 (handles=1)
+[19:33:44.969] [OK] Reflected RenderTextureDescriptor layout: size=52, width=+0x0, height=+0x4
+[19:33:44.971] [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
+[19:33:45.020] [READY] Installed and activated 35 optimization hooks. Init thread exiting (0 background threads).
+[19:33:46.712] [INFO] Layer 9: FMOD.System.setDSPBufferSize called (256x3, vanilla preserved)
+[19:33:47.416] [INFO] Layer 7A: capped VideoPlayer RenderTexture 2560x1440 -> 1920x1080 (screen=1920x1080, maxH=0)
+[19:33:53.059] [OK] Layer 8 active: destroyed 1 leaked native RenderTexture(s) in C2DVideoPlayer.OnDestroy
+... (Boss Challenge song) ...
+[19:37:37.376] [STATS 10s] skipped: SyncTransforms=1823, Raycast=1823, ScreenToRay=5469, CursorVis=1774, CursorLock=1774 | cached: Display/Screen=16882, Platform=2972 | batched Visual=17625 | coalesced menu=0 | reaped AudioThreads=0 (handles=0) | VideoRTsCapped=0, BlurHQDowngraded=0, LeakedRTsDestroyed=0 | MatKwSkipped=10775/3844, BossVfxRTsScaled=0
+[19:38:08.066] [OK] Layer 6 active: cleanly stopped leaked GameScene audio clock thread (inner_disposed=1)
+[19:38:17.385] [STATS 10s] skipped: SyncTransforms=399, Raycast=0, ScreenToRay=0, CursorVis=2, CursorLock=2 | cached: Display/Screen=6598, Platform=1002 | batched Visual=0 | coalesced menu=2 | reaped AudioThreads=1 (handles=1) | VideoRTsCapped=0, BlurHQDowngraded=0, LeakedRTsDestroyed=3 | MatKwSkipped=318/53, BossVfxRTsScaled=0
+... (Normal song: 0 false positives on Layer 10) ...
+[19:39:27.402] [STATS 10s] skipped: SyncTransforms=1806, Raycast=1806, ScreenToRay=5418, CursorVis=1770, CursorLock=1770 | cached: Display/Screen=16140, Platform=2652 | batched Visual=17010 | coalesced menu=0 | reaped AudioThreads=0 (handles=0) | VideoRTsCapped=0, BlurHQDowngraded=0, LeakedRTsDestroyed=0 | MatKwSkipped=0/0, BossVfxRTsScaled=0
 ```
 
 ---
@@ -563,10 +612,11 @@ Every RVA dynamically resolved via public IL2CPP reflection matches the static d
 | --- | --- | --- |
 | Gameplay `RingBuffer<InputEvent>` | **100% raw pass-through** | Layer 4 only runs when `CursorLockMode != Locked` |
 | `StopwatchTime` & `DeltaVector2Value` | **Untouched** | Delivered bit-for-bit identically to `Gameplay.OnMouseMove` |
-| `FlickWindow` & `EvaluateChart()` | **Zero hooks, zero edits** | None of the 36 hooks touch charting, timing, scoring, or save data |
+| `FlickWindow` & `EvaluateChart()` | **Zero hooks, zero edits** | None of the hooks touch charting, timing, scoring, or save data |
 | `Physics` / `Raycast` skips | Restricted to `CursorMode.Locked` | `Gameplay.OnMouseMove` ignores raycast hits; menus keep full raycasting |
-| Visual `Transform` / `Material` batching | Per-frame dedup + on-demand `get_position` sync + pre-render flush | Final rendered frame matches vanilla with zero judgment impact |
-| `AudioClockTracker` cleanup | **Post-hook** on `GameScene::OnDestroy()` only | Runs only after scene teardown; becomes a silent no-op if fixed upstream |
+| Visual `Transform` / `Material` batching (L5 & L10) | Per-frame dedup + on-demand read sync + pre-render flush | Final rendered frame matches vanilla with zero judgment impact |
+| `AudioClockTracker` & `RenderTexture` cleanup (L6 & L8) | **Post-hook** on `OnDestroy()` / `OnDisable()` only | Runs only after teardown; becomes a silent no-op if fixed upstream |
+| `FMOD.System.getDriverInfo` >192 kHz clamp (L9) | Active only on `RESULT.OK` and `rate > 192000` | Runs before both clock ratios (`+0xD0`/`+0xD8`) and `setSoftwareFormat` so audio timing stays strictly synchronized |
 
 ---
 
@@ -582,3 +632,6 @@ PE import-table and initialization-path analysis across `infalsus.exe`, `UnityPl
    - Disassembly of `UnityPlayer.dll` (`0x18077c580`, `0x180775b2f..0x180775b3d`) confirms the engine resolves and invokes `GameAssembly.dll!il2cpp_init` (`0x1803822c0` → `Runtime::Init` `0x180310ff0..0x180312130`).
    - Both `g_corlib` (`0x1833516a0`) and `s_MainThread` (`0x183351610`) become non-null before `Runtime::Init` returns, while Doorstop intercepts `il2cpp_init` to boot `.NET CoreCLR`, run Cpp2IL / Il2CppInterop generation (which can exceed 60s on first launch for a 56.8 MB DLL + 9.78 MB v39 metadata), and launch `IL2CPPChainloader`.
    - When `doorstop_config.ini` (enabled) or `coreclr.dll` is detected, `InFalsusPerfPatch` automatically extends the startup timeout (`180s` default) and uses a pure Win32 `EnumWindows` check (zero Unity icalls) to wait for `L"UnityWndClass"` (`UnityPlayer.dll` offset `0x1da05a8`) plus `bepinex_post_window_grace_ms` (`1500ms` default) before invoking MinHook — avoiding `SuspendThread` contention with CoreCLR startup and chaining cleanly over any method already patched by HarmonyX/Dobby.
+3. **System32 Proxy Forwarding `LdrLoadDll` Self-Recursion Guard (`v1.4.1`)**:
+   - Unity calls `HidD_GetHidGuid()` during `<RI> Initializing input.`. Passing a bare filename (`L"hid.dll"`) to `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` matches the already-loaded local proxy DLL in Windows/Wine's `LdrLoadDll` module list and causes infinite thunk self-recursion.
+   - `src/dll_proxy.cpp` therefore always resolves the absolute `System32` path via `GetSystemDirectoryW` and enforces double self-module (`g_self_module`) and self-address (`GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)`) guards before populating `g_proxy_procs`.
