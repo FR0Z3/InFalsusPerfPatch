@@ -7,9 +7,11 @@ extern "C" {
 
 constexpr uint32_t kPerfFixApiVersionV1 = 1;
 constexpr uint32_t kPerfFixApiVersionV2 = 2;
-constexpr uint32_t kPerfFixApiVersion = 3;
+constexpr uint32_t kPerfFixApiVersionV3 = 3;
+constexpr uint32_t kPerfFixApiVersion = 4;
 constexpr uint32_t kPerfFixConfigSizeV1 = 80;
 constexpr uint32_t kPerfFixConfigSizeV2 = 112;
+constexpr uint32_t kPerfFixConfigSizeV3 = 128;
 
 enum PerfFixLogLevel : int32_t {
     kPerfFixLogInfo = 0,
@@ -65,14 +67,22 @@ struct PerfFixExternalConfig {
     int32_t boss_vfx_rt_scale;           // Layer 11: optional % scale for _SpecialScene_* & HQ Blur RTs (default 100)
     int32_t judgement_vfx_rt_scale;      // Layer 11: optional % scale for JudgementLine/BackgroundDiamond RTs (default 100)
     int32_t reserved_v3_pad;             // Reserved (must be 0; keeps 16-byte alignment)
+
+    // API v4 additions (v1.5.0): Layer 12 FMOD WASAPI audio device sync & auto-follow (appended at offset 128)
+    int32_t fix_fmod_audio_device_sync;     // Layer 12A: lossless UI/FMOD audio device sync & reconnect recovery (default 1)
+    int32_t fmod_auto_follow_default_device;// Layer 12B: optional WASAPI auto-follow Windows default playback device (default 0)
+    int32_t reserved_v4_pad0;               // Reserved (must be 0; keeps 16-byte alignment)
+    int32_t reserved_v4_pad1;               // Reserved (must be 0; keeps 16-byte alignment)
 };
 
 static_assert(offsetof(PerfFixExternalConfig, optimize_video_player) == kPerfFixConfigSizeV1,
               "PerfFixExternalConfig v1 prefix must remain 80 bytes");
 static_assert(offsetof(PerfFixExternalConfig, fix_boss_vfx_keyword_thrash) == kPerfFixConfigSizeV2,
               "PerfFixExternalConfig v2 prefix must remain 112 bytes");
-static_assert(sizeof(PerfFixExternalConfig) == 128,
-              "PerfFixExternalConfig v3 must stay 128 bytes on 64-bit platforms");
+static_assert(offsetof(PerfFixExternalConfig, fix_fmod_audio_device_sync) == kPerfFixConfigSizeV3,
+              "PerfFixExternalConfig v3 prefix must remain 128 bytes");
+static_assert(sizeof(PerfFixExternalConfig) == 144,
+              "PerfFixExternalConfig v4 must stay 144 bytes on 64-bit platforms");
 
 } // extern "C"
 
@@ -81,6 +91,9 @@ namespace mousefix {
 inline bool IsValidExternalConfigHeader(const PerfFixExternalConfig* cfg) {
     if (!cfg) return false;
     if (cfg->api_version == kPerfFixApiVersion && cfg->struct_size == sizeof(PerfFixExternalConfig)) {
+        return true;
+    }
+    if (cfg->api_version == kPerfFixApiVersionV3 && cfg->struct_size == kPerfFixConfigSizeV3) {
         return true;
     }
     if (cfg->api_version == kPerfFixApiVersionV2 && cfg->struct_size == kPerfFixConfigSizeV2) {
@@ -97,6 +110,10 @@ inline bool HasExternalConfigV2Fields(const PerfFixExternalConfig& cfg) {
 }
 
 inline bool HasExternalConfigV3Fields(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version >= kPerfFixApiVersionV3 && cfg.struct_size >= kPerfFixConfigSizeV3;
+}
+
+inline bool HasExternalConfigV4Fields(const PerfFixExternalConfig& cfg) {
     return cfg.api_version >= kPerfFixApiVersion && cfg.struct_size >= sizeof(PerfFixExternalConfig);
 }
 

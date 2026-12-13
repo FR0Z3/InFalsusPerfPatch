@@ -18,8 +18,9 @@
 | **魔王曲 2K 过场 CG 卡顿** | 魔王曲 CG 为 2560×1440 纯 CPU 软解 VP8 视频，且未按屏幕分辨率限制离屏 RT | **Layer 7A（默认开）**：为已识别的游玩/魔王曲视频开启 `skipOnDrop`（保留启动页、`TitleScene` 及标题背景 `Main-Title-Bg-V3-Loop` 原值），并将超分 RT 等比封顶至屏幕尺寸（**绝不跳过视频**） |
 | **魔王曲局内特效掉帧** | 全部 12 首魔王曲每帧对同一材质先 `DisableKeyword` 再 `EnableKeyword`（最多 22 次/帧）；全游戏 0 次 Shader 预热 + 多层全分辨率 URP RenderGraph 后处理叠加 | **Layer 10（默认开，无损）**：`GameScene::Update()` 作用域内差量去重，稳态切换归零；**Layer 11（默认关，可选）**：白名单缩放魔王曲/判定线后处理 RT |
 | **ASIO 高采样率（>192 kHz）音频初始化失败 / 卡死** | `FMOD.System.getDriverInfo` 回报的采样率（如 384 kHz）未经 192 kHz 限幅直接传入音频时钟与 `setSoftwareFormat`，触发 `ERR_INVALID_PARAM` | **Layer 9（192 kHz 兼容默认开）**：成功查询且采样率 >192 kHz 时为游戏限幅至 `192000 Hz`（保证混音与时钟同步，不直接改硬件采样率）；另提供可选 DSP 缓冲调节 |
+| **切耳机/扬声器后设置与实际播放不一致（或需先切扬声器再切耳机）** | FMOD 原生回调虽收到 `0x2003` 设备变更事件，但托管层 `_MGA` 吃掉事件只置脏标志；全库仅 1 处 `setDriver`；设置 UI 与点击判断只信 `PlayerPrefs` 不查 FMOD 实际输出 | **Layer 12A（默认开，无损）**：同步 FMOD 实际输出到设置 UI（彻底消除“显示耳机实际响扬声器，点耳机没反应”）并支持耳机断连重连恢复；**Layer 12B（默认关，可选）**：WASAPI 模式下实时自动跟随 Windows 默认播放设备（ASIO 绝不干扰） |
 
-> 想自行验证全部 11 项官方缺陷？可在本地对未修改的 `GameAssembly.dll` 运行零依赖只读校验脚本：
+> 想自行验证全部 12 项官方缺陷？可在本地对未修改的 `GameAssembly.dll` 运行零依赖只读校验脚本：
 > ```bash
 > python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
 > ```
@@ -32,7 +33,7 @@
 
 ### 方式 A：独立版（`hid.dll`，推荐单装 / 跨平台）
 
-从 [GitHub Releases](https://github.com/Nanagokyuu/InFalsusPerfPatch/releases/latest) 下载 **`InFalsusPerfPatch.zip`**，解压出 `hid.dll` 与 `infalsus_perf_fix.ini` 放到游戏根目录（`infalsus.exe` 同级目录）。
+从 [GitHub Releases](https://github.com/Nanagokyuu/InFalsusPerfPatch/releases/latest) 下载 **`InFalsusPerfPatch.zip`**，解压出 `hid.dll`、`infalsus_perf_fix.ini` 与图形化设置工具 `补丁设置.exe`（英文版为 `Config.exe`）放到游戏根目录（`infalsus.exe` 同级目录）。
 
 - **Windows**：复制进去直接启动游戏即可，无需额外设置。
 - **Linux / Steam Deck (Proton)**：在 Steam 启动选项中添加：
@@ -51,12 +52,16 @@
 
 ---
 
-## 常用可选调优（低配 / 核显 / macOS CrossOver）
+## 零门槛可视化配置 & 常用可选调优
 
-默认配置下所有无损优化已自动生效；若在低配机、核显或 macOS CrossOver 上遇到 **魔王曲 CG / 特效掉帧** 或 **音频爆音**，可按需修改 `infalsus_perf_fix.ini`（BepInEx 用户修改 `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg`）：
+默认配置下所有无损优化已自动生效；**不需要懂代码或手改配置文件**即可调整可选项：
+
+- **独立版（GitHub）**：直接双击游戏目录下的 **`补丁设置.exe`**（英文系统可点 `Config.exe`，纯原生轻量 Win32 工具，支持 Windows / Mac CrossOver / Proton），左侧可切「推荐方案 / 音频 / 画面 / 高级与排错」，选完点保存即可。
+- **Thunderstore / BepInEx 版**：在 **r2modman / Gale** 左侧点击 **Config editor → `com.nanagokyuu.infalsusperfpatch.cfg`**，每个选项均附带中文/英文说明，勾选保存即可。
 
 | 场景 | 独立版 INI 配置 | BepInEx 配置项 | 建议值 |
 | :--- | :--- | :--- | :--- |
+| 经常切耳机/扬声器（希望自动跟 Windows 走） | `fmod_auto_follow_default_device` | `Audio.FmodAutoFollowDefaultDevice` | `1` / `true`（仅 WASAPI，ASIO 不受影响） |
 | 魔王曲 2K CG 仍掉帧 | `video_rt_max_height` | `VideoAndVfx.VideoRtMaxHeight` | `720` 或 `540`（`0`=仅按屏幕封顶） |
 | 魔王曲特效 GPU 吃紧 | `boss_vfx_rt_scale` | `VideoAndVfx.BossVfxRtScalePercent` | `75` 或 `50`（`100`=原版） |
 | 判定线/背景菱形模糊吃紧 | `judgement_vfx_rt_scale` | `VideoAndVfx.JudgementVfxRtScalePercent` | `75` 或 `50`（`100`=原版） |
@@ -87,6 +92,8 @@
 | `fix_boss_vfx_keyword_thrash` | `1` | Layer 10：无损消除 12 首魔王曲材质 `LocalKeyword` 帧内 `OFF→ON` 颠簸 |
 | `boss_vfx_rt_scale` | `100` | Layer 11（可选）：魔王曲后处理 RT 缩放百分比（`50..100`） |
 | `judgement_vfx_rt_scale` | `100` | Layer 11（可选）：判定线/背景菱形模糊 RT 缩放百分比（`50..100`） |
+| `fix_fmod_audio_device_sync` | `1` | Layer 12A（默认开，无损）：同步 FMOD 实际输出与设置 UI + 耳机断连重连恢复（仅 WASAPI） |
+| `fmod_auto_follow_default_device` | `0` | Layer 12B（可选）：WASAPI 模式下自动跟随 Windows 默认播放设备（ASIO 不受影响） |
 | `bepinex_compat_mode` | `auto` | BepInEx 协同模式（`auto` / `1` / `0`） |
 | `bepinex_init_timeout_sec` | `180` | BepInEx 首次启动等待超时（秒） |
 | `bepinex_post_window_grace_ms` | `1500` | 检测到 `UnityWndClass` 后的额外等待时间（ms） |
@@ -102,14 +109,15 @@
 启动游戏并游玩一小段后，检查游戏目录下的 `infalsus_perf_fix.log`（BepInEx 版见 `BepInEx/LogOutput.log`），看到类似输出即表示全部生效：
 
 ```text
-In Falsus Performance Patch v1.4.2 starting (hid.dll proxy)
+In Falsus Performance Patch v1.5.0 starting (hid.dll proxy)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (...) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 36 optimization hooks. Init thread exiting (0 background threads).
+[INFO] Layer 12: FMOD WASAPI audio device sync registered ... hooks (12A_sync=1, 12B_auto_follow=0, ...)
+[READY] Installed and activated 44 optimization hooks. Init thread exiting (0 background threads).
 ```
 
-*(默认独立版安装 36 个 Hook，全开可选层或 BepInEx 托管模式下最多 38 个；所有 Hook 挂完后初始化线程立即退出，**0 常驻后台线程**。)*
+*(默认独立版安装 44 个 Hook，全开可选层或 BepInEx 托管模式下最多 47 个；所有 Hook 挂完后初始化线程立即退出，**0 常驻后台线程**。)*
 
 - **FMOD >192 kHz 兼容日志**：当 ASIO 设备回报采样率高于 `192000 Hz` 时，日志会自动输出：
   `[FMOD compatibility] driver_index=0 reported_rate_hz=384000 game_rate_hz=192000 (capped at FMOD 192 kHz limit)`
@@ -144,7 +152,7 @@ In Falsus Performance Patch v1.4.2 starting (hid.dll proxy)
 # 2. 构建 Thunderstore / BepInEx 6 包（输出 dist/InFalsusPerfPatch-Thunderstore.zip）
 ./scripts/build_thunderstore.sh
 
-# 3. 运行全部 6 组主机 C++ 单元测试
+# 3. 运行全部 7 组主机 C++ 单元测试
 for t in tests/test_*.cpp; do
   clang++ -std=c++17 -O2 -Wall -Wextra -Isrc "$t" -o "/tmp/$(basename "$t" .cpp)" && "/tmp/$(basename "$t" .cpp)"
 done

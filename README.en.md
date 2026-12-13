@@ -18,8 +18,9 @@ All **lossless fixes are ON by default**; visual or audio **tuning options are O
 | **Boss Challenge 2K CG video stutter** | Boss CGs are 2560×1440 CPU-decoded VP8 videos allocated at full 2K regardless of screen size | **Layer 7A (Default ON)**: enables `skipOnDrop=true` for identified gameplay/Boss clips (preserving `StartUpScene`, `TitleScene`, and `Main-Title-Bg-V3-Loop`) and caps oversized video RTs to screen size (**never skips videos**) |
 | **Boss Challenge in-game VFX stutter** | All 12 Boss `SpecialScene_*.Update()` controllers thrash `Material.DisableKeyword → EnableKeyword` up to 22×/frame; 0 shader warmups + stacked full-res URP RenderGraph passes | **Layer 10 (Default ON, lossless)**: `GameScene::Update()`-scoped keyword diff guard eliminates steady-state thrashing (`→ 0` calls); **Layer 11 (Default OFF, optional)**: allowlist resolution scaling for Boss/JudgementLine post-effect RTs |
 | **FMOD ASIO (>192 kHz) init failure / startup hang** | `FMOD.System.getDriverInfo` rates above 192 kHz (e.g. 384 kHz DACs) are passed unclamped to audio clock math & `setSoftwareFormat`, causing `ERR_INVALID_PARAM` | **Layer 9 (192 kHz compat Default ON)**: caps successful `getDriverInfo` rates above `192000 Hz` to `192000 Hz` for consistent mixer + audio clock init (does not touch hardware clock directly); optional DSP buffer override |
+| **Audio playback device switching bugs (Settings shows Headphones while sound plays on Speakers)** | Native FMOD callback receives `0x2003` device events, but managed `_MGA` drops them after setting `_devicesDirty`; only 1 `setDriver` call exists; Settings UI & click guard only trust `PlayerPrefs` | **Layer 12A (Default ON, lossless)**: syncs Settings UI with FMOD's real WASAPI output (fixes click-ignored desync) & restores reconnected devices automatically; **Layer 12B (Default OFF, optional)**: auto-follows Windows' default WASAPI playback device live (never touches ASIO) |
 
-> Independently verify all 11 bugs against your own unmodified `GameAssembly.dll` (read-only, Python stdlib only):
+> Independently verify all 12 bugs against your own unmodified `GameAssembly.dll` (read-only, Python stdlib only):
 > ```bash
 > python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
 > ```
@@ -32,7 +33,7 @@ All **lossless fixes are ON by default**; visual or audio **tuning options are O
 
 ### Option A: Standalone Proxy (`hid.dll`, Recommended for Non-BepInEx / Cross-Platform)
 
-Download **`InFalsusPerfPatch.zip`** from [GitHub Releases](https://github.com/Nanagokyuu/InFalsusPerfPatch/releases/latest) and copy both `hid.dll` and `infalsus_perf_fix.ini` into the game root directory (next to `infalsus.exe`).
+Download **`InFalsusPerfPatch.zip`** from [GitHub Releases](https://github.com/Nanagokyuu/InFalsusPerfPatch/releases/latest) and copy `hid.dll`, `infalsus_perf_fix.ini`, and the optional visual configurator `Config.exe` (Chinese UI: `补丁设置.exe`) into the game root directory (next to `infalsus.exe`).
 
 - **Windows**: Copy the two files and launch normally.
 - **Linux / Steam Deck (Proton)**: Set Steam Launch Options:
@@ -51,12 +52,16 @@ For **Gale** / **r2modman** users (requires `BepInExPack_IL2CPP >= 6.0.755`):
 
 ---
 
-## Optional Tuning (Low-Spec / Integrated GPU / macOS CrossOver)
+## Easy Visual Configuration & Optional Tuning
 
-Default settings enable all lossless fixes automatically. If you still see GPU/video pressure or Wine audio crackles, edit `infalsus_perf_fix.ini` (or `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg`):
+Default settings enable all lossless fixes automatically — no manual INI editing required:
+
+- **Standalone (GitHub)**: Double-click **`Config.exe`** (or **`补丁设置.exe`** for Chinese UI) in the game directory — a lightweight native Win32 utility with Presets / Audio / Graphics / Advanced sidebar tabs that works on Windows, Proton, and macOS CrossOver.
+- **Thunderstore / BepInEx**: Open **Config editor → `com.nanagokyuu.infalsusperfpatch.cfg`** in **Gale / r2modman** to toggle any option visually.
 
 | Scenario | Standalone INI Key | BepInEx Config Key | Suggested Value |
 | :--- | :--- | :--- | :--- |
+| Auto-follow Windows default playback device (WASAPI) | `fmod_auto_follow_default_device` | `Audio.FmodAutoFollowDefaultDevice` | `1` / `true` (WASAPI only; ASIO untouched) |
 | Boss 2K CGs still drop FPS | `video_rt_max_height` | `VideoAndVfx.VideoRtMaxHeight` | `720` or `540` (`0` = screen cap only) |
 | Boss VFX GPU fillrate bottleneck | `boss_vfx_rt_scale` | `VideoAndVfx.BossVfxRtScalePercent` | `75` or `50` (`100` = vanilla) |
 | Judgement line / diamond blur heavy | `judgement_vfx_rt_scale` | `VideoAndVfx.JudgementVfxRtScalePercent` | `75` or `50` (`100` = vanilla) |
@@ -87,6 +92,8 @@ Default settings enable all lossless fixes automatically. If you still see GPU/v
 | `fix_boss_vfx_keyword_thrash` | `1` | Layer 10: lossless Boss `SpecialScene_*` `Material` `LocalKeyword` diff guard |
 | `boss_vfx_rt_scale` | `100` | Layer 11 (optional): scale Boss `_SpecialScene_*_TempRT` & HQ Blur RTs (`50..100`) |
 | `judgement_vfx_rt_scale` | `100` | Layer 11 (optional): scale `_JudgementLine_*` & `_BackgroundDiamond_*` blur RTs (`50..100`) |
+| `fix_fmod_audio_device_sync` | `1` | Layer 12A (default ON, lossless): sync Settings UI with real FMOD WASAPI output & recover reconnected devices |
+| `fmod_auto_follow_default_device` | `0` | Layer 12B (optional): auto-follow Windows' default WASAPI playback device live (ASIO untouched) |
 | `bepinex_compat_mode` | `auto` | BepInEx coexistence mode (`auto` / `1` / `0`) |
 | `bepinex_init_timeout_sec` | `180` | Startup timeout under BepInEx (covers first-run Cpp2IL / Il2CppInterop) |
 | `bepinex_post_window_grace_ms` | `1500` | Extra delay (ms) after `UnityWndClass` appears so sibling HarmonyX plugins load first |
@@ -102,14 +109,15 @@ Default settings enable all lossless fixes automatically. If you still see GPU/v
 After launching the game, check `infalsus_perf_fix.log` (or `BepInEx/LogOutput.log`) for:
 
 ```text
-In Falsus Performance Patch v1.4.2 starting (hid.dll proxy)
+In Falsus Performance Patch v1.5.0 starting (hid.dll proxy)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (...) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
-[READY] Installed and activated 36 optimization hooks. Init thread exiting (0 background threads).
+[INFO] Layer 12: FMOD WASAPI audio device sync registered ... hooks (12A_sync=1, 12B_auto_follow=0, ...)
+[READY] Installed and activated 44 optimization hooks. Init thread exiting (0 background threads).
 ```
 
-*(36 hooks in default standalone mode; up to 38 with optional layers enabled or under BepInEx host management. The init thread exits immediately after attaching hooks — **0 background threads**.)*
+*(44 hooks in default standalone mode; up to 47 with optional layers enabled or under BepInEx host management. The init thread exits immediately after attaching hooks — **0 background threads**.)*
 
 - **FMOD >192 kHz compatibility**: When an ASIO device reports a rate above `192000 Hz`, the log records:
   `[FMOD compatibility] driver_index=0 reported_rate_hz=384000 game_rate_hz=192000 (capped at FMOD 192 kHz limit)`
@@ -143,7 +151,7 @@ In Falsus Performance Patch v1.4.2 starting (hid.dll proxy)
 # 2. Thunderstore / BepInEx 6 package (dist/InFalsusPerfPatch-Thunderstore.zip)
 ./scripts/build_thunderstore.sh
 
-# 3. Run all 6 host C++ unit test suites
+# 3. Run all 7 host C++ unit test suites
 for t in tests/test_*.cpp; do
   clang++ -std=c++17 -O2 -Wall -Wextra -Isrc "$t" -o "/tmp/$(basename "$t" .cpp)" && "/tmp/$(basename "$t" .cpp)"
 done

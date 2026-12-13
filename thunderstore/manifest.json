@@ -1,8 +1,8 @@
 {
   "name": "InFalsusPerfPatch",
-  "version_number": "1.4.2",
+  "version_number": "1.5.0",
   "website_url": "https://github.com/Nanagokyuu/InFalsusPerfPatch",
-  "description": "Fixes mouse/BongoCat FPS drops (L1-L5), audio/RT leaks (L6,L8), 2K Boss CGs (L7), Boss VFX keyword thrashing & URP scaling (L10-L11), and FMOD >192 kHz ASIO/CrossOver audio (L9). 100% vanilla judgment.",
+  "description": "Fixes mouse/BongoCat FPS drops (L1-L5), audio/RT leaks (L6,L8), 2K Boss CGs (L7), Boss VFX thrashing & scaling (L10-L11), FMOD >192kHz ASIO/CrossOver (L9), and WASAPI audio device sync/auto-follow (L12). 100% vanilla judgment.",
   "dependencies": [
     "BepInEx-BepInExPack_IL2CPP-6.0.755"
   ]

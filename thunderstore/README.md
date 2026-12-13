@@ -6,6 +6,7 @@ Fixes major official performance & stability bugs in **In Falsus** (Unity `6000.
 2. **Multi-hour FPS degradation / OOM & CrossOver latency drift (Layers 6 & 8)** — fixes `GameScene::OnDestroy()` leaking 1000 Hz audio clock threads & FMOD handles per song/retry, and destroys leaked native `RenderTexture` objects that `C2DVideoPlayer.OnDestroy()`, `GenericMeshVideoPlayer.OnDestroy()`, and `JudgementLineMeshEffect.OnDisable()` only `Release()`d.
 3. **Boss Challenge CG videos (Layer 7) & Boss VFX shaders/RenderGraph (Layers 10–11)** — enables `VideoPlayer.skipOnDrop = true` for identified gameplay/Boss videos (preserving vanilla `skipOnDrop` on startup & title screens) and caps oversized 2K VP8 video `RenderTexture`s (never skips videos), eliminates per-frame `Material.DisableKeyword → EnableKeyword` thrashing across all 12 Boss `SpecialScene_*` controllers (up to 22 redundant native calls/frame → 0, lossless), and provides optional default-off `VideoRtMaxHeight`, `ReducePostProcessBlur`, `BossVfxRtScalePercent`, and `JudgementVfxRtScalePercent` tuning for integrated GPUs & CrossOver.
 4. **FMOD >192 kHz ASIO compatibility & Wine/CrossOver DSP diagnostics (Layer 9)** — caps reported `getDriverInfo` sample rates above `192000 Hz` to `192000 Hz` so high-rate ASIO DACs (e.g. 384 kHz) initialize cleanly without `ERR_INVALID_PARAM`, plus optional default-off DSP buffer tuning and `INFALSUS_PERFPATCH_FMOD_TRACE=1` diagnostics.
+5. **Windows WASAPI audio device sync & optional auto-follow (Layer 12)** — fixes the official FMOD wrapper swallowing `DEVICELISTCHANGED`/`DEVICELOST`/`DEVICEREINITIALIZE` events and Settings UI trusting stale `PlayerPrefs` (eliminates "Settings shows Headphones while audio plays on Speakers until switching away and back"), auto-recovers reconnected WASAPI devices (**Layer 12A**, default ON), and provides an opt-in **Layer 12B** (`FmodAutoFollowDefaultDevice`, default OFF) to follow Windows' default playback device live (never touches ASIO or NOSOUND).
 
 ---
 
@@ -17,6 +18,7 @@ Fixes major official performance & stability bugs in **In Falsus** (Unity `6000.
 2. **长时游玩内存暴涨与 Mac CrossOver 逐局延迟漂移（Layer 6 & 8）**：补全 `GameScene::OnDestroy()` 遗漏的 1000 Hz 音频时钟线程与 FMOD 句柄释放，并回收 `C2DVideoPlayer` / `GenericMeshVideoPlayer` / `JudgementLineMeshEffect` 只 `Release()` 未 `Object.Destroy()` 的原生 `RenderTexture` 泄漏。
 3. **魔王曲 2K VP8 过场 CG（Layer 7）与局内魔王曲特效（Layer 10–11）**：为已识别的游玩/魔王曲视频启用 `VideoPlayer.skipOnDrop = true`（启动页与标题背景保留原版设置）并将 2K 视频 `RenderTexture` 无损封顶至屏幕分辨率（绝不跳过视频）；**Layer 10** 无损消除全部 12 首魔王曲 `SpecialScene_*` 每帧最多 22 次的 `Material.DisableKeyword → EnableKeyword` 材质关键字颠簸；另提供默认关闭的 `VideoRtMaxHeight`、降采样模糊及 **Layer 11** 后处理分辨率缩放供低配/CrossOver 按需开启。
 4. **FMOD >192 kHz ASIO 高采样率兼容与音频缓冲诊断（Layer 9）**：当 ASIO 设备回报采样率高于 `192000 Hz`（如 384 kHz）时自动限幅为 `192000 Hz`，避免 `ERR_INVALID_PARAM` 导致音频初始化失败或卡死；同时支持可选（默认关闭）DSP 缓冲覆盖与 `INFALSUS_PERFPATCH_FMOD_TRACE=1` 追踪。
+5. **Windows 音频设备切换状态同步与自动跟随（Layer 12）**：修复官方 FMOD 封装层吃掉 `DEVICELISTCHANGED`/`DEVICELOST`/`DEVICEREINITIALIZE` 事件及设置页只信 `PlayerPrefs` 导致“显示耳机实际响扬声器，必须先切扬声器再切耳机”的 Bug，并在耳机断连重连后自动恢复（**Layer 12A 默认开**）；另提供可选 **Layer 12B**（`FmodAutoFollowDefaultDevice`，默认关）在 WASAPI 模式下实时跟随 Windows 默认播放设备（ASIO 绝不干扰）。
 
 ---
 
@@ -56,6 +58,8 @@ Settings live in `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg` (editable
 | `Memory` | `FixRenderTextureLeak` | `true` | Layer 8 (lossless): `Object.Destroy()` leaked RenderTextures on teardown |
 | `Audio` | `FmodDspBufferLength` | `0` | Layer 9 (optional): override FMOD DSP buffer length (`0` = vanilla `256`) |
 | `Audio` | `FmodDspNumBuffers` | `0` | Layer 9 (optional): override FMOD DSP buffer count (`0` = vanilla `3`) |
+| `Audio` | `FixFmodAudioDeviceSync` | `true` | Layer 12A (lossless): sync Settings UI with real FMOD WASAPI output & recover reconnected devices |
+| `Audio` | `FmodAutoFollowDefaultDevice` | `false` | Layer 12B (optional): auto-follow Windows' default WASAPI playback device live (ASIO untouched) |
 | `BepInEx` | `InitTimeoutSec` | `180` | Startup wait timeout (covers first-run Cpp2IL / Il2CppInterop generation) |
 | `BepInEx` | `PostWindowGraceMs` | `1500` | Extra grace after `UnityWndClass` appears so sibling HarmonyX plugins load first |
 | `Diagnostics` | `LogEnabled` | `true` | Route startup & periodic stats logs to `BepInEx/LogOutput.log` |

@@ -42,6 +42,7 @@ jobs:
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_bepinex_compat.cpp -o /tmp/test_bepinex_compat && /tmp/test_bepinex_compat
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v13_features.cpp -o /tmp/test_v13_features && /tmp/test_v13_features
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v14_boss_vfx.cpp -o /tmp/test_v14_boss_vfx && /tmp/test_v14_boss_vfx
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc tests/test_v15_audio_sync.cpp -o /tmp/test_v15_audio_sync && /tmp/test_v15_audio_sync
 
       - name: Syntax-check scripts
         run: |
@@ -136,7 +137,7 @@ jobs:
 
       - name: Print SHA-256 checksums
         run: |
-          sha256sum build/hid.dll dist/InFalsusPerfPatch/hid.dll dist/InFalsusPerfPatch.zip dist/InFalsusPerfPatch-Thunderstore.zip
+          sha256sum build/hid.dll "build/补丁设置.exe" build/Config.exe dist/InFalsusPerfPatch/hid.dll dist/InFalsusPerfPatch.zip dist/InFalsusPerfPatch-Thunderstore.zip
 
       - name: Upload standalone build artifacts
         uses: actions/upload-artifact@v4
@@ -145,6 +146,8 @@ jobs:
           path: |
             dist/InFalsusPerfPatch/hid.dll
             dist/InFalsusPerfPatch/infalsus_perf_fix.ini
+            dist/InFalsusPerfPatch/补丁设置.exe
+            dist/InFalsusPerfPatch/Config.exe
             dist/InFalsusPerfPatch.zip
           retention-days: 30
 

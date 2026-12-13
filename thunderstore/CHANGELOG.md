@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.0
+- **Layer 12A — FMOD WASAPI Audio Device State Sync & Reconnect Recovery (Default ON, Lossless)**:
+  - Fixes official Defect #12 where the game's FMOD wrapper registers `DEVICELISTCHANGED | DEVICELOST | DEVICEREINITIALIZE` (`0x2003`) callbacks via `ifapp_fmod_native.dll` but drops them in `_J._IF::_MGA` (only setting `_devicesDirty = true`), while `UiSettingAudioPanel` reads & deduplicates clicks solely against `PlayerPrefs("audio_device")` instead of FMOD's real active output driver.
+  - Synchronizes `PlayerPrefs("audio_device")` on the Unity main thread whenever FMOD WASAPI falls back to another endpoint — eliminating the "Settings shows Headphones while sound plays on Speakers, requiring switching to Speakers then back to Headphones" bug — and seamlessly restores a previously active WASAPI device when it reconnects. Strictly WASAPI-only (never touches ASIO or NOSOUND) and preserves `ifapp_fmod_native`'s `PREMIX`/`POSTMIX` rhythm-game audio clock bit-for-bit.
+- **Layer 12B — Optional WASAPI Auto-Follow Windows Default Playback Device (Default OFF)**:
+  - Opt-in `fmod_auto_follow_default_device` / `Audio.FmodAutoFollowDefaultDevice`: automatically follows Windows' current default playback device at startup and live via debounced `FMOD_System_SetDriver(0)` hot-switching (no FMOD teardown, no dropped tracks, yields automatically if you manually select a non-default device in Settings during the session, and never touches ASIO).
+- **Beginner-Friendly Visual Configuration (Zero Code / Zero Manual INI Editing)**:
+  - **GitHub Standalone**: bundled lightweight zero-dependency native Win32 sidebar configurators (`补丁设置.exe` for Chinese & `Config.exe` for English) with Presets / Audio / Graphics / Advanced tabs that edit `infalsus_perf_fix.ini` cleanly while preserving comments.
+  - **Thunderstore / BepInEx 6**: enhanced native `Config.Bind` entries with clear bilingual descriptions for Gale / r2modman Config Editor.
+- Upgraded versioned C-ABI to `v4` (144 bytes, backwards-compatible with `v1`/`v2`/`v3`), added host unit tests (`tests/test_v15_audio_sync.cpp`), and extended `scripts/verify_bugs.py` to `12/12` read-only static disassembly checks.
+
 ## 1.4.2
 - **Layer 9 — FMOD >192 kHz ASIO Sample-Rate Compatibility** (contributed by `@FR0Z3` in PR #1):
   - Clamps successful `FMOD.System.getDriverInfo()` sample rates above `192000 Hz` (e.g. `384 kHz` ASIO DACs) to `192000 Hz` before the game computes its audio clock ratios and calls `FMOD.System.setSoftwareFormat()`, preventing `FMOD_ERR_INVALID_PARAM` audio init failures and startup hangs while keeping rhythm-game audio clock timing consistent.

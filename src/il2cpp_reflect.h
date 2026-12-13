@@ -50,7 +50,9 @@ public:
     int32_t GetArrayElementSize(Il2CppClass* elemClass) const;
 
     bool CanReadStrings() const { return string_chars_ && string_length_; }
+    bool CanCreateStrings() const { return string_new_ != nullptr; }
     std::u16string_view ReadString(const Il2CppString* str) const;
+    Il2CppString* CreateString(const char* utf8) const;
 
     const Il2CppImage* GetCorlib() const;
     const Il2CppImage* FindImage(const char* imageName) const;
@@ -175,6 +177,7 @@ private:
     FnArrayLength array_length_ = nullptr;
     const char16_t* (*string_chars_)(const Il2CppString*) = nullptr;
     int32_t (*string_length_)(const Il2CppString*) = nullptr;
+    Il2CppString* (*string_new_)(const char*) = nullptr;
 
     uintptr_t module_base_ = 0;
     size_t module_size_ = 0;

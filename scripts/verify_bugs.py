@@ -3,7 +3,7 @@
 In Falsus (v1.0.7b / Steam BuildID 26151514) Read-Only Static Bug Verifier
 =========================================================================
 
-Independently verifies all 11 performance & stability defects directly against a local copy
+Independently verifies all 12 performance & stability defects directly against a local copy
 of `GameAssembly.dll` using only Python 3's standard library.
 
 - Strictly read-only: never modifies game files, never executes game code.
@@ -71,6 +71,11 @@ RVA = {
     "FMOD.System::setDSPBufferSize": 0x43BD30,
     "FMOD.System::getDriverInfo": 0x43B6E0,
     "FMOD.System::setSoftwareFormat": 0x43C050,
+    "FMOD.System::setDriver": 0x43BDD0,
+    "FMOD.System::setCallbackRaw": 0x43BC90,
+    "PlayerPrefs::GetString": 0x220EF30,
+    "String::op_Inequality": 0x186A5B0,
+    "AudioSettings::InvokeOnAudioConfigurationChanged": 0x2174F30,
     "Material::DisableKeyword(LocalKeyword)": 0x21A7930,
     "Material::EnableKeyword(LocalKeyword)": 0x21A7D00,
     "Shader::WarmupAllShaders": 0x21BDCD0,
@@ -226,6 +231,8 @@ def verify_all(pe: PE64Image) -> Dict:
             RVA["UniversalRenderer::CreateRenderGraphTexture(desc)"],
             RVA["FMOD.System::getDriverInfo"],
             RVA["FMOD.System::setSoftwareFormat"],
+            RVA["FMOD.System::setDriver"],
+            RVA["FMOD.System::setCallbackRaw"],
         ]
     )
 
@@ -634,6 +641,46 @@ def verify_all(pe: PE64Image) -> Dict:
         }
     )
 
+    # --- Bug #12 (v1.5.0): FMOD device change events (0x2003) swallowed in _MGA + single setDriver caller + Settings UI PlayerPrefs desync ---
+    fmod_set_driver_callers = xrefs[RVA["FMOD.System::setDriver"]]
+    fmod_set_cb_callers = xrefs[RVA["FMOD.System::setCallbackRaw"]]
+    # _J._IF::_lGA @ 0x443848: mov r8d, 0x2063 (41 b8 63 20 00 00) followed by call setCallbackRaw @ 0x443851
+    cb_mask_bytes = pe.read_bytes(0x443848, 6)
+    cb_reg_target = pe.resolve_rel32_branch(0x443851, 0xE8)
+    # _J._IF::_MGA @ 0x43FD97: test byte ptr [rdi + 8*rcx], 1 (f6 04 cf 01); @ 0x43FE75: mov byte ptr [rcx + 0x40], 1 (c6 41 40 01)
+    mga_test_kind1 = pe.read_bytes(0x43FD97, 4)
+    mga_set_dirty = pe.read_bytes(0x43FE75, 4)
+    # _yA::_iK (audio device dropdown click handler): compares picked GUID vs PlayerPrefs.GetString instead of actual FMOD driver
+    ik_get_string = pe.resolve_rel32_branch(0x6C3DA0, 0xE8)
+    ik_str_neq = pe.resolve_rel32_branch(0x6C3DAE, 0xE8)
+    ik_skip_branch = pe.read_bytes(0x6C3DB3, 4)  # test al, al; je +0x74 (84 c0 74 74) -> skips _FK()
+    bug12_ok = (
+        fmod_set_driver_callers == [0x442E6A]
+        and cb_mask_bytes == bytes.fromhex("41b863200000")
+        and cb_reg_target == RVA["FMOD.System::setCallbackRaw"]
+        and 0x443851 in fmod_set_cb_callers
+        and mga_test_kind1 == bytes.fromhex("f604cf01")
+        and mga_set_dirty == bytes.fromhex("c6414001")
+        and ik_get_string == RVA["PlayerPrefs::GetString"]
+        and ik_str_neq == RVA["String::op_Inequality"]
+        and ik_skip_branch == bytes.fromhex("84c07474")
+    )
+    report["checks"].append(
+        {
+            "id": "bug12_fmod_device_events_swallowed_and_ui_desync",
+            "title": "Bug #12 (v1.5.0): FMOD device events (0x2003) swallowed in _MGA (only sets _devicesDirty), single setDriver caller, Settings UI short-circuits on PlayerPrefs",
+            "passed": bug12_ok,
+            "evidence": {
+                "FMOD_setDriver_callers": [hex(x) for x in fmod_set_driver_callers],
+                "FMOD_setCallbackRaw_callers": [hex(x) for x in fmod_set_cb_callers],
+                "lGA_callback_mask_0x443848": cb_mask_bytes.hex(),
+                "MGA_event_kind1_test_0x43fd97": mga_test_kind1.hex(),
+                "MGA_only_sets_devicesDirty_0x43fe75": mga_set_dirty.hex(),
+                "dropdown_click_short_circuit_0x6c3db3": ik_skip_branch.hex(),
+            },
+        }
+    )
+
     report["all_passed"] = all(c["passed"] for c in report["checks"])
     return report
 
@@ -665,7 +712,7 @@ def print_human(report: Dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only static verifier for the 11 documented bugs in In Falsus (GameAssembly.dll)."
+        description="Read-only static verifier for the 12 documented bugs in In Falsus (GameAssembly.dll)."
     )
     parser.add_argument("game_assembly_dll", help="Path to GameAssembly.dll")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")

@@ -31,6 +31,9 @@ struct PerfFixConfig {
     // v1.4.0 Layer 11: Optional low-spec / CrossOver Boss VFX RenderGraph RT resolution scale (default 100 = OFF)
     int boss_vfx_rt_scale = 100;
     int judgement_vfx_rt_scale = 100;
+    // v1.5.0 Layer 12: FMOD WASAPI audio device sync & auto-follow
+    bool fix_fmod_audio_device_sync = true;        // Layer 12A (default ON): fix Case 2 UI/FMOD desync + reconnect recovery
+    bool fmod_auto_follow_default_device = false;  // Layer 12B (default OFF): follow Windows default WASAPI device live
     bool legacy_gameplay_coalesce_ignored = false;
     bool loaded_legacy_config_file = false;
     bool managed_by_host = false;

@@ -2,11 +2,11 @@
 
 **Language / 语言**: [简体中文](TECHNICAL_ANALYSIS.md) | English | [Plain-Language Explainer (ZH)](PLAIN_EXPLAINER.md) | [Back to README](../README.en.md)
 
-> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the **eleven** binary performance & stability defects (plus BongoCat / CrossOver platform amplifier mechanics) found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
+> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the **twelve** binary performance & stability defects (plus BongoCat / CrossOver platform amplifier mechanics) found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
 >
-> No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py), `11/11` checks) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
+> No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py), `12/12` checks) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
 
-### Contents & Overview of All 11 Defects
+### Contents & Overview of All 12 Defects
 
 | # | Area | Summary | Key `GameAssembly.dll` RVAs | Patch Layer |
 | :---: | :--- | :--- | :--- | :--- |
@@ -21,9 +21,10 @@
 | **9** | 2.3 Video / VFX | All 12 Boss `SpecialScene_*::Update()` thrash `DisableKeyword → EnableKeyword` (up to 22×/frame) | `0x5fe40c..0x67b6e6` (79 / 78 sites) | Layer 10 (Default ON) |
 | **10** | 2.3 Video / VFX | Zero shader warmup callers + 15 custom RenderGraph passes / 30 full-res post-effect RTs | `0x21bdcd0` / `0x468e50` / `0x20708b0` | Layer 11 (Default OFF) |
 | **11** | 2.4 Audio | `FMOD.System.getDriverInfo` rate passed unclamped (>192 kHz) to clock math & `setSoftwareFormat` | `0x442eec` → `0x442f08` → `0x442f8b` | Layer 9 (192k ON) |
+| **12** | 2.4 Audio | FMOD device events (`0x2003`) swallowed in `_MGA`, sole `setDriver` caller, Settings UI desyncs via `PlayerPrefs` | `0x443848` / `0x43fd97` / `0x6c3da0` | Layer 12 (A ON / B opt) |
 
 - [1. Binary Fingerprints](#1-binary-fingerprints-chain-of-custody)
-- [2. Disassembly Evidence for All 11 Defects](#2-disassembly-evidence-for-all-eleven-binary-defects) ([2.1 Mouse / Input](#21-mouse-input--compositor-pipeline-defects-15--bongocat) · [2.2 Thread & RT Leaks](#22-long-session-thread--rendertexture-leaks-defects-67) · [2.3 Boss CG & VFX](#23-boss-2k-video--in-song-vfx-pipeline-defects-810) · [2.4 Audio Subsystem](#24-audio-subsystem-asio-192-khz-rate-bug--crossover-clock-mechanics-defect-11))
+- [2. Disassembly Evidence for All 12 Defects](#2-disassembly-evidence-for-all-twelve-binary-defects) ([2.1 Mouse / Input](#21-mouse-input--compositor-pipeline-defects-15--bongocat) · [2.2 Thread & RT Leaks](#22-long-session-thread--rendertexture-leaks-defects-67) · [2.3 Boss CG & VFX](#23-boss-2k-video--in-song-vfx-pipeline-defects-810) · [2.4 Audio Subsystem](#24-audio-subsystem-asio-192-khz--wasapi-device-switching-defects-1112))
 - [3. Zero-Trust Independent Verification](#3-zero-trust-independent-verification-no-patch-required)
 - [4. Proof of 100% Vanilla Gameplay Judgment Preservation](#4-proof-of-100-vanilla-gameplay-judgment-preservation)
 - [5. Proxy Selection (`hid.dll`) & BepInEx 6 Coexistence Forensics](#5-proxy-selection-hiddll--bepinex-6-il2cpp-coexistence-forensics)
@@ -56,7 +57,7 @@ Every instruction quoted below can be checked directly in IDA Pro, Ghidra, Binar
 
 ---
 
-## 2. Disassembly Evidence for All Eleven Binary Defects
+## 2. Disassembly Evidence for All Twelve Binary Defects
 
 ### 2.1 Mouse Input & Compositor Pipeline (Defects #1–#5 + BongoCat)
 
@@ -484,7 +485,7 @@ if (this.renderTexture)
 
 ---
 
-### 2.4 Audio Subsystem: ASIO >192 kHz Rate Bug & CrossOver Clock Mechanics (Defect #11)
+### 2.4 Audio Subsystem: ASIO >192 kHz & WASAPI Device Switching (Defects #11–#12)
 
 #### Defect #11: `FMOD.System.getDriverInfo` Sample Rate Passed Unclamped (>192 kHz) to Audio Clock & `setSoftwareFormat`
 
@@ -517,6 +518,41 @@ if (this.renderTexture)
 
 - **Why clamping at `getDriverInfo` (not `setSoftwareFormat`) is essential**: Clamping only in `setSoftwareFormat` would leave the game's audio clock factors (`+0xD0`, `+0xD8`) computed at 384 kHz while FMOD mixes at 192 kHz, causing a 2× rhythm timing desync. Clamping successful `getDriverInfo` results above `192000 Hz` keeps both software mixer and audio clock strictly synchronized without directly touching hardware rates.
 - **CrossOver / Wine progressive A/V drift note**: Because `ifapp_fmod_native.dll` (excerpt C) extrapolates audio time via hardware QPC completely independently of Unity FPS, per-song leaks from Defects #6 and #7 compound render-queue latency on low-RAM macOS CrossOver while audio remains unaffected (+80–90 ms/song drift). Layers 6 + 8 fix the root cause; Layer 9 also provides optional default-off DSP buffer overrides and `INFALSUS_PERFPATCH_FMOD_TRACE=1`.
+
+---
+
+#### Defect #12: WASAPI Playback Device Switching Desync (`0x2003` Events Swallowed in `_MGA`, Sole `setDriver` Caller, Settings UI Blindly Trusts `PlayerPrefs`)
+
+- **Not a Unity Engine Audio Bug**: Whole-binary scans confirm **`0` callers** of `UnityEngine.AudioSettings` or `UnityEngine.AudioListener` across `Game.dll` and `Game.Audio.dll`. *In Falsus* bypasses Unity audio completely and drives **FMOD Core (`fmodstudio.dll`)** directly via `Game.Audio.dll!_J._IF` and `ifapp_fmod_native.dll`.
+- **Three-Part Root Cause**:
+  1. **#12A (Hardcoded Hardware GUID, No "System Default")**: `StartUpScene::Start` (`0x6afa00..0x6afbdc`) and `UiSettingAudioPanel::_FK` (`0x6b62b0..0x6b6585`) persist the concrete physical device's 36-char GUID to `PlayerPrefs["audio_device"]` (alongside `"audio_device_output_type"` `0=WASAPI / 1=ASIO` and `"audio_device_buffer_size"`). `_J._IF::_kGA` (`0x4424a0..0x442927`) only lists physical devices plus trailing `FMOD_OUTPUTTYPE_NOSOUND`.
+  2. **#12B (Causes Case 1 — Switching Windows Default Device Leaves Game Stuck on Old Output)**: `_J._IF::_lGA` (`0x443848..0x443851`) registers `ifapp_fmod_native_get_system_callback()` with mask **`0x2063`** (`DEVICELISTCHANGED 0x1 | DEVICELOST 0x2 | PREMIX 0x20 | POSTMIX 0x40 | DEVICEREINITIALIZE 0x2000`), and `ifapp_fmod_native.dll` (`0x1800014bf..0x18000151d`) enqueues `0x2003` events (`ev.kind = 1`). However, managed consumer `_J._IF::_MGA` (`0x43fd97..0x43fe79`) **only sets `Volatile.Write(ref _devicesDirty, true)`** and discards `ev.subType`. Whole-binary `FMOD.System::setDriver` (`0x43bdd0`) has **1 sole caller** (`0x442e6a` inside init).
+  3. **#12C (Causes Case 2 — UI Shows "Headphones" While Audio Plays on Speakers, Requiring Switch Away & Back)**: `UiSettingAudioPanel::_oE` (`0x6b8c88..0x6b8d52`) highlights the dropdown from `PlayerPrefs["audio_device"]` rather than querying FMOD's active driver. Dropdown click handler `_yA::_iK` (`0x6c3da0..0x6c3db5`) checks `pickedGuidStr != PlayerPrefs.GetString("audio_device")` — short-circuiting `_FK()` if FMOD silently fell back to Speakers after a headset disconnect/sleep while `PlayerPrefs` still held the headset GUID.
+
+```asm
+; --- (A) _J._IF::_lGA (0x443848..0x443856): registers 0x2063 system callback mask ---
+180443848: 41 b8 63 20 00 00       mov    r8d, 0x2063               ; DEVICELISTCHANGED|DEVICELOST|PREMIX|POSTMIX|DEVICEREINITIALIZE
+180443851: e8 8a 84 ff ff          call   0x18043bce0               ; FMOD.System::setCallbackRaw
+
+; --- (B) _J._IF::_MGA (0x43fd97..0x43fe79): swallows 0x2003 events into _devicesDirty only ---
+18043fd97: f6 04 cf 01             test   BYTE PTR [rdi+rcx*8], 0x1 ; ev.kind & 1
+...
+18043fe75: c6 41 40 01             mov    BYTE PTR [rcx+0x40], 0x1  ; [BUG] _devicesDirty = true; no setDriver, no PlayerPrefs sync!
+
+; --- (C) _yA::_iK (0x6c3da0..0x6c3db7): dropdown click short-circuits against stale PlayerPrefs ---
+1806c3da0: e8 9b 75 b2 01          call   0x1821eb340               ; PlayerPrefs::GetString("audio_device", ...)
+1806c3dae: e8 ...                  call   System.String::op_Inequality(pickedGuidStr, prefGuidStr)
+1806c3db3: 84 c0                   test   al, al
+1806c3db5: 74 74                   je     0x1806c3e2b               ; [BUG] returns early, skipping _FK()!
+```
+
+- **`fmodstudio.dll` Live-Switch Safety Proof**: Disassembly of `fmodstudio.dll!0x1802004c0..0x1802005d9` (`SystemI::setDriverInternal`) confirms `FMOD_System_SetDriver(sys, idx)` compares the target GUID against `this->mDriverGuid` (`[rbx+0xE4]`, no-op if unchanged) and only runs `stopOutput() → startOutput(idx)` — **keeping the software mixer, all channels/sounds, and the `ifapp_fmod_native` `PREMIX | POSTMIX` clock DSP intact (zero BGM cuts, zero timing drift)**.
+- **Layer 12 Fix (100% public unobfuscated symbols, strictly WASAPI-only, ASIO/NOSOUND untouched)**:
+  - Wraps the native callback returned by `ifapp_fmod_native_get_system_callback()` via MinHook (calling `orig_cb` FIRST to preserve `PREMIX | POSTMIX` rhythm timing), latching `type & 0x2003` atomically;
+  - Executes 200 ms debounced checks inside `FMOD.System::update()` (with BepInEx 6 late-attach support and up to 3×500 ms backoff retries for slow USB/Bluetooth endpoints);
+  - **Layer 12A (Default ON, lossless)**: recovers reconnected target devices and syncs FMOD's real output GUID into `PlayerPrefs["audio_device"]` **on the Unity main thread** inside `PlayerPrefs::GetString`, eliminating Case 2 cleanly;
+  - **Layer 12B (Default OFF, optional)**: auto-follows Windows default playback device (driver `0`) on startup and live changes under WASAPI, automatically yielding if the user manually pins a non-default device in Settings;
+  - **C-ABI v4 & Visual Configurator (`v1.5.0`)**: upgrades `PerfFixExternalConfig` backwards-compatibly to `v4` (144 bytes); Thunderstore builds expose bilingual native BepInEx `Config.Bind` entries for r2modman/Gale Config Editor, and the GitHub standalone bundle includes lightweight native Win32 sidebar configurators (**`Config.exe`** for English & **`补丁设置.exe`** for Chinese) with DPI awareness, 4 scenario presets, and comment-preserving INI I/O.
 
 ---
 
@@ -582,7 +618,14 @@ Verified output against official `v1.0.7b` (BuildID `26151514`):
        clock_rate_load_0x442f08: 8b99c8000000
        sw_format_rate_load_0x442f85: 8b92c8000000
        has_192000_clamp_constant_between_calls: False
-Summary: 11/11 checks verified against binary.
+[PASS] Bug #12 (v1.5.0): FMOD device events (0x2003) swallowed in _MGA (only sets _devicesDirty), single setDriver caller, Settings UI short-circuits on PlayerPrefs
+       FMOD_setDriver_callers: ['0x442e6a']
+       FMOD_setCallbackRaw_callers: ['0x441c48', '0x443851']
+       lGA_callback_mask_0x443848: 41b863200000
+       MGA_event_kind1_test_0x43fd97: f604cf01
+       MGA_only_sets_devicesDirty_0x43fe75: c6414001
+       dropdown_click_short_circuit_0x6c3db3: 84c07474
+Summary: 12/12 checks verified against binary.
 ```
 
 ### Method C: Unedited Live Telemetry (Boss Song + Normal Song Playthrough)
@@ -617,6 +660,7 @@ Every RVA dynamically resolved via public IL2CPP reflection matches the static d
 | Visual `Transform` / `Material` batching (L5 & L10) | Per-frame dedup + on-demand read sync + pre-render flush | Final rendered frame matches vanilla with zero judgment impact |
 | `AudioClockTracker` & `RenderTexture` cleanup (L6 & L8) | **Post-hook** on `OnDestroy()` / `OnDisable()` only | Runs only after teardown; becomes a silent no-op if fixed upstream |
 | `FMOD.System.getDriverInfo` >192 kHz clamp (L9) | Active only on `RESULT.OK` and `rate > 192000` | Runs before both clock ratios (`+0xD0`/`+0xD8`) and `setSoftwareFormat` so audio timing stays strictly synchronized |
+| WASAPI playback device sync & live switch (L12) | Strictly WASAPI (`6`) only; chains original callback first; main-thread `PlayerPrefs` sync | `FMOD_System_SetDriver` only restarts output endpoint, preserving software mixer & `PREMIX/POSTMIX` clock DSP; ASIO untouched |
 
 ---
 

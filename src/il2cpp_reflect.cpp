@@ -108,6 +108,7 @@ bool Il2CppReflect::Init(HMODULE gameAssembly) {
 
     string_chars_ = reinterpret_cast<decltype(string_chars_)>(resolve("il2cpp_string_chars"));
     string_length_ = reinterpret_cast<decltype(string_length_)>(resolve("il2cpp_string_length"));
+    string_new_ = reinterpret_cast<decltype(string_new_)>(resolve("il2cpp_string_new"));
 
     return IsReady();
 }
@@ -182,6 +183,11 @@ std::u16string_view Il2CppReflect::ReadString(const Il2CppString* str) const {
     if (length <= 0) return {};
     const char16_t* chars = string_chars_(str);
     return chars ? std::u16string_view(chars, static_cast<size_t>(length)) : std::u16string_view{};
+}
+
+Il2CppString* Il2CppReflect::CreateString(const char* utf8) const {
+    if (!string_new_) return nullptr;
+    return string_new_(utf8 ? utf8 : "");
 }
 
 const Il2CppImage* Il2CppReflect::GetCorlib() const {

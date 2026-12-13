@@ -2,11 +2,11 @@
 
 **语言 / Language**: 简体中文 | [English](TECHNICAL_ANALYSIS.en.md) | [通俗科普版（人话吐槽版）](PLAIN_EXPLAINER.md) | [返回 README](../README.md)
 
-> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）**十一项二进制性能与稳定性缺陷**（及 BongoCat / CrossOver 联动放大机制）的完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具复现步骤与实机运行遥测。
+> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）**十二项二进制性能与稳定性缺陷**（及 BongoCat / CrossOver 联动放大机制）的完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具复现步骤与实机运行遥测。
 >
-> 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)（`11/11` 项一键核验），供任何人直接对照自己的正版 Steam 文件独立复核。
+> 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)（`12/12` 项一键核验），供任何人直接对照自己的正版 Steam 文件独立复核。
 
-### 文档目录与十一大缺陷总览
+### 文档目录与十二大缺陷总览
 
 | 编号 | 所属模块 | 缺陷摘要 | 核心定位（`GameAssembly.dll` RVA） | 对应补丁层 |
 | :---: | :--- | :--- | :--- | :--- |
@@ -21,9 +21,10 @@
 | **9** | 2.3 视频/特效 | 全部 12 首魔王曲 `SpecialScene_*::Update()` 每帧先 `DisableKeyword` 再 `EnableKeyword`（最多 22 次/帧） | `0x5fe40c..0x67b6e6`（79 / 78 处） | Layer 10（默认开，无损） |
 | **10** | 2.3 视频/特效 | 全游戏 0 次 Shader 预热 + 15 处自定义 RenderGraph Pass / 30 处全分辨率后处理纹理 | `0x21bdcd0` / `0x468e50` / `0x20708b0` | Layer 11（默认关，可选） |
 | **11** | 2.4 音频系统 | `FMOD.System.getDriverInfo` 采样率未经 192 kHz 限幅直传音频时钟与 `setSoftwareFormat`（ASIO 罢工） | `0x442eec` → `0x442f08` → `0x442f8b` | Layer 9（192k 兼容默认开） |
+| **12** | 2.4 音频系统 | FMOD 设备变更事件（`0x2003`）在 `_MGA` 被吞丢 + `setDriver` 全库单调用点 + 设置 UI 盲信 `PlayerPrefs` 脱节 | `0x443848` / `0x43fd97` / `0x6c3da0` | Layer 12（A默认开 / B可选） |
 
 - [一、目标文件与二进制指纹](#一目标文件与二进制指纹chain-of-custody)
-- [二、十一大二进制缺陷与平台机制反汇编实证](#二十一大二进制缺陷与平台机制反汇编实证)（[2.1 鼠标输入](#21-鼠标输入与桌面合成器链路缺陷-15--bongocat-叠加机制) · [2.2 线程与显存泄漏](#22-长时游玩线程与显存泄漏缺陷-67) · [2.3 魔王曲视频与特效](#23-魔王曲-2k-视频与局内特效管线缺陷-810) · [2.4 音频子系统](#24-音频子系统asio-192-khz-采样率未限幅与-crossover-时钟机制缺陷-11)）
+- [二、十二大二进制缺陷与平台机制反汇编实证](#二十二大二进制缺陷与平台机制反汇编实证)（[2.1 鼠标输入](#21-鼠标输入与桌面合成器链路缺陷-15--bongocat-叠加机制) · [2.2 线程与显存泄漏](#22-长时游玩线程与显存泄漏缺陷-67) · [2.3 魔王曲视频与特效](#23-魔王曲-2k-视频与局内特效管线缺陷-810) · [2.4 音频子系统](#24-音频子系统asio-192-khz-与-wasapi-播放设备切换缺陷缺陷-1112)）
 - [三、零信任独立验证方法](#三零信任独立验证方法无需安装本补丁)
 - [四、判定零改动边界说明](#四判定零改动边界说明)
 - [五、代理入口选型（`hid.dll`）与 BepInEx 6 共存实证](#五代理入口选型hiddll与-bepinex-6-il2cpp-共存实证)
@@ -56,7 +57,7 @@
 
 ---
 
-## 二、十一大二进制缺陷与平台机制反汇编实证
+## 二、十二大二进制缺陷与平台机制反汇编实证
 
 ### 2.1 鼠标输入与桌面合成器链路（缺陷 1–5 + BongoCat 叠加机制）
 
@@ -589,7 +590,7 @@ if (wantBlur != _prevBlurEnabled) {
 
 ---
 
-### 2.4 音频子系统：ASIO >192 kHz 采样率未限幅与 CrossOver 时钟机制（缺陷 11）
+### 2.4 音频子系统：ASIO >192 kHz 与 WASAPI 播放设备切换缺陷（缺陷 11–12）
 
 #### 缺陷 11：`FMOD.System.getDriverInfo` 采样率未做 192 kHz 限幅，直接传入音频时钟与 `setSoftwareFormat`（ASIO 高采样率罢工）
 
@@ -647,6 +648,62 @@ if (result == FMOD.RESULT.OK && rate > 192000) rate = 192000;
 ```
 
 - **附：macOS CrossOver 逐局延迟漂移机理**：正因为 `ifapp_fmod_native.dll`（上方片段 C）用硬件 QPC 外推音频时钟、完全独立于 Unity 渲染帧率，原版每局通过缺陷 6（1000 Hz 僵尸线程）与缺陷 7（未销毁 `RenderTexture`）累积的渲染排队延迟只会拖慢画面而不卡音乐，最终表现为每打一首音画错位增加 +80~90 ms。Layer 6 + Layer 8 从根源消除该漂移；Layer 9 另提供默认关闭的 DSP 缓冲调节开关与 `INFALSUS_PERFPATCH_FMOD_TRACE=1` 诊断模式。
+
+---
+
+#### 缺陷 12：WASAPI 播放设备切换三连环缺陷（事件在 `_MGA` 被丢弃、`setDriver` 全库单调用点、设置 UI 盲信 `PlayerPrefs` 脱节）
+
+- **排除 Unity 引擎因素**：全二进制扫描证实 `Game.dll` 与 `Game.Audio.dll` 对 `UnityEngine.AudioSettings` / `UnityEngine.AudioListener` 的调用次数均为 **`0`**。本作完全绕过 Unity 内置音频，直接使用自研 `Game.Audio.dll!_J._IF` + `ifapp_fmod_native.dll` 封装 FMOD Core（`fmodstudio.dll`）。
+- **三连环静态铁证**：
+  1. **#12A（写死物理设备 GUID、无“跟随系统默认”）**：`StartUpScene::Start`（`0x6afa00..0x6afbdc`）与 `UiSettingAudioPanel::_FK`（`0x6b62b0..0x6b6585`）将具体物理设备的 36 字符 GUID 写入 `PlayerPrefs["audio_device"]`（配合 `"audio_device_output_type"` `0=WASAPI / 1=ASIO` 与 `"audio_device_buffer_size"`）；`_J._IF::_kGA`（`0x4424a0..0x442927`）仅枚举物理硬件与末尾 `FMOD_OUTPUTTYPE_NOSOUND`，无“系统默认”选项。
+  2. **#12B（直接引发【情况一】：切换 Windows 默认设备游戏无反应）**：`_J._IF::_lGA`（`0x443848..0x443851`）向 FMOD 注册原生回调掩码 **`0x2063`**（`DEVICELISTCHANGED 0x1 | DEVICELOST 0x2 | PREMIX 0x20 | POSTMIX 0x40 | DEVICEREINITIALIZE 0x2000`），`ifapp_fmod_native.dll`（`0x1800014bf..0x18000151d`）将 `0x2003` 事件入队（`ev.kind = 1`）；但托管消费函数 `_J._IF::_MGA`（`0x43fd97..0x43fe79`）只执行 `Volatile.Write(ref _devicesDirty, true)` 即丢弃事件，且全二进制 **`FMOD.System::setDriver`（`0x43bdd0`）仅有 1 处调用点**（`0x442e6a`，初始化路径）。
+  3. **#12C（直接引发【情况二】：UI 显示“耳机”实际从扬声器出声，须先切扬声器再切耳机）**：`UiSettingAudioPanel::_oE`（`0x6b8c88..0x6b8d52`）仅读取 `PlayerPrefs["audio_device"]` 高亮下拉框而不查 FMOD 实际输出；下拉框点击回调 `_yA::_iK`（`0x6c3da0..0x6c3db5`）直接比较 `pickedGuidStr != PlayerPrefs.GetString("audio_device")`，当 FMOD 底层因耳机断连/休眠自动回退到扬声器但 `PlayerPrefs` 仍留存耳机 GUID 时，直接点击“耳机”会被短路跳过 `_FK()`。
+
+#### 原始 x86-64 反汇编（`_lGA` 注册回调、`_MGA` 吞丢事件、`_yA::_iK` 点击短路）
+
+```asm
+; --- (A) _J._IF::_lGA (0x443848..0x443856): 注册 0x2063 掩码的系统回调 ---
+180443848: 41 b8 63 20 00 00       mov    r8d, 0x2063               ; DEVICELISTCHANGED|DEVICELOST|PREMIX|POSTMIX|DEVICEREINITIALIZE
+180443851: e8 8a 84 ff ff          call   0x18043bce0               ; FMOD.System::setCallbackRaw
+
+; --- (B) _J._IF::_MGA (0x43fd97..0x43fe79): 收到 0x2003 事件仅置 _devicesDirty = true 即丢弃 ---
+18043fd97: f6 04 cf 01             test   BYTE PTR [rdi+rcx*8], 0x1 ; ev.kind & 1
+18043fd9b: 0f 85 ac 00 00 00       jne    0x18043fe4d
+...
+18043fe62: e8 ...                  call   il2cpp_memory_barrier     ; Volatile.Write
+18043fe75: c6 41 40 01             mov    BYTE PTR [rcx+0x40], 0x1  ; [BUG] _devicesDirty = true; 既不 setDriver 也不更新 PlayerPrefs!
+
+; --- (C) _yA::_iK (0x6c3da0..0x6c3db7): 点击下拉框仅与 PlayerPrefs 对比，脱节时直接短路 ---
+1806c3da0: e8 9b 75 b2 01          call   0x1821eb340               ; PlayerPrefs::GetString("audio_device", ...)
+1806c3dae: e8 ...                  call   System.String::op_Inequality(pickedGuidStr, prefGuidStr)
+1806c3db3: 84 c0                   test   al, al
+1806c3db5: 74 74                   je     0x1806c3e2b               ; [BUG] 若与旧 PlayerPrefs 相同直接 return，跳过 _FK()!
+```
+
+#### 等价 C# 还原与 `fmodstudio.dll` 热切安全证明
+
+```csharp
+// 当前二进制实际逻辑
+// 1. _J._IF::_MGA():
+if ((events[i].Kind & 1) != 0)
+    Volatile.Write(ref _devicesDirty, true); // BUG #12B: 未触发热切或状态同步
+
+// 2. _yA::_iK():
+string pickedGuid = _devices[index].Guid.ToString();
+if (pickedGuid != PlayerPrefs.GetString("audio_device", Guid.Empty.ToString())) // BUG #12C
+{
+    PlayerPrefs.SetString("audio_device", pickedGuid);
+    ApplyAudioSettings(onDone); // _FK() -> 唯一重新调用 FMOD.System.setDriver 的入口
+}
+```
+
+- **底层安全证明**：反汇编 `fmodstudio.dll!0x1802004c0..0x1802005d9`（`SystemI::setDriverInternal`）证实：在已初始化的 WASAPI `FMOD::System` 上调用 `FMOD_System_SetDriver(sys, idx)` 时，若目标 GUID 与 `this->mDriverGuid` (`[rbx+0xE4]`) 一致则直接 `FMOD_OK` 零开销返回；若不一致则仅执行 `stopOutput() → startOutput(idx)` 重开输出端点，**软件混音器采样率、所有活跃 `Sound`/`Channel` 与 `ifapp_fmod_native` `PREMIX | POSTMIX` 高精度时钟 DSP 全部完整保留（不断 BGM、零时钟漂移）**。
+- **本补丁 Layer 12 方案（100% 公开未混淆符号、严格 WASAPI-only、绝不触碰 ASIO / NOSOUND）**：
+  - 使用 MinHook 透传包裹 `ifapp_fmod_native_get_system_callback()` 返回的原生回调（**优先透传 `orig_cb`** 完整保留 `PREMIX | POSTMIX` 判定时钟与 `_devicesDirty`），仅原子记录 `type & 0x2003` 事件与时间戳；
+  - 在 `FMOD.System::update()` 安全上下文中执行 200 ms 防抖（支持 BepInEx 6 晚挂载自动接管、最多 3×500 ms 蓝牙/USB 退避重试）；
+  - **Layer 12A（默认开启，无损修复）**：耳机断连重连后自动切回原设备，并在**主线程** `PlayerPrefs::GetString("audio_device")` 钩子内延迟同步真实输出 GUID，根治【情况二】且严守 Unity 线程模型；
+  - **Layer 12B（默认关闭，可选）**：WASAPI 下启动与运行中自动跟随 Windows 默认播放设备（driver `0`），若用户在游戏设置中手动选择了非默认设备则自动让步。
+  - **C-ABI v4 & 图形化设置工具（`v1.5.0`）**：`PerfFixExternalConfig` 向后兼容升级至 `v4`（144 bytes，保留 `v1`/`v2`/`v3` 兼容）；Thunderstore 版提供带中英双语说明的原生 BepInEx `Config.Bind`（r2modman / Gale Config Editor 直接可视化调节），GitHub 独立版附带经典轻量原生 Win32 侧边栏设置工具——中文 **`补丁设置.exe`** 与英文 **`Config.exe`**（PerMonitorV2 高分屏感知 + 注释保留型 INI 读写 + 4 套场景预设）。
 
 ---
 
@@ -740,8 +797,15 @@ ImageBase : 0x180000000
        clock_rate_load_0x442f08: 8b99c8000000
        sw_format_rate_load_0x442f85: 8b92c8000000
        has_192000_clamp_constant_between_calls: False
+[PASS] Bug #12 (v1.5.0): FMOD device events (0x2003) swallowed in _MGA (only sets _devicesDirty), single setDriver caller, Settings UI short-circuits on PlayerPrefs
+       FMOD_setDriver_callers: ['0x442e6a']
+       FMOD_setCallbackRaw_callers: ['0x441c48', '0x443851']
+       lGA_callback_mask_0x443848: 41b863200000
+       MGA_event_kind1_test_0x43fd97: f604cf01
+       MGA_only_sets_devicesDirty_0x43fe75: c6414001
+       dropdown_click_short_circuit_0x6c3db3: 84c07474
 ------------------------------------------------------------------------
-Summary: 11/11 checks verified against binary.
+Summary: 12/12 checks verified against binary.
 ========================================================================
 ```
 
@@ -789,6 +853,7 @@ Summary: 11/11 checks verified against binary.
 | `Transform` / `Material` 视觉批处理（Layer 5 & 10） | 帧内去重 + 读前自动同步 + 渲染前完整 Flush | 视觉表现与原版每帧最终画面一致，且不参与判定计算 |
 | `AudioClockTracker` & `RenderTexture` 清理（Layer 6 & 8） | 仅在 `OnDestroy()` / `OnDisable()` **后置执行** | 绝不触碰活跃曲目或正在渲染的纹理；若官方未来修复将自动无操作 |
 | `FMOD.System.getDriverInfo` >192 kHz 限幅（Layer 9） | 仅在成功返回且 `>192000 Hz` 时生效 | 发生在时钟换算常数（`+0xD0`/`+0xD8`）与 `setSoftwareFormat` 之前，确保音频时钟与混音器完全一致 |
+| WASAPI 播放设备状态同步与热切（Layer 12） | 严格限定 `WASAPI (6)`，优先透传原版回调并在主线程同步 `PlayerPrefs` | `FMOD_System_SetDriver` 仅重开输出端点，完整保留软件混音器与 `PREMIX/POSTMIX` 时钟 DSP，绝不触碰 ASIO |
 
 ---
 

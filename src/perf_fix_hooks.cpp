@@ -4,6 +4,7 @@
 #include "boss_vfx_opt.h"
 #include "config.h"
 #include "cursor_guard.h"
+#include "fmod_device_sync.h"
 #include "il2cpp_reflect.h"
 #include "material_keyword_guard.h"
 #include "ring_coalesce.h"
@@ -19,7 +20,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -79,6 +82,14 @@ struct ReflectionAnchors {
     const char* mtdGetDspBufferSize = "getDSPBufferSize";
     const char* mtdInit = "init";
     const char* mtdSetDspBufferSize = "setDSPBufferSize";
+    const char* mtdRelease = "release";
+    const char* mtdSetCallbackRaw = "setCallbackRaw";
+    const char* mtdFmodUpdate = "update";
+
+    const char* clsPlayerPrefs = "PlayerPrefs";
+    const char* mtdGetString = "GetString";
+    const char* mtdSetString = "SetString";
+    const char* mtdGetInt = "GetInt";
 
     const char* nsThreading = "System.Threading";
     const char* clsThread = "Thread";
@@ -410,6 +421,8 @@ std::atomic<uint64_t> g_stat_rts_destroyed_total{0};
 std::atomic<uint64_t> g_stat_mat_kw_disables_skipped{0};
 std::atomic<uint64_t> g_stat_mat_kw_enables_skipped{0};
 std::atomic<uint64_t> g_stat_boss_vfx_rts_scaled{0};
+std::atomic<uint64_t> g_stat_fmod_device_switches{0};
+std::atomic<uint64_t> g_stat_fmod_prefs_synced{0};
 ULONGLONG g_last_stats_log_ms = 0;
 
 std::atomic<bool> g_minhook_initialized{false};
@@ -639,6 +652,8 @@ void MaybeLogPeriodicStats() {
     uint64_t kwDis = g_stat_mat_kw_disables_skipped.exchange(0, std::memory_order_relaxed);
     uint64_t kwEn = g_stat_mat_kw_enables_skipped.exchange(0, std::memory_order_relaxed);
     uint64_t bossRtScaled = g_stat_boss_vfx_rts_scaled.exchange(0, std::memory_order_relaxed);
+    uint64_t audioSw = g_stat_fmod_device_switches.exchange(0, std::memory_order_relaxed);
+    uint64_t audioPrefs = g_stat_fmod_prefs_synced.exchange(0, std::memory_order_relaxed);
 
     const uint32_t winFrames = g_window_frame_count;
     const double winMaxFrameMs = g_window_max_frame_ms;
@@ -649,14 +664,14 @@ void MaybeLogPeriodicStats() {
     g_window_hitch_logged = 0;
 
     if (syncS || rayS || s2rS || curV || curL || dispC || platC || visB || coalM || reaped || dispH ||
-        vidCap || blurLow || rtDest || kwDis || kwEn || bossRtScaled ||
+        vidCap || blurLow || rtDest || kwDis || kwEn || bossRtScaled || audioSw || audioPrefs ||
         (g_cfg.log_hitch_ms > 0 && winFrames > 0)) {
         if (g_cfg.log_hitch_ms > 0) {
             PerfFixLog("[STATS %ds] skipped: SyncTransforms=%llu, Raycast=%llu, ScreenToRay=%llu, "
                        "CursorVis=%llu, CursorLock=%llu | cached: Display/Screen=%llu, Platform=%llu | "
                        "batched Visual=%llu | coalesced menu=%llu | reaped AudioThreads=%llu (handles=%llu) | "
                        "VideoRTsCapped=%llu, BlurHQDowngraded=%llu, LeakedRTsDestroyed=%llu | "
-                       "MatKwSkipped=%llu/%llu, BossVfxRTsScaled=%llu | "
+                       "MatKwSkipped=%llu/%llu, BossVfxRTsScaled=%llu | AudioDevSwitch=%llu (prefsSync=%llu) | "
                        "frames=%u, maxFrame=%.1fms (hitches>=%dms: %u)",
                        g_cfg.log_stats_interval_sec,
                        static_cast<unsigned long long>(syncS),
@@ -676,6 +691,8 @@ void MaybeLogPeriodicStats() {
                        static_cast<unsigned long long>(kwDis),
                        static_cast<unsigned long long>(kwEn),
                        static_cast<unsigned long long>(bossRtScaled),
+                       static_cast<unsigned long long>(audioSw),
+                       static_cast<unsigned long long>(audioPrefs),
                        winFrames,
                        winMaxFrameMs,
                        g_cfg.log_hitch_ms,
@@ -685,7 +702,7 @@ void MaybeLogPeriodicStats() {
                        "CursorVis=%llu, CursorLock=%llu | cached: Display/Screen=%llu, Platform=%llu | "
                        "batched Visual=%llu | coalesced menu=%llu | reaped AudioThreads=%llu (handles=%llu) | "
                        "VideoRTsCapped=%llu, BlurHQDowngraded=%llu, LeakedRTsDestroyed=%llu | "
-                       "MatKwSkipped=%llu/%llu, BossVfxRTsScaled=%llu",
+                       "MatKwSkipped=%llu/%llu, BossVfxRTsScaled=%llu | AudioDevSwitch=%llu (prefsSync=%llu)",
                        g_cfg.log_stats_interval_sec,
                        static_cast<unsigned long long>(syncS),
                        static_cast<unsigned long long>(rayS),
@@ -703,7 +720,9 @@ void MaybeLogPeriodicStats() {
                        static_cast<unsigned long long>(rtDest),
                        static_cast<unsigned long long>(kwDis),
                        static_cast<unsigned long long>(kwEn),
-                       static_cast<unsigned long long>(bossRtScaled));
+                       static_cast<unsigned long long>(bossRtScaled),
+                       static_cast<unsigned long long>(audioSw),
+                       static_cast<unsigned long long>(audioPrefs));
         }
     }
 }
@@ -1443,6 +1462,27 @@ using FnFmodSetDriver = int32_t (*)(void*, int32_t, void*);
 using FnFmodSetSoftwareFormat = int32_t (*)(void*, int32_t, int32_t, int32_t, void*);
 using FnFmodGetDspBufferSize = int32_t (*)(void*, uint32_t*, int32_t*, void*);
 using FnFmodInit = int32_t (*)(void*, int32_t, uint32_t, void*, void*);
+using FnFmodRelease = int32_t (*)(void*, void*);
+using FnFmodSetCallbackRaw = int32_t (*)(void*, void*, uint32_t, void*);
+using FnFmodUpdate = int32_t (*)(void*, void*);
+
+using FnPlayerPrefsGetString = Il2CppString* (*)(Il2CppString*, Il2CppString*, const MethodInfo*);
+using FnPlayerPrefsSetString = void (*)(Il2CppString*, Il2CppString*, const MethodInfo*);
+using FnPlayerPrefsGetInt = int32_t (*)(Il2CppString*, int32_t, const MethodInfo*);
+
+using FnNativeFmodSystemCallback = int32_t (*)(void* system, uint32_t type, void* cmd1, void* cmd2, void* userData);
+using FnNativeFmodGetOutput = int32_t (*)(void* system, int32_t* output);
+using FnNativeFmodGetDriver = int32_t (*)(void* system, int32_t* driver);
+using FnNativeFmodGetNumDrivers = int32_t (*)(void* system, int32_t* numDrivers);
+using FnNativeFmodGetDriverInfo = int32_t (*)(void* system,
+                                              int32_t id,
+                                              char* name,
+                                              int32_t nameLen,
+                                              mousefix::FmodGuid* guid,
+                                              int32_t* systemRate,
+                                              int32_t* speakerMode,
+                                              int32_t* speakerModeChannels);
+using FnNativeFmodSetDriver = int32_t (*)(void* system, int32_t driver);
 
 FnFmodGetNumDrivers g_orig_fmod_get_num_drivers = nullptr;
 FnFmodGetDriverInfo g_orig_fmod_get_driver_info = nullptr;
@@ -1451,7 +1491,143 @@ FnFmodSetDriver g_orig_fmod_set_driver = nullptr;
 FnFmodSetSoftwareFormat g_orig_fmod_set_software_format = nullptr;
 FnFmodGetDspBufferSize g_orig_fmod_get_dsp_buffer = nullptr;
 FnFmodInit g_orig_fmod_init = nullptr;
+FnFmodRelease g_orig_fmod_release = nullptr;
+FnFmodSetCallbackRaw g_orig_fmod_set_callback_raw = nullptr;
+FnFmodUpdate g_orig_fmod_update = nullptr;
+
+FnPlayerPrefsGetString g_orig_playerprefs_get_string = nullptr;
+FnPlayerPrefsSetString g_orig_playerprefs_set_string = nullptr;
+FnPlayerPrefsGetInt g_fn_playerprefs_get_int = nullptr;
+
 bool g_fmod_init_trace_enabled = false;
+
+// Layer 12: FMOD WASAPI audio device sync & optional auto-follow state
+std::mutex g_fmod_sync_mutex;
+mousefix::FmodDeviceSyncState g_fmod_device_sync;
+std::atomic<bool> g_fmod_sync_initialized_atomic{false};
+std::atomic<uint32_t> g_fmod_cb_event_mask{0};
+std::atomic<uint64_t> g_fmod_cb_event_tick_ms{0};
+std::atomic<bool> g_fmod_sync_has_pending_atomic{false};
+std::atomic<FnNativeFmodSystemCallback> g_wrapped_fmod_sys_cb{nullptr};
+FnNativeFmodSystemCallback g_orig_native_fmod_sys_cb = nullptr;
+void* g_hooked_native_fmod_cb_target = nullptr;
+
+struct NativeFmodApi {
+    FnNativeFmodGetOutput getOutput = nullptr;
+    FnNativeFmodGetDriver getDriver = nullptr;
+    FnNativeFmodGetNumDrivers getNumDrivers = nullptr;
+    FnNativeFmodGetDriverInfo getDriverInfo = nullptr;
+    FnNativeFmodSetDriver setDriver = nullptr;
+
+    bool IsReady() const {
+        return getOutput && getDriver && getNumDrivers && getDriverInfo && setDriver;
+    }
+};
+
+NativeFmodApi g_native_fmod_api{};
+
+bool EnsureNativeFmodApiLoaded() {
+    if (g_native_fmod_api.IsReady()) return true;
+    HMODULE fmodMod = GetModuleHandleW(L"fmodstudio.dll");
+    if (!fmodMod) fmodMod = GetModuleHandleW(L"fmodstudioL.dll");
+    if (!fmodMod) return false;
+
+    g_native_fmod_api.getOutput = reinterpret_cast<FnNativeFmodGetOutput>(
+        GetProcAddress(fmodMod, "FMOD_System_GetOutput"));
+    g_native_fmod_api.getDriver = reinterpret_cast<FnNativeFmodGetDriver>(
+        GetProcAddress(fmodMod, "FMOD_System_GetDriver"));
+    g_native_fmod_api.getNumDrivers = reinterpret_cast<FnNativeFmodGetNumDrivers>(
+        GetProcAddress(fmodMod, "FMOD_System_GetNumDrivers"));
+    g_native_fmod_api.getDriverInfo = reinterpret_cast<FnNativeFmodGetDriverInfo>(
+        GetProcAddress(fmodMod, "FMOD_System_GetDriverInfo"));
+    g_native_fmod_api.setDriver = reinterpret_cast<FnNativeFmodSetDriver>(
+        GetProcAddress(fmodMod, "FMOD_System_SetDriver"));
+    return g_native_fmod_api.IsReady();
+}
+
+void* ExtractFmodSystemHandle(void* selfPtr) {
+    if (!selfPtr) return nullptr;
+    return *reinterpret_cast<void* const*>(selfPtr);
+}
+
+bool QueryFmodDriverSnapshot(void* rawSys,
+                             int32_t& outOutputType,
+                             int32_t& outCurDriver,
+                             mousefix::FmodGuid& outCurGuid,
+                             std::string& outCurName,
+                             std::vector<mousefix::FmodDriverEntry>& outDrivers) {
+    outOutputType = 0;
+    outCurDriver = -1;
+    outCurGuid = {};
+    outCurName.clear();
+    outDrivers.clear();
+
+    if (!rawSys || !EnsureNativeFmodApiLoaded()) return false;
+    if (g_native_fmod_api.getOutput(rawSys, &outOutputType) != 0) return false;
+    if (outOutputType != mousefix::kFmodOutputTypeWasapi) return true;
+
+    int32_t numDrivers = 0;
+    if (g_native_fmod_api.getNumDrivers(rawSys, &numDrivers) != 0 || numDrivers <= 0) {
+        return true;
+    }
+    if (numDrivers > 64) numDrivers = 64;
+
+    if (g_native_fmod_api.getDriver(rawSys, &outCurDriver) != 0) {
+        outCurDriver = -1;
+    }
+
+    outDrivers.reserve(static_cast<size_t>(numDrivers));
+    for (int32_t i = 0; i < numDrivers; ++i) {
+        char nameBuf[256]{};
+        mousefix::FmodGuid guid{};
+        int32_t rate = 0;
+        int32_t mode = 0;
+        int32_t ch = 0;
+        if (g_native_fmod_api.getDriverInfo(rawSys, i, nameBuf, sizeof(nameBuf), &guid, &rate, &mode, &ch) == 0) {
+            nameBuf[sizeof(nameBuf) - 1] = '\0';
+            mousefix::FmodDriverEntry entry{};
+            entry.index = i;
+            entry.guid = guid;
+            entry.name = nameBuf;
+            if (i == outCurDriver) {
+                outCurGuid = guid;
+                outCurName = nameBuf;
+            }
+            outDrivers.push_back(std::move(entry));
+        }
+    }
+    return true;
+}
+
+const char* SwitchReasonLabel(mousefix::FmodSwitchReason r) {
+    switch (r) {
+        case mousefix::FmodSwitchReason::AutoFollowDefault: return "auto-follow Windows default";
+        case mousefix::FmodSwitchReason::LateAttachDefault: return "late-attach Windows default sync";
+        case mousefix::FmodSwitchReason::ReconnectRecovery: return "preferred device reconnected";
+        default: return "device sync";
+    }
+}
+
+void LatchFmodDeviceCallbackEvent(uint32_t type) {
+    const uint32_t devBits = type & mousefix::kFmodCallbackDeviceEventsMask;
+    if (devBits != 0) {
+        g_fmod_cb_event_mask.fetch_or(devBits, std::memory_order_release);
+        g_fmod_cb_event_tick_ms.store(GetTickCount64(), std::memory_order_release);
+    }
+}
+
+int32_t Hook_NativeFmodSystemCallback(void* system, uint32_t type, void* cmd1, void* cmd2, void* userData) {
+    int32_t res = g_orig_native_fmod_sys_cb ? g_orig_native_fmod_sys_cb(system, type, cmd1, cmd2, userData) : 0;
+    LatchFmodDeviceCallbackEvent(type);
+    return res;
+}
+
+int32_t FmodSystemCallbackWrapper(void* system, uint32_t type, void* cmd1, void* cmd2, void* userData) {
+    FnNativeFmodSystemCallback orig = g_wrapped_fmod_sys_cb.load(std::memory_order_acquire);
+    int32_t res = orig ? orig(system, type, cmd1, cmd2, userData) : 0;
+    LatchFmodDeviceCallbackEvent(type);
+    return res;
+}
 
 int32_t Hook_FmodGetNumDrivers(void* self, int32_t* count, void* method) {
     const FmodInitTrace trace{"getNumDrivers"};
@@ -1493,20 +1669,34 @@ int32_t Hook_FmodGetDriverInfo(void* self, int32_t id, void* name, int32_t nameL
 }
 
 int32_t Hook_FmodSetOutput(void* self, int32_t output, void* method) {
+    const bool traceEnabled = g_fmod_init_trace_enabled;
     const FmodInitTrace trace{"setOutput"};
-    PerfFixLog("[FMOD trace] tid=%lu %s enter output_type=%d", trace.thread, trace.api, output);
+    if (traceEnabled) {
+        PerfFixLog("[FMOD trace] tid=%lu %s enter output_type=%d", trace.thread, trace.api, output);
+    }
     const int32_t result = g_orig_fmod_set_output(self, output, method);
-    PerfFixLog("[FMOD trace] tid=%lu %s exit output_type=%d result=%d elapsed_ms=%llu",
-               trace.thread, trace.api, output, result, trace.ElapsedMs());
+    if (result == 0) {
+        std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+        g_fmod_device_sync.OnSetOutput(output);
+    }
+    if (traceEnabled) {
+        PerfFixLog("[FMOD trace] tid=%lu %s exit output_type=%d result=%d elapsed_ms=%llu",
+                   trace.thread, trace.api, output, result, trace.ElapsedMs());
+    }
     return result;
 }
 
 int32_t Hook_FmodSetDriver(void* self, int32_t driver, void* method) {
+    const bool traceEnabled = g_fmod_init_trace_enabled;
     const FmodInitTrace trace{"setDriver"};
-    PerfFixLog("[FMOD trace] tid=%lu %s enter driver_index=%d", trace.thread, trace.api, driver);
+    if (traceEnabled) {
+        PerfFixLog("[FMOD trace] tid=%lu %s enter driver_index=%d", trace.thread, trace.api, driver);
+    }
     const int32_t result = g_orig_fmod_set_driver(self, driver, method);
-    PerfFixLog("[FMOD trace] tid=%lu %s exit driver_index=%d result=%d elapsed_ms=%llu",
-               trace.thread, trace.api, driver, result, trace.ElapsedMs());
+    if (traceEnabled) {
+        PerfFixLog("[FMOD trace] tid=%lu %s exit driver_index=%d result=%d elapsed_ms=%llu",
+                   trace.thread, trace.api, driver, result, trace.ElapsedMs());
+    }
     return result;
 }
 
@@ -1535,13 +1725,309 @@ int32_t Hook_FmodGetDspBufferSize(void* self, uint32_t* length, int32_t* count, 
 }
 
 int32_t Hook_FmodInit(void* self, int32_t maxChannels, uint32_t flags, void* extraDriverData, void* method) {
+    const bool traceEnabled = g_fmod_init_trace_enabled;
     const FmodInitTrace trace{"init"};
-    PerfFixLog("[FMOD trace] tid=%lu %s enter max_channels=%d flags=0x%x",
-               trace.thread, trace.api, maxChannels, flags);
+    if (traceEnabled) {
+        PerfFixLog("[FMOD trace] tid=%lu %s enter max_channels=%d flags=0x%x",
+                   trace.thread, trace.api, maxChannels, flags);
+    }
     const int32_t result = g_orig_fmod_init(self, maxChannels, flags, extraDriverData, method);
-    PerfFixLog("[FMOD trace] tid=%lu %s exit result=%d elapsed_ms=%llu",
-               trace.thread, trace.api, result, trace.ElapsedMs());
+    if (result == 0) {
+        void* rawSys = ExtractFmodSystemHandle(self);
+        int32_t outType = 0;
+        int32_t curDriver = -1;
+        mousefix::FmodGuid curGuid{};
+        std::string curName;
+        std::vector<mousefix::FmodDriverEntry> drivers;
+        if (QueryFmodDriverSnapshot(rawSys, outType, curDriver, curGuid, curName, drivers)) {
+            std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+            g_fmod_device_sync.OnSystemInitialized(outType, curDriver, curGuid);
+            g_fmod_sync_initialized_atomic.store(true, std::memory_order_release);
+            g_fmod_sync_has_pending_atomic.store(false, std::memory_order_release);
+            if (outType == mousefix::kFmodOutputTypeWasapi) {
+                PerfFixLog("[INFO] Layer 12: FMOD WASAPI initialized on driver[%d] '%s' (%s), pinned_non_default=%d",
+                           curDriver,
+                           curName.c_str(),
+                           mousefix::FormatFmodGuid(curGuid).c_str(),
+                           g_fmod_device_sync.IsUserPinnedNonDefault() ? 1 : 0);
+            } else {
+                PerfFixLog("[INFO] Layer 12: FMOD initialized with output_type=%d (non-WASAPI, Layer 12 passive)",
+                           outType);
+            }
+        }
+    }
+    if (traceEnabled) {
+        PerfFixLog("[FMOD trace] tid=%lu %s exit result=%d elapsed_ms=%llu",
+                   trace.thread, trace.api, result, trace.ElapsedMs());
+    }
     return result;
+}
+
+int32_t Hook_FmodRelease(void* self, void* method) {
+    {
+        std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+        g_fmod_device_sync.OnSystemReleased();
+        g_fmod_sync_initialized_atomic.store(false, std::memory_order_release);
+        g_fmod_sync_has_pending_atomic.store(false, std::memory_order_release);
+        g_fmod_cb_event_mask.store(0, std::memory_order_release);
+    }
+    return g_orig_fmod_release(self, method);
+}
+
+int32_t Hook_FmodSetCallbackRaw(void* self, void* callback, uint32_t callbackMask, void* method) {
+    if (!callback || callbackMask == 0) {
+        g_wrapped_fmod_sys_cb.store(nullptr, std::memory_order_release);
+        return g_orig_fmod_set_callback_raw(self, callback, callbackMask, method);
+    }
+
+    if ((callbackMask & mousefix::kFmodCallbackDeviceEventsMask) != 0 &&
+        callback != g_hooked_native_fmod_cb_target) {
+        g_wrapped_fmod_sys_cb.store(reinterpret_cast<FnNativeFmodSystemCallback>(callback),
+                                    std::memory_order_release);
+        return g_orig_fmod_set_callback_raw(self,
+                                            reinterpret_cast<void*>(&FmodSystemCallbackWrapper),
+                                            callbackMask,
+                                            method);
+    }
+
+    return g_orig_fmod_set_callback_raw(self, callback, callbackMask, method);
+}
+
+void ExecuteFmodDeviceSwitchAction(void* rawSys,
+                                   const mousefix::FmodDeviceAction& action,
+                                   const std::vector<mousefix::FmodDriverEntry>& drivers,
+                                   uint64_t nowMs) {
+    if (action.kind == mousefix::FmodDeviceActionKind::SyncPrefsOnly) {
+        g_stat_fmod_prefs_synced.fetch_add(1, std::memory_order_relaxed);
+        PerfFixLog("[OK] Layer 12A: FMOD WASAPI fallback detected -> synced active GUID %s for Settings UI",
+                   mousefix::FormatFmodGuid(action.target_guid).c_str());
+        return;
+    }
+    if (action.kind != mousefix::FmodDeviceActionKind::SwitchToDriver) {
+        return;
+    }
+
+    const int32_t setRes = g_native_fmod_api.setDriver(rawSys, action.target_driver_index);
+    if (setRes == 0) {
+        std::string targetName;
+        for (const auto& d : drivers) {
+            if (d.index == action.target_driver_index) {
+                targetName = d.name;
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+            g_fmod_device_sync.OnHotSwitchSucceeded(action.target_driver_index, action.target_guid, action.reason);
+            g_fmod_sync_has_pending_atomic.store(false, std::memory_order_release);
+        }
+        g_stat_fmod_device_switches.fetch_add(1, std::memory_order_relaxed);
+        PerfFixLog("[OK] Layer 12: Hot-switched FMOD WASAPI -> driver[%d] '%s' (%s) [%s]",
+                   action.target_driver_index,
+                   targetName.c_str(),
+                   mousefix::FormatFmodGuid(action.target_guid).c_str(),
+                   SwitchReasonLabel(action.reason));
+    } else {
+        bool retryScheduled = false;
+        {
+            std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+            retryScheduled = g_fmod_device_sync.OnHotSwitchFailed(nowMs);
+            g_fmod_sync_has_pending_atomic.store(retryScheduled, std::memory_order_release);
+        }
+        PerfFixLog("[WARN] Layer 12: FMOD_System_SetDriver(%d) returned %d [%s]%s",
+                   action.target_driver_index,
+                   setRes,
+                   SwitchReasonLabel(action.reason),
+                   retryScheduled ? " (will retry after backoff)" : " (retry cap reached)");
+    }
+}
+
+int32_t Hook_FmodUpdate(void* self, void* method) {
+    const int32_t result = g_orig_fmod_update(self, method);
+    if (!g_cfg.enabled ||
+        (!g_cfg.fix_fmod_audio_device_sync && !g_cfg.fmod_auto_follow_default_device)) {
+        return result;
+    }
+
+    // Lock-free hot path: 0 overhead on 99.9999% of audio servicing ticks.
+    const bool alreadyInit = g_fmod_sync_initialized_atomic.load(std::memory_order_acquire);
+    const uint32_t latchedEvents = g_fmod_cb_event_mask.load(std::memory_order_acquire);
+    const bool hasPending = g_fmod_sync_has_pending_atomic.load(std::memory_order_acquire);
+    if (alreadyInit && latchedEvents == 0 && !hasPending) {
+        return result;
+    }
+
+    void* rawSys = ExtractFmodSystemHandle(self);
+    if (!rawSys || !EnsureNativeFmodApiLoaded()) {
+        return result;
+    }
+
+    const uint64_t nowMs = GetTickCount64();
+
+    // Handle BepInEx 6 / late-attach where FMOD.System.init ran before our hooks were installed.
+    if (!alreadyInit) {
+        int32_t outType = 0;
+        int32_t curDriver = -1;
+        mousefix::FmodGuid curGuid{};
+        std::string curName;
+        std::vector<mousefix::FmodDriverEntry> drivers;
+        if (QueryFmodDriverSnapshot(rawSys, outType, curDriver, curGuid, curName, drivers)) {
+            mousefix::FmodDeviceAction lateAction{};
+            {
+                std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+                if (!g_fmod_device_sync.IsInitialized()) {
+                    lateAction = g_fmod_device_sync.OnLateAttachObserved(
+                        outType,
+                        curDriver,
+                        curGuid,
+                        g_cfg.fmod_auto_follow_default_device,
+                        drivers);
+                    g_fmod_sync_initialized_atomic.store(true, std::memory_order_release);
+                    if (outType == mousefix::kFmodOutputTypeWasapi) {
+                        PerfFixLog("[INFO] Layer 12: Late-attached to live FMOD WASAPI driver[%d] '%s' (%s)",
+                                   curDriver,
+                                   curName.c_str(),
+                                   mousefix::FormatFmodGuid(curGuid).c_str());
+                    }
+                }
+            }
+            if (lateAction.kind != mousefix::FmodDeviceActionKind::None) {
+                ExecuteFmodDeviceSwitchAction(rawSys, lateAction, drivers, nowMs);
+            }
+        }
+        return result;
+    }
+
+    // Drain any new callback events into the state machine.
+    if (latchedEvents != 0) {
+        const uint32_t drained = g_fmod_cb_event_mask.exchange(0, std::memory_order_acq_rel);
+        const uint64_t evtTick = g_fmod_cb_event_tick_ms.load(std::memory_order_acquire);
+        if (drained != 0) {
+            std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+            g_fmod_device_sync.OnDeviceCallbackEvent(drained, evtTick ? evtTick : nowMs);
+            g_fmod_sync_has_pending_atomic.store(g_fmod_device_sync.PendingEventFlags() != 0,
+                                                 std::memory_order_release);
+        }
+    }
+
+    bool readyToEval = false;
+    {
+        std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+        readyToEval = g_fmod_device_sync.ShouldProcessPendingEvent(nowMs);
+    }
+    if (!readyToEval) {
+        return result;
+    }
+
+    int32_t outType = 0;
+    int32_t curDriver = -1;
+    mousefix::FmodGuid curGuid{};
+    std::string curName;
+    std::vector<mousefix::FmodDriverEntry> drivers;
+    if (!QueryFmodDriverSnapshot(rawSys, outType, curDriver, curGuid, curName, drivers)) {
+        return result;
+    }
+
+    mousefix::FmodDeviceAction action{};
+    {
+        std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+        g_fmod_device_sync.OnSetOutput(outType);
+        action = g_fmod_device_sync.EvaluatePendingEvent(nowMs,
+                                                         g_cfg.fix_fmod_audio_device_sync,
+                                                         g_cfg.fmod_auto_follow_default_device,
+                                                         curDriver,
+                                                         curGuid,
+                                                         drivers);
+        g_fmod_sync_has_pending_atomic.store(g_fmod_device_sync.PendingEventFlags() != 0,
+                                             std::memory_order_release);
+    }
+
+    if (action.kind != mousefix::FmodDeviceActionKind::None) {
+        ExecuteFmodDeviceSwitchAction(rawSys, action, drivers, nowMs);
+    }
+    return result;
+}
+
+bool IsAudioDevicePrefKey(const Il2CppString* key) {
+    if (!key) return false;
+    const std::u16string_view sv = g_il2cpp.ReadString(key);
+    return sv == u"audio_device";
+}
+
+Il2CppString* Hook_PlayerPrefs_GetString(Il2CppString* key, Il2CppString* defaultValue, const MethodInfo* method) {
+    if (!g_cfg.enabled ||
+        (!g_cfg.fix_fmod_audio_device_sync && !g_cfg.fmod_auto_follow_default_device) ||
+        !IsAudioDevicePrefKey(key)) {
+        return g_orig_playerprefs_get_string(key, defaultValue, method);
+    }
+
+    bool isWasapiPref = true;
+    {
+        bool needOutputCheck = false;
+        {
+            std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+            needOutputCheck = !g_fmod_device_sync.HasCompletedInitialBoot() && g_cfg.fmod_auto_follow_default_device;
+        }
+        if (needOutputCheck && g_fn_playerprefs_get_int && g_il2cpp.CanCreateStrings()) {
+            Il2CppString* modeKey = g_il2cpp.CreateString("audio_device_output_type");
+            if (modeKey) {
+                isWasapiPref = (g_fn_playerprefs_get_int(modeKey, 0, nullptr) == 0);
+            }
+        }
+    }
+
+    std::string actualGuidStr;
+    mousefix::FmodDeviceSyncState::PrefsGetDecision decision =
+        mousefix::FmodDeviceSyncState::PrefsGetDecision::PassThrough;
+    {
+        std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+        decision = g_fmod_device_sync.EvaluatePlayerPrefsGetAudioDevice(
+            g_cfg.fix_fmod_audio_device_sync,
+            g_cfg.fmod_auto_follow_default_device,
+            isWasapiPref,
+            actualGuidStr);
+    }
+
+    if (decision == mousefix::FmodDeviceSyncState::PrefsGetDecision::ReturnEmptyForStartupDefault &&
+        g_il2cpp.CanCreateStrings()) {
+        if (Il2CppString* emptyStr = g_il2cpp.CreateString("")) {
+            PerfFixLog("[OK] Layer 12B: Startup WASAPI device set to follow Windows default playback device");
+            return emptyStr;
+        }
+    } else if (decision == mousefix::FmodDeviceSyncState::PrefsGetDecision::SyncAndReturnActualGuid &&
+               g_il2cpp.CanCreateStrings() &&
+               !actualGuidStr.empty()) {
+        if (Il2CppString* syncedStr = g_il2cpp.CreateString(actualGuidStr.c_str())) {
+            if (g_orig_playerprefs_set_string) {
+                g_orig_playerprefs_set_string(key, syncedStr, nullptr);
+            }
+            g_stat_fmod_prefs_synced.fetch_add(1, std::memory_order_relaxed);
+            PerfFixLog("[OK] Layer 12A: Synchronized PlayerPrefs('audio_device') -> %s on main thread",
+                       actualGuidStr.c_str());
+            return syncedStr;
+        }
+    }
+
+    return g_orig_playerprefs_get_string(key, defaultValue, method);
+}
+
+void Hook_PlayerPrefs_SetString(Il2CppString* key, Il2CppString* value, const MethodInfo* method) {
+    if (g_cfg.enabled &&
+        (g_cfg.fix_fmod_audio_device_sync || g_cfg.fmod_auto_follow_default_device) &&
+        IsAudioDevicePrefKey(key)) {
+        char asciiBuf[64]{};
+        if (value) {
+            const std::u16string_view sv = g_il2cpp.ReadString(value);
+            const size_t n = sv.size() < (sizeof(asciiBuf) - 1) ? sv.size() : (sizeof(asciiBuf) - 1);
+            for (size_t i = 0; i < n; ++i) {
+                asciiBuf[i] = (sv[i] < 128) ? static_cast<char>(sv[i]) : '?';
+            }
+            asciiBuf[n] = '\0';
+        }
+        std::lock_guard<std::mutex> lk(g_fmod_sync_mutex);
+        g_fmod_device_sync.OnPlayerPrefsSetAudioDevice(asciiBuf);
+    }
+    g_orig_playerprefs_set_string(key, value, method);
 }
 
 const char* DetectWineVersion() {
@@ -2014,11 +2500,12 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         g_cfg.init_timeout_sec, g_cfg.bepinex_init_timeout_sec, bepinexDetected);
 
     PerfFixLog("========================================================");
-    PerfFixLog("In Falsus Performance Patch v1.4.2 starting (%s)", GetPerfFixLoaderLabel());
+    PerfFixLog("In Falsus Performance Patch v1.5.0 starting (%s)", GetPerfFixLoaderLabel());
     PerfFixLog("Config: enabled=%d, L1_physics=%d, L2_cursor=%d, L3_display=%d (refresh=%dms), "
                "L4_menu_coalesce=%d, L5_visual_batch=%d, L6_audio_leak=%d, "
                "L7_video=%d (cap_screen=%d, max_h=%d, reduce_blur=%d), L8_rt_leak=%d, "
-               "L9_fmod_dsp=%dx%d, L10_boss_kw=%d, L11_vfx_rt_scale=%d%%/%d%% | hitch=%dms, grace=%dms, timeout=%ds, "
+               "L9_fmod_dsp=%dx%d, L10_boss_kw=%d, L11_vfx_rt_scale=%d%%/%d%%, "
+               "L12_audio_sync=%d (auto_follow=%d) | hitch=%dms, grace=%dms, timeout=%ds, "
                "bepinex_compat=%s (detected=%d, bepinex_timeout=%ds, post_window_grace=%dms)",
                g_cfg.enabled ? 1 : 0,
                g_cfg.fix_physics_raycast ? 1 : 0,
@@ -2038,6 +2525,8 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                g_cfg.fix_boss_vfx_keyword_thrash ? 1 : 0,
                g_cfg.boss_vfx_rt_scale,
                g_cfg.judgement_vfx_rt_scale,
+               g_cfg.fix_fmod_audio_device_sync ? 1 : 0,
+               g_cfg.fmod_auto_follow_default_device ? 1 : 0,
                g_cfg.log_hitch_ms,
                g_cfg.il2cpp_init_grace_ms,
                g_cfg.init_timeout_sec,
@@ -2199,6 +2688,11 @@ DWORD WINAPI InitThreadProc(LPVOID) {
     void* fnFmodSetSoftwareFormat = nullptr;
     void* fnFmodGetDspBuffer = nullptr;
     void* fnFmodInit = nullptr;
+    void* fnFmodRelease = nullptr;
+    void* fnFmodSetCallbackRaw = nullptr;
+    void* fnFmodUpdate = nullptr;
+    void* fnPlayerPrefsGetString = nullptr;
+    void* fnPlayerPrefsSetString = nullptr;
     bool traceFmodInit = false;
     void* fnMatDisableLocalKw = nullptr;
     void* fnMatEnableLocalKw = nullptr;
@@ -2358,25 +2852,46 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         }
 
         traceFmodInit = FmodInitTraceRequested();
+        const bool needAudioDeviceSync =
+            g_cfg.managed_by_host || g_cfg.fix_fmod_audio_device_sync || g_cfg.fmod_auto_follow_default_device;
         if (const Il2CppImage* fmodImg = g_il2cpp.FindImage(kAnchors.imgFmodUnity)) {
             fnFmodSetDspBuffer = g_il2cpp.ResolveMethodPointer(
                 fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetDspBufferSize, 2);
             fnFmodGetDriverInfo = g_il2cpp.ResolveMethodPointer(
                 fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdGetDriverInfo, 7);
-            if (traceFmodInit) {
-                fnFmodGetNumDrivers = g_il2cpp.ResolveMethodPointer(
-                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdGetNumDrivers, 1);
+            if (traceFmodInit || needAudioDeviceSync) {
                 fnFmodSetOutput = g_il2cpp.ResolveMethodPointer(
                     fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetOutput, 1);
                 fnFmodSetDriver = g_il2cpp.ResolveMethodPointer(
                     fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetDriver, 1);
+                fnFmodInit = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdInit, 3);
+            }
+            if (needAudioDeviceSync) {
+                fnFmodRelease = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdRelease, 0);
+                fnFmodSetCallbackRaw = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetCallbackRaw, 2);
+                fnFmodUpdate = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdFmodUpdate, 0);
+            }
+            if (traceFmodInit) {
+                fnFmodGetNumDrivers = g_il2cpp.ResolveMethodPointer(
+                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdGetNumDrivers, 1);
                 fnFmodSetSoftwareFormat = g_il2cpp.ResolveMethodPointer(
                     fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetSoftwareFormat, 3);
                 fnFmodGetDspBuffer = g_il2cpp.ResolveMethodPointer(
                     fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdGetDspBufferSize, 2);
-                fnFmodInit = g_il2cpp.ResolveMethodPointer(
-                    fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdInit, 3);
             }
+        }
+
+        if (needAudioDeviceSync && g_il2cpp.CanReadStrings() && g_il2cpp.CanCreateStrings()) {
+            fnPlayerPrefsGetString = g_il2cpp.ResolveMethodPointer(
+                coreImg, kAnchors.nsUnity, kAnchors.clsPlayerPrefs, kAnchors.mtdGetString, 2);
+            fnPlayerPrefsSetString = g_il2cpp.ResolveMethodPointer(
+                coreImg, kAnchors.nsUnity, kAnchors.clsPlayerPrefs, kAnchors.mtdSetString, 2);
+            g_fn_playerprefs_get_int = reinterpret_cast<FnPlayerPrefsGetInt>(
+                g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsPlayerPrefs, kAnchors.mtdGetInt, 2));
         }
 
         if (const Il2CppImage* urpImg = g_il2cpp.FindImage(kAnchors.imgUrpRuntime)) {
@@ -2621,26 +3136,102 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         PerfFixLog("[WARN] FMOD sample-rate compatibility hook unavailable.");
     }
 
+    const bool installAudioDeviceSync =
+        g_cfg.managed_by_host || g_cfg.fix_fmod_audio_device_sync || g_cfg.fmod_auto_follow_default_device;
+    bool hookedFmodSetOutput = false;
+    bool hookedFmodSetDriver = false;
+    bool hookedFmodInit = false;
+
+    if (installAudioDeviceSync || traceFmodInit) {
+        if (fnFmodSetOutput && TryCreateHook("FMOD.System.setOutput", fnFmodSetOutput,
+                                             reinterpret_cast<void*>(&Hook_FmodSetOutput),
+                                             reinterpret_cast<void**>(&g_orig_fmod_set_output))) {
+            hookedFmodSetOutput = true;
+            ++installed;
+        }
+        if (fnFmodSetDriver && TryCreateHook("FMOD.System.setDriver", fnFmodSetDriver,
+                                             reinterpret_cast<void*>(&Hook_FmodSetDriver),
+                                             reinterpret_cast<void**>(&g_orig_fmod_set_driver))) {
+            hookedFmodSetDriver = true;
+            ++installed;
+        }
+        if (fnFmodInit && TryCreateHook("FMOD.System.init", fnFmodInit,
+                                        reinterpret_cast<void*>(&Hook_FmodInit),
+                                        reinterpret_cast<void**>(&g_orig_fmod_init))) {
+            hookedFmodInit = true;
+            ++installed;
+        }
+    }
+
+    if (installAudioDeviceSync) {
+        int l12Hooks = (hookedFmodSetOutput ? 1 : 0) + (hookedFmodSetDriver ? 1 : 0) + (hookedFmodInit ? 1 : 0);
+        if (fnFmodRelease && TryCreateHook("FMOD.System.release", fnFmodRelease,
+                                           reinterpret_cast<void*>(&Hook_FmodRelease),
+                                           reinterpret_cast<void**>(&g_orig_fmod_release))) {
+            ++l12Hooks;
+            ++installed;
+        }
+        if (fnFmodSetCallbackRaw && TryCreateHook("FMOD.System.setCallbackRaw", fnFmodSetCallbackRaw,
+                                                  reinterpret_cast<void*>(&Hook_FmodSetCallbackRaw),
+                                                  reinterpret_cast<void**>(&g_orig_fmod_set_callback_raw))) {
+            ++l12Hooks;
+            ++installed;
+        }
+        if (fnFmodUpdate && TryCreateHook("FMOD.System.update", fnFmodUpdate,
+                                          reinterpret_cast<void*>(&Hook_FmodUpdate),
+                                          reinterpret_cast<void**>(&g_orig_fmod_update))) {
+            ++l12Hooks;
+            ++installed;
+        }
+        if (fnPlayerPrefsGetString && TryCreateHook("PlayerPrefs.GetString", fnPlayerPrefsGetString,
+                                                    reinterpret_cast<void*>(&Hook_PlayerPrefs_GetString),
+                                                    reinterpret_cast<void**>(&g_orig_playerprefs_get_string))) {
+            ++l12Hooks;
+            ++installed;
+        }
+        if (fnPlayerPrefsSetString && TryCreateHook("PlayerPrefs.SetString", fnPlayerPrefsSetString,
+                                                    reinterpret_cast<void*>(&Hook_PlayerPrefs_SetString),
+                                                    reinterpret_cast<void**>(&g_orig_playerprefs_set_string))) {
+            ++l12Hooks;
+            ++installed;
+        }
+        // If ifapp_fmod_native.dll is already loaded (e.g. BepInEx 6 late-attach), hook its native FMOD system
+        // callback directly in pass-through mode so device events are received even if setCallbackRaw already ran.
+        if (HMODULE nativeBridge = GetModuleHandleW(L"ifapp_fmod_native.dll")) {
+            using FnGetSysCb = void* (*)();
+            auto fnGetSysCb = reinterpret_cast<FnGetSysCb>(
+                GetProcAddress(nativeBridge, "ifapp_fmod_native_get_system_callback"));
+            if (fnGetSysCb) {
+                if (void* nativeCb = fnGetSysCb()) {
+                    if (TryCreateHook("ifapp_fmod_native_system_callback", nativeCb,
+                                      reinterpret_cast<void*>(&Hook_NativeFmodSystemCallback),
+                                      reinterpret_cast<void**>(&g_orig_native_fmod_sys_cb))) {
+                        g_hooked_native_fmod_cb_target = nativeCb;
+                        ++l12Hooks;
+                        ++installed;
+                    }
+                }
+            }
+        }
+        PerfFixLog("[INFO] Layer 12: FMOD WASAPI audio device sync registered %d hooks (12A_sync=%d, 12B_auto_follow=%d, native_cb_hooked=%d).",
+                   l12Hooks,
+                   g_cfg.fix_fmod_audio_device_sync ? 1 : 0,
+                   g_cfg.fmod_auto_follow_default_device ? 1 : 0,
+                   g_hooked_native_fmod_cb_target ? 1 : 0);
+    }
+
     if (traceFmodInit) {
-        int traceHooks = fmodRateHook ? 1 : 0;
+        int traceHooks = (fmodRateHook ? 1 : 0) + (hookedFmodSetOutput ? 1 : 0) +
+                         (hookedFmodSetDriver ? 1 : 0) + (hookedFmodInit ? 1 : 0);
         if (fnFmodGetNumDrivers && TryCreateHook("FMOD.System.getNumDrivers [trace]", fnFmodGetNumDrivers,
                                                  reinterpret_cast<void*>(&Hook_FmodGetNumDrivers),
                                                  reinterpret_cast<void**>(&g_orig_fmod_get_num_drivers))) { ++traceHooks; ++installed; }
-        if (fnFmodSetOutput && TryCreateHook("FMOD.System.setOutput [trace]", fnFmodSetOutput,
-                                              reinterpret_cast<void*>(&Hook_FmodSetOutput),
-                                              reinterpret_cast<void**>(&g_orig_fmod_set_output))) { ++traceHooks; ++installed; }
-        if (fnFmodSetDriver && TryCreateHook("FMOD.System.setDriver [trace]", fnFmodSetDriver,
-                                              reinterpret_cast<void*>(&Hook_FmodSetDriver),
-                                              reinterpret_cast<void**>(&g_orig_fmod_set_driver))) { ++traceHooks; ++installed; }
         if (fnFmodSetSoftwareFormat && TryCreateHook("FMOD.System.setSoftwareFormat [trace]", fnFmodSetSoftwareFormat,
                                                       reinterpret_cast<void*>(&Hook_FmodSetSoftwareFormat),
                                                       reinterpret_cast<void**>(&g_orig_fmod_set_software_format))) { ++traceHooks; ++installed; }
         if (fnFmodGetDspBuffer && TryCreateHook("FMOD.System.getDSPBufferSize [trace]", fnFmodGetDspBuffer,
                                                  reinterpret_cast<void*>(&Hook_FmodGetDspBufferSize),
                                                  reinterpret_cast<void**>(&g_orig_fmod_get_dsp_buffer))) { ++traceHooks; ++installed; }
-        if (fnFmodInit && TryCreateHook("FMOD.System.init [trace]", fnFmodInit,
-                                        reinterpret_cast<void*>(&Hook_FmodInit),
-                                        reinterpret_cast<void**>(&g_orig_fmod_init))) { ++traceHooks; ++installed; }
         PerfFixLog("[INFO] FMOD init tracing requested: registered %d/7 trace points.", traceHooks);
     }
 
@@ -2707,7 +3298,8 @@ int32_t UpdatePerfFixRuntimeConfig(const PerfFixExternalConfig* cfg) {
     }
     ApplyExternalPerfFixConfig(*cfg, false);
     PerfFixLog("[INFO] Live runtime config updated from host: enabled=%d, L1=%d, L2=%d, L3=%d, L4=%d, L5=%d, L6=%d, "
-               "L7_vid=%d(cap=%d,maxH=%d,blur=%d), L8_rt=%d, L9_dsp=%dx%d, L10_boss_kw=%d, L11_vfx_rt=%d%%/%d%%, stats=%ds, hitch=%dms",
+               "L7_vid=%d(cap=%d,maxH=%d,blur=%d), L8_rt=%d, L9_dsp=%dx%d, L10_boss_kw=%d, L11_vfx_rt=%d%%/%d%%, "
+               "L12_audio=%d(auto=%d), stats=%ds, hitch=%dms",
                g_cfg.enabled ? 1 : 0,
                g_cfg.fix_physics_raycast ? 1 : 0,
                g_cfg.fix_cursor_spam ? 1 : 0,
@@ -2725,6 +3317,8 @@ int32_t UpdatePerfFixRuntimeConfig(const PerfFixExternalConfig* cfg) {
                g_cfg.fix_boss_vfx_keyword_thrash ? 1 : 0,
                g_cfg.boss_vfx_rt_scale,
                g_cfg.judgement_vfx_rt_scale,
+               g_cfg.fix_fmod_audio_device_sync ? 1 : 0,
+               g_cfg.fmod_auto_follow_default_device ? 1 : 0,
                g_cfg.log_stats_interval_sec,
                g_cfg.log_hitch_ms);
     return kPerfFixInitStarted;

@@ -14,9 +14,9 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.nanagokyuu.infalsusperfpatch";
     public const string PluginName = "In Falsus Performance Patch";
-    public const string PluginVersion = "1.4.2";
+    public const string PluginVersion = "1.5.0";
 
-    private const uint NativeApiVersion = 3;
+    private const uint NativeApiVersion = 4;
     private const int InitStarted = 0;
     private const int InitAlreadyActive = 1;
 
@@ -59,6 +59,11 @@ public sealed class Plugin : BasePlugin
         public int BossVfxRtScale;
         public int JudgementVfxRtScale;
         public int ReservedV3Pad;
+        // API v4 (v1.5.0): Layer 12 FMOD WASAPI audio device sync & auto-follow
+        public int FixFmodAudioDeviceSync;
+        public int FmodAutoFollowDefaultDevice;
+        public int ReservedV4Pad0;
+        public int ReservedV4Pad1;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -96,6 +101,8 @@ public sealed class Plugin : BasePlugin
     private ConfigEntry<bool> _fixRtLeak = null!;
     private ConfigEntry<int> _fmodDspBufferLength = null!;
     private ConfigEntry<int> _fmodDspNumBuffers = null!;
+    private ConfigEntry<bool> _fixFmodAudioDeviceSync = null!;
+    private ConfigEntry<bool> _fmodAutoFollowDefaultDevice = null!;
     private ConfigEntry<bool> _fixBossVfxKeywordThrash = null!;
     private ConfigEntry<int> _bossVfxRtScale = null!;
     private ConfigEntry<int> _judgementVfxRtScale = null!;
@@ -216,19 +223,19 @@ public sealed class Plugin : BasePlugin
             "General",
             "FixPhysicsRaycast",
             true,
-            "Layer 1: Skip unused Physics.SyncTransforms, RaycastNonAlloc & Camera.ScreenPointToRay during locked-cursor gameplay; cap menu SyncTransforms to 1/frame.");
+            "打歌时跳过无用的 3D 物理射线检测，菜单中每帧最多同步一次。Skip unused Physics.SyncTransforms, RaycastNonAlloc & Camera.ScreenPointToRay during gameplay; cap menu SyncTransforms to 1/frame.");
 
         _fixCursorSpam = Config.Bind(
             "General",
             "FixCursorSpam",
             true,
-            "Layer 2: Fix inverted boolean bug in InputManager.Update() spamming Cursor.set_visible / Cursor.set_lockState every frame.");
+            "修复打歌时每帧重复锁定/隐藏光标导致的掉帧（含 BongoCat 场景）。Fix inverted cursor visibility check spamming OS cursor APIs every frame.");
 
         _cacheDisplayMetrics = Config.Bind(
             "General",
             "CacheDisplayMetrics",
             true,
-            "Layer 3: Cache Display.systemWidth/Height, Screen.width/height, and Application.platform during high-frequency input callbacks.");
+            "缓存显示器与窗口尺寸查询，减少高回报率鼠标回调开销。Cache Display/Screen dimensions and platform during high-frequency input callbacks.");
 
         _displayCacheRefreshMs = Config.Bind(
             "General",
@@ -242,58 +249,58 @@ public sealed class Plugin : BasePlugin
             "General",
             "CoalesceMenuMouse",
             true,
-            "Layer 4: Coalesce redundant MousePosition events within a frame in unlocked menus only. Gameplay mouse events are NEVER coalesced.");
+            "仅在菜单界面合并同帧冗余鼠标移动包。Coalesce redundant MousePosition events within a frame in menus only.");
 
         _batchGameplayVisuals = Config.Bind(
             "General",
             "BatchGameplayVisuals",
             true,
-            "Layer 5: Deduplicate per-packet cursor Transform & Material writes within a frame during gameplay, flushing final values before render.");
+            "合并打歌时单帧内重复刷写的光标视觉与材质属性。Deduplicate per-packet cursor Transform & Material writes within a frame during gameplay.");
 
         _fixAudioThreadLeak = Config.Bind(
             "General",
             "FixAudioThreadLeak",
             true,
-            "Layer 6: Fix official GameScene.OnDestroy() leak of 1000 Hz audio clock background threads and FMOD handles.");
+            "修复退局或重开时泄漏 1000 Hz 音频时钟线程导致越打越卡。Fix GameScene.OnDestroy() leaking 1000 Hz audio clock threads and FMOD handles.");
 
         _optimizeVideoPlayer = Config.Bind(
             "VideoAndVfx",
             "OptimizeVideoPlayer",
             true,
-            "Layer 7A: Enable VideoPlayer.skipOnDrop=true for identified scenes/clips outside StartUpScene, TitleScene, and Main-Title-Bg-V3-Loop, and enable video RenderTexture capping below (never skips videos).");
+            "为非启动/非标题视频启用跳帧保护与画布封顶（不跳过视频）。Enable skipOnDrop=true for non-startup/non-title videos and enable video RenderTexture capping.");
 
         _videoRtCapToScreen = Config.Bind(
             "VideoAndVfx",
             "VideoRtCapToScreen",
             true,
-            "Layer 7A (lossless): Cap oversized 2560x1440 Boss CG/BGA RenderTextures to current screen resolution.");
+            "将 2K 过场动画画布封顶到当前屏幕分辨率。Cap oversized 2560x1440 video RenderTextures to current screen resolution.");
 
         _videoRtMaxHeight = Config.Bind(
             "VideoAndVfx",
             "VideoRtMaxHeight",
             0,
             new ConfigDescription(
-                "Layer 7B (optional, default 0 = off): Hard max height for VideoPlayer RenderTextures (e.g. 720 or 540 for low-spec / CrossOver; never skips videos).",
+                "[可选项 Optional, 默认 0 = 关闭] 魔王曲 2K 背景视频最大高度限制（0=仅限屏幕分辨率；核显/低配/CrossOver 可填 720 或 540，绝不跳过视频）。Hard max height for VideoPlayer RenderTextures (e.g. 720 or 540).",
                 new AcceptableValueRange<int>(0, 2160)));
 
         _reducePostProcessBlur = Config.Bind(
             "VideoAndVfx",
             "ReducePostProcessBlur",
             false,
-            "Layer 7B (optional, default false): Force BlurRendererFeature to use its built-in downsampled blur path instead of full-res HQ blur.");
+            "[可选项 Optional, 默认 false] 强制模糊特效改用低分辨率降采样路径以减轻核显负担。Force BlurRendererFeature to use its built-in downsampled blur path instead of full-res HQ blur.");
 
         _fixBossVfxKeywordThrash = Config.Bind(
             "VideoAndVfx",
             "FixBossVfxKeywordThrash",
             true,
-            "Layer 10 (lossless, default true): Eliminate per-frame Material LocalKeyword OFF->ON thrashing across all 12 Boss SpecialScene_*.Update() controllers (up to 22 redundant native calls/frame -> 0).");
+            "[默认开启] 消除魔王曲特效控制器每帧重复关/开材质关键词。Eliminate per-frame Material LocalKeyword OFF->ON thrashing across all 12 Boss controllers.");
 
         _bossVfxRtScale = Config.Bind(
             "VideoAndVfx",
             "BossVfxRtScalePercent",
             100,
             new ConfigDescription(
-                "Layer 11 (optional, default 100 = vanilla): Resolution scale (%) for Boss SpecialScene full-screen post-effect RTs (_SpecialScene_*_TempRT & HQ Blur). Try 75 or 50 on integrated GPUs / CrossOver.",
+                "[可选项 Optional, 默认 100 = 原画] 魔王曲全屏后处理特效分辨率比例（%）。核显/笔记本/CrossOver 魔王曲特效掉帧可调至 75 或 50。Resolution scale (%) for Boss SpecialScene full-screen post-effect RTs.",
                 new AcceptableValueRange<int>(50, 100)));
 
         _judgementVfxRtScale = Config.Bind(
@@ -301,21 +308,21 @@ public sealed class Plugin : BasePlugin
             "JudgementVfxRtScalePercent",
             100,
             new ConfigDescription(
-                "Layer 11 (optional, default 100 = vanilla): Resolution scale (%) for JudgementLineMeshEffect & BackgroundDiamond multi-pass blur RTs.",
+                "[可选项 Optional, 默认 100 = 原画] 判定线/背景棱镜多层模糊特效分辨率比例（%）。低配可调至 75 或 50。Resolution scale (%) for JudgementLineMeshEffect & BackgroundDiamond multi-pass blur RTs.",
                 new AcceptableValueRange<int>(50, 100)));
 
         _fixRtLeak = Config.Bind(
             "Memory",
             "FixRenderTextureLeak",
             true,
-            "Layer 8 (lossless): Destroy leaked native RenderTexture objects released without Object.Destroy() in C2DVideoPlayer, GenericMeshVideoPlayer, and JudgementLineMeshEffect.");
+            "[默认开启] 修复视频与判定线 RenderTexture 显存泄漏。Destroy leaked native RenderTexture objects released without Object.Destroy().");
 
         _fmodDspBufferLength = Config.Bind(
             "Audio",
             "FmodDspBufferLength",
             0,
             new ConfigDescription(
-                "Layer 9 (optional, default 0 = vanilla 256): Override FMOD DSP buffer length (e.g. 512 for Wine/CrossOver CoreAudio stability).",
+                "[可选项 Optional, 默认 0 = 原版 256] FMOD 音频缓冲长度。Mac CrossOver / Wine 出现爆音或音画错位可设为 512。Override FMOD DSP buffer length (e.g. 512 for Wine/CrossOver stability).",
                 new AcceptableValueRange<int>(0, 2048)));
 
         _fmodDspNumBuffers = Config.Bind(
@@ -323,8 +330,20 @@ public sealed class Plugin : BasePlugin
             "FmodDspNumBuffers",
             0,
             new ConfigDescription(
-                "Layer 9 (optional, default 0 = vanilla 3): Override FMOD DSP buffer count (e.g. 4 for Wine/CrossOver CoreAudio stability).",
+                "[可选项 Optional, 默认 0 = 原版 3] FMOD 音频缓冲区数量。Mac CrossOver / Wine 出现爆音或错位可设为 4（配合缓冲长度 512）。Override FMOD DSP buffer count (e.g. 4 for Wine/CrossOver stability).",
                 new AcceptableValueRange<int>(0, 8)));
+
+        _fixFmodAudioDeviceSync = Config.Bind(
+            "Audio",
+            "FixFmodAudioDeviceSync",
+            true,
+            "[默认开启] 修复音频设置显示与实际播放设备不同步（消除“显示耳机却从扬声器出声、必须先切回扬声器再切耳机”），并在断连重连后自动恢复（仅 WASAPI，不影响 ASIO）。Fix WASAPI Settings UI / actual output desync & reconnect recovery.");
+
+        _fmodAutoFollowDefaultDevice = Config.Bind(
+            "Audio",
+            "FmodAutoFollowDefaultDevice",
+            false,
+            "[可选项 Optional, 默认 false] 开启后，系统切换耳机/扬声器时游戏自动跟随切换默认播放设备（仅 WASAPI，不影响 ASIO，手动选非默认设备时自动让步）。Auto-follow Windows default WASAPI playback device.");
 
         _bepInExInitTimeoutSec = Config.Bind(
             "BepInEx",
@@ -404,7 +423,11 @@ public sealed class Plugin : BasePlugin
             FixBossVfxKeywordThrash = _fixBossVfxKeywordThrash.Value ? 1 : 0,
             BossVfxRtScale = _bossVfxRtScale.Value,
             JudgementVfxRtScale = _judgementVfxRtScale.Value,
-            ReservedV3Pad = 0
+            ReservedV3Pad = 0,
+            FixFmodAudioDeviceSync = _fixFmodAudioDeviceSync.Value ? 1 : 0,
+            FmodAutoFollowDefaultDevice = _fmodAutoFollowDefaultDevice.Value ? 1 : 0,
+            ReservedV4Pad0 = 0,
+            ReservedV4Pad1 = 0
         };
     }
 

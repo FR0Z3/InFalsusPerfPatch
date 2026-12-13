@@ -172,6 +172,12 @@ void LoadPerfFixConfig(const std::wstring& exeDir) {
             else if (key == "judgement_vfx_rt_scale") {
                 g_cfg.judgement_vfx_rt_scale = mousefix::ClampBossVfxRtScale(ParseInt(val, 100));
             }
+            else if (key == "fix_fmod_audio_device_sync") {
+                g_cfg.fix_fmod_audio_device_sync = ParseBool(val, true);
+            }
+            else if (key == "fmod_auto_follow_default_device") {
+                g_cfg.fmod_auto_follow_default_device = ParseBool(val, false);
+            }
             else if (key == "gameplay_coalesce_ms") {
                 if (ParseDouble(val, 0.0) > 0.0) {
                     g_cfg.legacy_gameplay_coalesce_ignored = true;
@@ -239,6 +245,10 @@ void ApplyExternalPerfFixConfig(const PerfFixExternalConfig& cfg, bool initialLo
         g_cfg.fix_boss_vfx_keyword_thrash = (cfg.fix_boss_vfx_keyword_thrash != 0);
         g_cfg.boss_vfx_rt_scale = mousefix::ClampBossVfxRtScale(cfg.boss_vfx_rt_scale);
         g_cfg.judgement_vfx_rt_scale = mousefix::ClampBossVfxRtScale(cfg.judgement_vfx_rt_scale);
+    }
+    if (mousefix::HasExternalConfigV4Fields(cfg)) {
+        g_cfg.fix_fmod_audio_device_sync = (cfg.fix_fmod_audio_device_sync != 0);
+        g_cfg.fmod_auto_follow_default_device = (cfg.fmod_auto_follow_default_device != 0);
     }
     g_cfg.log_enabled = (cfg.log_enabled != 0);
     g_cfg.log_stats_interval_sec = mousefix::ClampNonNegative(cfg.log_stats_interval_sec);
