@@ -1,6 +1,8 @@
 # In Falsus Performance Patch
 
-Fixes major official performance & stability bugs in **In Falsus** (Unity `6000.3.9f1` / IL2CPP) while strictly preserving **100% vanilla gameplay judgment**:
+Fixes major official performance & stability bugs in **In Falsus** (Unity `6000.3` / `6000.6` IL2CPP — verified **`0 / 12` fixed** in official game `v1.5.0`) while strictly preserving **100% vanilla gameplay judgment**:
+
+> **Game `v1.5.0` (Unity `6000.6.12f1` / Metadata `v108`) Note**: Official `v1.5.0` bumped `global-metadata.dat` to `v108`. Older `BepInExPack_IL2CPP` / Cpp2IL builds may fail to boot until updated for `v108`. If BepInEx fails to start on game `v1.5.0`, download the standalone `hid.dll` build from GitHub Releases (uses native `il2cpp_*` runtime APIs directly and works on `v1.5.0` out of the box).
 
 1. **High-polling-rate mouse & BongoCat overlay FPS drops (Layers 1–5)** — stops per-packet full-scene `Physics.SyncTransforms` + 3× `ScreenPointToRay` + `RaycastNonAlloc`, deduplicates `Cursor.set_visible` / `set_lockState` globally with focus-transition safety, caches `Display.main` / `Display` / `Screen` / `Application.platform` queries, coalesces redundant menu mouse moves, and batches per-packet gameplay cursor `Transform` / `Material` / `Component.transform` calls.
 2. **Multi-hour FPS degradation / OOM & CrossOver latency drift (Layers 6 & 8)** — fixes `GameScene::OnDestroy()` leaking 1000 Hz audio clock threads & FMOD handles per song/retry, and destroys leaked native `RenderTexture` objects that `C2DVideoPlayer.OnDestroy()`, `GenericMeshVideoPlayer.OnDestroy()`, and `JudgementLineMeshEffect.OnDisable()` only `Release()`d.

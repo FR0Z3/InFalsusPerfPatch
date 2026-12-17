@@ -7,6 +7,10 @@
 
 ---
 
+> **Official Game `v1.5.0` Audit (2026-12-17, BuildID `27464125` / Unity `6000.6.12f1`)**:  
+> Static disassembly of the new `v1.5.0` `GameAssembly.dll` confirms **`0 / 12`** of the documented defects were fixed upstream (the newly rewritten `LayerCanvasSettingsAudioPanel` even copy-pasted Defect #12's `PlayerPrefs` short-circuit verbatim; official `v1.5.0` only added `GarbageCollector.GCMode = Manual` during songs and proper `Object.Destroy` inside its new `LayerCanvas` RTs).  
+> Patch **`v1.5.1`** adapts Layer 7A for Unity `6000.6.12f1`'s 8-byte `Scene` handle and `StartUpSceneV2`/`TitleSceneV2` — **standalone `hid.dll` is tested and working on game `v1.5.0`**.
+
 ## What It Fixes
 
 All **lossless fixes are ON by default**; visual or audio **tuning options are OFF by default**:
@@ -20,7 +24,7 @@ All **lossless fixes are ON by default**; visual or audio **tuning options are O
 | **FMOD ASIO (>192 kHz) init failure / startup hang** | `FMOD.System.getDriverInfo` rates above 192 kHz (e.g. 384 kHz DACs) are passed unclamped to audio clock math & `setSoftwareFormat`, causing `ERR_INVALID_PARAM` | **Layer 9 (192 kHz compat Default ON)**: caps successful `getDriverInfo` rates above `192000 Hz` to `192000 Hz` for consistent mixer + audio clock init (does not touch hardware clock directly); optional DSP buffer override |
 | **Audio playback device switching bugs (Settings shows Headphones while sound plays on Speakers)** | Native FMOD callback receives `0x2003` device events, but managed `_MGA` drops them after setting `_devicesDirty`; only 1 `setDriver` call exists; Settings UI & click guard only trust `PlayerPrefs` | **Layer 12A (Default ON, lossless)**: syncs Settings UI with FMOD's real WASAPI output (fixes click-ignored desync) & restores reconnected devices automatically; **Layer 12B (Default OFF, optional)**: auto-follows Windows' default WASAPI playback device live (never touches ASIO) |
 
-> Independently verify all 12 bugs against your own unmodified `GameAssembly.dll` (read-only, Python stdlib only):
+> Independently verify all 12 bugs against your own unmodified `GameAssembly.dll` (auto-detects both **`v1.0.7b`** and **`v1.5.0`**, read-only, Python stdlib only):
 > ```bash
 > python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
 > ```
@@ -44,6 +48,8 @@ Download **`InFalsusPerfPatch.zip`** from [GitHub Releases](https://github.com/N
 > **Multi-Mod Coexistence**: Uses a conflict-free `hid.dll` proxy that coexists seamlessly with BepInEx 6 (`winhttp.dll`) and `version.dll` mods. If upgrading from an old `winhttp.dll` release of this patch, delete the old `winhttp.dll` first (**do not delete BepInEx's `winhttp.dll`**).
 
 ### Option B: Thunderstore / BepInEx 6 (IL2CPP) Plugin
+
+> **Game `v1.5.0` Compatibility Note**: Official `v1.5.0` upgraded Unity to `6000.6.12f1` and bumped `global-metadata.dat` to **`v108`**. Older `BepInExPack_IL2CPP` / Cpp2IL builds may fail to boot until updated for metadata `v108`. If BepInEx fails to start on game `v1.5.0`, switch to **Option A (Standalone `hid.dll`)** above, which uses native `il2cpp_*` runtime APIs directly and works on `v1.5.0` out of the box.
 
 For **Gale** / **r2modman** users (requires `BepInExPack_IL2CPP >= 6.0.755`):
 
@@ -109,7 +115,8 @@ Default settings enable all lossless fixes automatically — no manual INI editi
 After launching the game, check `infalsus_perf_fix.log` (or `BepInEx/LogOutput.log`) for:
 
 ```text
-In Falsus Performance Patch v1.5.0 starting (hid.dll proxy)
+In Falsus Performance Patch v1.5.1 starting (hid.dll proxy)
+[OK] Layer 7: reflected Scene handle layout (size=8 bytes)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (...) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6

@@ -15,12 +15,20 @@ constexpr int32_t kMinFmodDspNumBuffers = 2;
 constexpr int32_t kMaxFmodDspNumBuffers = 8;
 constexpr int32_t kFmodMaxSoftwareRateHz = 192000;
 
+inline constexpr bool StartsWithU16(std::u16string_view s, std::u16string_view prefix) {
+    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+}
+
 inline constexpr bool CanForceVideoSkipOnDrop(std::u16string_view sceneName, std::u16string_view clipName) {
-    // Addressables can load the title under a generated scene name. Match the
-    // observed VideoClip name as well, and do not force the setting if either is unknown.
+    // Addressables can load startup/title videos under generated or versioned scene names
+    // (e.g. StartUpScene / StartUpSceneV2, TitleScene / TitleSceneV2 in game v1.5.0+).
+    // Match known startup/title VideoClip names as well, and leave skipOnDrop untouched
+    // if either identity is unknown.
     return !sceneName.empty() && !clipName.empty() &&
-           sceneName != u"StartUpScene" && sceneName != u"TitleScene" &&
-           clipName != u"Main-Title-Bg-V3-Loop";
+           !StartsWithU16(sceneName, u"StartUpScene") &&
+           !StartsWithU16(sceneName, u"TitleScene") &&
+           clipName != u"Main-Title-Bg-V3-Loop" &&
+           clipName != u"Intro-Splash-Final-V4";
 }
 
 // Clamps a successful FMOD.System.getDriverInfo() sample rate to FMOD's 192 kHz software

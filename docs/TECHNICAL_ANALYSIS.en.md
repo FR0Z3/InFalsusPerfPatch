@@ -2,9 +2,9 @@
 
 **Language / 语言**: [简体中文](TECHNICAL_ANALYSIS.md) | English | [Plain-Language Explainer (ZH)](PLAIN_EXPLAINER.md) | [Back to README](../README.en.md)
 
-> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the **twelve** binary performance & stability defects (plus BongoCat / CrossOver platform amplifier mechanics) found in **In Falsus** (`v1.0.7b` / Steam BuildID `26151514`).
+> This document provides **complete x86-64 disassembly evidence, equivalent C#/C++ reconstructions, whole-binary cross-reference (xref) counts, zero-tool vanilla reproduction steps, and live runtime telemetry** for the **twelve** binary performance & stability defects (plus BongoCat / CrossOver platform amplifier mechanics) found in **In Falsus** (`v1.0.7b` / BuildID `26151514` and full re-verification on **`v1.5.0` / BuildID `27464125`**).
 >
-> No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py), `12/12` checks) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
+> No game binaries or full decompiled source files are redistributed here. Only minimal diagnostic x86-64 excerpts are quoted, accompanied by a zero-dependency read-only verification script ([`scripts/verify_bugs.py`](../scripts/verify_bugs.py), auto-detecting both `v1.0.7b` and `v1.5.0` with `12/12` checks) so anyone can independently verify every single claim directly against their own legitimate Steam installation.
 
 ### Contents & Overview of All 12 Defects
 
@@ -28,6 +28,7 @@
 - [3. Zero-Trust Independent Verification](#3-zero-trust-independent-verification-no-patch-required)
 - [4. Proof of 100% Vanilla Gameplay Judgment Preservation](#4-proof-of-100-vanilla-gameplay-judgment-preservation)
 - [5. Proxy Selection (`hid.dll`) & BepInEx 6 Coexistence Forensics](#5-proxy-selection-hiddll--bepinex-6-il2cpp-coexistence-forensics)
+- [6. Official Game `v1.5.0` (Unity `6000.6.12f1` / Metadata `v108`) Full Audit: `0 / 12` Fixed](#6-official-game-v150-unity-6000612f1--metadata-v108-full-audit-0--12-fixed)
 
 ---
 
@@ -679,3 +680,64 @@ PE import-table and initialization-path analysis across `infalsus.exe`, `UnityPl
 3. **System32 Proxy Forwarding `LdrLoadDll` Self-Recursion Guard (`v1.4.1`)**:
    - Unity calls `HidD_GetHidGuid()` during `<RI> Initializing input.`. Passing a bare filename (`L"hid.dll"`) to `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` matches the already-loaded local proxy DLL in Windows/Wine's `LdrLoadDll` module list and causes infinite thunk self-recursion.
    - `src/dll_proxy.cpp` therefore always resolves the absolute `System32` path via `GetSystemDirectoryW` and enforces double self-module (`g_self_module`) and self-address (`GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)`) guards before populating `g_proxy_procs`.
+
+---
+
+## 6. Official Game `v1.5.0` (Unity `6000.6.12f1` / Metadata `v108`) Full Audit: `0 / 12` Fixed
+
+On 2026-12-17, **In Falsus `v1.5.0`** (Steam BuildID `27464125`) shipped with a Unity `6000.6.12f1` engine upgrade and a rewritten `LayerCanvas` UI. A complete read-only binary audit + live playthrough verification confirmed that **`0 / 12`** of the documented defects were fixed upstream.
+
+### 6.1 Official `v1.5.0` Binary Fingerprints
+
+| Field | Value |
+| --- | --- |
+| Title / Version | **In Falsus** `v1.5.0` (`1.5.0 - [26-12-17-Thu-05-31 af118d1456]`) |
+| Steam App ID / Depot / BuildID | App `3971950` / Depot `3971951` / BuildID **`27464125`** |
+| Depot Manifest ID | `9128128280295772949` |
+| Engine / Scripting Backend | Unity **`6000.6.12f1`** (`ab2f669eaf9f`, IL2CPP x86-64 / PE32+) |
+| `GameAssembly.dll` Size / SHA-256 | `47,448,576` bytes / `36db4bed0b69d17ca230683d76899a363a70e7675abf4b1c5a61e555d2d38dfc` |
+| `UnityPlayer.dll` SHA-256 | `8f0c4fdc8b0937cbd82afd16db90eb4407cc848a673f27fe28f3f344221e257d` (still statically imports all 14 `HID.DLL` functions) |
+| `global-metadata.dat` Size / Version / SHA-256 | `12,745,820` bytes / **`version = 108`** / `20931f552edd55fee5d1a03112f887747430f7544952c027f5fb33bc92840f10` |
+| `ifapp_fmod_native.dll` & `fmodstudio.dll` | **Unchanged** (byte-identical to Sep 2026 release) |
+
+PE section layout (`ImageBase = 0x180000000`): `.text` (`VA=0x1000`, `Raw=0x400`), `il2cpp` (`VA=0x338000`, `Raw=0x337400`), `.rdata` (`VA=0x22b3000`, `Raw=0x22b2400`) — uniform `file_off = rva - 0xC00`.
+
+### 6.2 `0 / 12` Verification Matrix on Official `v1.5.0`
+
+| # | Defect | `v1.5.0` Status | Verified `v1.5.0` RVAs / Bytes |
+| :---: | :--- | :---: | :--- |
+| **1** | Inverted `!visible` check + empty-queue replay | **Unfixed** | Mode 0 `0x404ff1`; Mode 2 inverted check `0x4050a7` (`40 84 f6 74 05 83 ff 01 74 16`) → `set_visible` `0x4050b5`, `set_lockState` `0x4050c1`; `isReplayed=1` `0x404f33` |
+| **2** | Per-packet `Physics.SyncTransforms` + `ScreenPointToRay` + `RaycastNonAlloc` | **Unfixed** | Sole `SyncTransforms` caller `0x405511`; sole `RaycastNonAlloc` caller `0x405643`; `ScreenPointToRay` `0x405555` + 4 sites in `ProcessEventOnInputReceiver` |
+| **3** | Per-packet `Display` / `Screen` / 2× `Application.platform` (+ dead macOS scroll flip) | **Unfixed** | `OnInputSystemEvent` (`0x4024c0`) still queries `systemWidth/Height` (2×), `Screen.width/height` (1×), `get_platform` (2×); dead macOS scroll flip still at `0x402de5..0x402e56` (stores un-negated `xmm7` at `0x402e56: f3 0f 11 7b 1c`) |
+| **4** | Uncoalesced 512-slot `RingBuffer<InputEvent>` in menus | **Unfixed** | Capacity `0x405c3a` (`ba 00 02 00 00` = 512); 48-byte stride loop `0x40528a` (`48 8d 0c 40 48 03 c9`) |
+| **5** | Per-packet gameplay cursor `Transform` / `Material` writes | **Unfixed** | `SetGhostCursorPos` (`0x598a80`) still `set_localPosition → get_position → set_localPosition`; `UpdateSkyCursorMat` (`0x5959d0`) still 4× `SetTextureOffset`, 4× `SetFloat`, 2× `set_color` |
+| **6** | `GameScene::OnDestroy()` leaks `+0x1e8` 1000 Hz audio clock thread | **Unfixed** | `GameScene::OnDestroy` (`0x67b640`) still disposes only `[+0x170..+0x1c0]`, omitting `+0x1e8`; `StopAndDispose` (`0x369d30`) sole caller `0x67da2f` (**reaped live in gameplay log**) |
+| **7** | Video players & `JudgementLineMeshEffect` `Release()` RTs without `Object.Destroy()` | **Unfixed** | `C2DVideoPlayer::OnDestroy` (`0x5b4950`), `GenericMeshVideoPlayer::OnDestroy` (`0x5b5b91`), `JudgementLineMeshEffect::OnDisable` (`0x39a982/0x39a9b7/0x39a9ef`): `0` `Object.Destroy` calls (**3 leaked RTs destroyed live**) |
+| **8** | 2K VP8 CPU videos + `0` `skipOnDrop` callers + FMOD default `256×3` | **Unfixed (+2 new VP8)** | `VideoPlayer::set_skipOnDrop` still `0` callers; all 11 original 145–170 MB VP8 bundles remain plus 2 new >50 MB VP8 bundles (13 total); FMOD `256×3` at `0x36e9cb`/`0x36e9d6` → `0x36eab0` |
+| **9** | All 12 Boss `SpecialScene_*::Update()` thrash `Disable → EnableKeyword` | **Unfixed** | `DisableKeyword` (`0x1e8b810`) = **79**, `EnableKeyword` (`0x1e8bba0`) = **78**; exact same per-Boss counts `[4,3,11,8,11,6,6,3,6,10,7,4]` / `[4,3,11,8,11,6,5,3,6,10,7,4]` |
+| **10** | Zero shader warmups + 15 custom RenderGraph passes / 30 game RG textures | **Unfixed** | `WarmupAllShaders` = 0, `ShaderVariantCollection::WarmUp` = 0, `Hub::AddRenderGraph` = 15, game `CreateRenderGraphTexture` = 30 |
+| **11** | Unclamped `FMOD.System.getDriverInfo` >192 kHz sample rate | **Unfixed** | `0x36e6a2` `getDriverInfo` → `0x36e6be` `movd xmm6,[rcx+0xc8]` → `0x36e73a` `mov edx,[rdx+0xc8]` → `0x36e740` `setSoftwareFormat`; no `192000` clamp |
+| **12** | FMOD device events swallowed + sole `setDriver` + Settings UI `PlayerPrefs` desync | **Unfixed (duplicated in new UI)** | Sole `setDriver` caller `0x36e633`; callback mask `0x2063` @ `0x36eece`; `_DtA` (`0x36bd88`/`0x36be7a`) only sets `_devicesDirty=1`; **both** legacy `_UE::_WDA` (`0x5c9634..0x5c9647`) and newly written `LayerCanvasSettingsAudioPanel::_oJA` (`0x5f2e98..0x5f2eab`) short-circuit on `PlayerPrefs.GetString` |
+
+### 6.3 Objective Notes, Unity `6000.6` ABI Change & Metadata `v108`
+
+- **Two genuine upstream improvements**: `GameScene` now switches `GarbageCollector.GCMode = Manual` during gameplay (reducing managed GC spikes, though unrelated to native thread/RT leaks), and the new `Lowiro.LayerCanvas` UI properly calls `Object.Destroy()` on its own internal `RenderTexture`s (while leaving legacy video players & `JudgementLineMeshEffect` unfixed).
+- **Leftover debug shortcut**: `TitleSceneV2` ships with an unguarded `Ctrl + G` shortcut that invokes 4 consecutive `GC.Collect()` calls + `WaitForPendingFinalizers()`.
+- **Unity `6000.6.12f1` 8-byte `Scene` handle (fixed in Patch `v1.5.1`)**: Disassembly of `GameObject::get_scene` (`0x1edf2d0`) and `Scene::get_name` (`0x1f2c030`: `mov rcx, qword ptr [rcx]; jmp GetNameInternal`) shows Unity `6000.6` widened `UnityEngine.SceneManagement.Scene` from 4 bytes to 8 bytes. Patch `v1.5.1` dynamically handles both 4-byte (`Unity <= 6000.3`) and 8-byte (`Unity >= 6000.6`) `Scene` structs and excludes `StartUpSceneV2`/`TitleSceneV2` from `skipOnDrop` forcing.
+- **IL2CPP Metadata `v108` vs. BepInEx 6**: Older `BepInExPack_IL2CPP 6.0.755` / Cpp2IL builds cannot yet parse metadata `v108`. Because standalone `hid.dll` uses `GameAssembly.dll`'s public runtime `il2cpp_*` C API directly (zero static metadata parser dependency), all 44 hooks activate cleanly on official game `v1.5.0`.
+
+### 6.4 Verbatim `verify_bugs.py` Output on Official `v1.5.0`
+
+```text
+========================================================================
+In Falsus (v1.5.0) — Read-Only Static Disassembly Bug Verification
+========================================================================
+File size : 47,448,576 bytes
+SHA-256   : 36db4bed0b69d17ca230683d76899a363a70e7675abf4b1c5a61e555d2d38dfc
+Match     : YES (v1.5.0 / BuildID 27464125 (Unity 6000.6.12f1, metadata v108))
+ImageBase : 0x180000000
+------------------------------------------------------------------------
+[PASS] Bug #1 .. Bug #12 (STILL UNFIXED in v1.5.0)
+Summary: 12/12 checks verified against binary.
+========================================================================
+```

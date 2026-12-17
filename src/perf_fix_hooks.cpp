@@ -197,11 +197,18 @@ struct Il2CppRay {
 };
 static_assert(sizeof(Il2CppRay) == 24, "UnityEngine.Ray must be 24 bytes");
 
-// Unity 6000.3 x64: Scene wraps a single 32-bit SceneHandle. Validate its size at runtime.
-struct Il2CppScene {
+// Unity 6000.3 x64: Scene wraps a 32-bit SceneHandle (4 bytes).
+// Unity 6000.6 x64 (game v1.5.0+): Scene wraps a 64-bit SceneHandle (8 bytes).
+// On Windows x64 ABI both 4- and 8-byte POD structs are returned in EAX/RAX and
+// passed by pointer to instance methods such as Scene.get_name.
+struct Il2CppScene32 {
     int32_t handle;
 };
-static_assert(sizeof(Il2CppScene) == 4, "UnityEngine.SceneManagement.Scene must be 4 bytes");
+struct Il2CppScene64 {
+    uint64_t handle;
+};
+static_assert(sizeof(Il2CppScene32) == 4, "Il2CppScene32 must be 4 bytes");
+static_assert(sizeof(Il2CppScene64) == 8, "Il2CppScene64 must be 8 bytes");
 
 // Exact IL2CPP x64 calling signatures
 using FnInputManagerUpdate = void (*)(void* self, void* method);
@@ -235,8 +242,9 @@ using FnRtSetDim = void (*)(void* self, int32_t value, void* method);
 using FnRtRelease = void (*)(void* self, void* method);
 using FnVpSetTargetTexture = void (*)(void* self, void* rt, void* method);
 using FnComponentGetGameObject = void* (*)(void* self, const MethodInfo* method);
-using FnGameObjectGetScene = Il2CppScene (*)(void* self, const MethodInfo* method);
-using FnSceneGetName = Il2CppString* (*)(Il2CppScene* self, const MethodInfo* method);
+using FnGameObjectGetScene32 = Il2CppScene32 (*)(void* self, const MethodInfo* method);
+using FnGameObjectGetScene64 = Il2CppScene64 (*)(void* self, const MethodInfo* method);
+using FnSceneGetName = Il2CppString* (*)(const void* self, const MethodInfo* method);
 using FnVpGetSkipOnDrop = uint8_t (*)(void* self, void* method);
 using FnVpSetSkipOnDrop = void (*)(void* self, uint8_t value, void* method);
 using FnSetBlur3 = void (*)(void* self, int32_t layerIndex, float blurAmount, uint8_t isHigherResolution, void* method);
@@ -308,7 +316,8 @@ FnRtGetDim g_fn_rt_get_height = nullptr;
 FnRtSetDim g_fn_rt_set_height = nullptr;
 FnRtRelease g_fn_rt_release = nullptr;
 FnComponentGetGameObject g_fn_component_get_game_object = nullptr;
-FnGameObjectGetScene g_fn_game_object_get_scene = nullptr;
+void* g_fn_game_object_get_scene = nullptr;
+int32_t g_scene_struct_size = 0;
 FnSceneGetName g_fn_scene_get_name = nullptr;
 using FnVpGetClip = void* (*)(void* self, const MethodInfo* method);
 using FnObjectGetName = Il2CppString* (*)(void* self, const MethodInfo* method);
@@ -1304,6 +1313,7 @@ void* Hook_Component_get_transform(void* self, void* method) {
 void EnsureVideoSkipOnDrop(void* videoPlayer) {
     if (!g_cfg.enabled || !g_cfg.optimize_video_player || !g_fn_vp_set_skip_on_drop ||
         !g_fn_component_get_game_object || !g_fn_game_object_get_scene || !g_fn_scene_get_name ||
+        (g_scene_struct_size != 4 && g_scene_struct_size != 8) ||
         !g_fn_vp_get_clip || !g_fn_object_get_name || g_unity_obj_cached_ptr_offset < 0 || !IsUnityObjectAlive(videoPlayer)) {
         return;
     }
@@ -1311,8 +1321,14 @@ void EnsureVideoSkipOnDrop(void* videoPlayer) {
     // Use the player's owning scene, not the active scene (the game loads scenes additively).
     void* gameObject = g_fn_component_get_game_object(videoPlayer, nullptr);
     if (!IsUnityObjectAlive(gameObject)) return;
-    Il2CppScene scene = g_fn_game_object_get_scene(gameObject, nullptr);
-    const auto* sceneNameString = g_fn_scene_get_name(&scene, nullptr);
+    const Il2CppString* sceneNameString = nullptr;
+    if (g_scene_struct_size == 4) {
+        Il2CppScene32 scene = reinterpret_cast<FnGameObjectGetScene32>(g_fn_game_object_get_scene)(gameObject, nullptr);
+        sceneNameString = g_fn_scene_get_name(&scene, nullptr);
+    } else {
+        Il2CppScene64 scene = reinterpret_cast<FnGameObjectGetScene64>(g_fn_game_object_get_scene)(gameObject, nullptr);
+        sceneNameString = g_fn_scene_get_name(&scene, nullptr);
+    }
     void* clip = g_fn_vp_get_clip(videoPlayer, nullptr);
     const auto* clipNameString = IsUnityObjectAlive(clip) ? g_fn_object_get_name(clip, nullptr) : nullptr;
     const auto sceneName = g_il2cpp.ReadString(sceneNameString);
@@ -2500,7 +2516,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         g_cfg.init_timeout_sec, g_cfg.bepinex_init_timeout_sec, bepinexDetected);
 
     PerfFixLog("========================================================");
-    PerfFixLog("In Falsus Performance Patch v1.5.0 starting (%s)", GetPerfFixLoaderLabel());
+    PerfFixLog("In Falsus Performance Patch v1.5.1 starting (%s)", GetPerfFixLoaderLabel());
     PerfFixLog("Config: enabled=%d, L1_physics=%d, L2_cursor=%d, L3_display=%d (refresh=%dms), "
                "L4_menu_coalesce=%d, L5_visual_batch=%d, L6_audio_leak=%d, "
                "L7_video=%d (cap_screen=%d, max_h=%d, reduce_blur=%d), L8_rt_leak=%d, "
@@ -2834,15 +2850,21 @@ DWORD WINAPI InitThreadProc(LPVOID) {
             const MethodInfo* getScene = g_il2cpp.FindMethodInfo(
                 coreImg, kAnchors.nsUnity, kAnchors.clsGameObject, kAnchors.mtdGetScene, 0);
             Il2CppClass* sceneClass = g_il2cpp.FindClass(coreImg, kAnchors.nsSceneManagement, kAnchors.clsScene);
+            const int32_t sceneSize = sceneClass ? g_il2cpp.GetArrayElementSize(sceneClass) : 0;
             if (getScene && sceneClass && g_il2cpp.GetMethodReturnClass(getScene) == sceneClass &&
-                g_il2cpp.GetArrayElementSize(sceneClass) == static_cast<int32_t>(sizeof(Il2CppScene)) &&
+                (sceneSize == static_cast<int32_t>(sizeof(Il2CppScene32)) ||
+                 sceneSize == static_cast<int32_t>(sizeof(Il2CppScene64))) &&
                 g_il2cpp.CanReadStrings()) {
                 g_fn_component_get_game_object = reinterpret_cast<FnComponentGetGameObject>(
                     g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsComponent, kAnchors.mtdGetGameObject, 0));
-                g_fn_game_object_get_scene = reinterpret_cast<FnGameObjectGetScene>(
-                    g_il2cpp.GetValidatedMethodPointer(getScene, "GameObject.get_scene"));
+                g_fn_game_object_get_scene =
+                    g_il2cpp.GetValidatedMethodPointer(getScene, "GameObject.get_scene");
                 g_fn_scene_get_name = reinterpret_cast<FnSceneGetName>(
                     g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsSceneManagement, kAnchors.clsScene, kAnchors.mtdGetName, 0));
+                if (g_fn_component_get_game_object && g_fn_game_object_get_scene && g_fn_scene_get_name) {
+                    g_scene_struct_size = sceneSize;
+                    PerfFixLog("[OK] Layer 7: reflected Scene handle layout (size=%d bytes)", sceneSize);
+                }
             }
         }
 
@@ -2915,7 +2937,8 @@ DWORD WINAPI InitThreadProc(LPVOID) {
 
         DiscoverDynamicLayouts(g_il2cpp, coreImg, gameImg, gameInputImg, miGetCursorLockMode);
         if (g_cfg.optimize_video_player && (!g_fn_component_get_game_object || !g_fn_game_object_get_scene ||
-            !g_fn_scene_get_name || !g_fn_vp_get_clip || !g_fn_object_get_name || g_unity_obj_cached_ptr_offset < 0)) {
+            !g_fn_scene_get_name || (g_scene_struct_size != 4 && g_scene_struct_size != 8) ||
+            !g_fn_vp_get_clip || !g_fn_object_get_name || g_unity_obj_cached_ptr_offset < 0)) {
             PerfFixLog("[WARN] Layer 7: cannot resolve VideoPlayer scene/clip identity; leaving skipOnDrop unchanged.");
         }
     }

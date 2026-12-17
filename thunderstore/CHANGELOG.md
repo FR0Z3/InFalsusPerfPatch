@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1
+- **Official Game `v1.5.0` (Unity `6000.6.12f1` / BuildID `27464125`) Full Compatibility**:
+  - **Layer 7A (`UnityEngine.SceneManagement.Scene` 8-byte Handle)**: Unity `6000.6` widened `Scene` from 4 bytes (`int32_t`) to 8 bytes (`uint64_t`), causing v1.5.0's strict 4-byte reflection check to skip `VideoPlayer.skipOnDrop` resolution. Layer 7A now dynamically supports both 4-byte (`Unity <= 6000.3`) and 8-byte (`Unity >= 6000.6`) `Scene` handles at runtime with zero ABI assumptions.
+  - **Layer 7A (`StartUpSceneV2` / `TitleSceneV2`)**: Updated `CanForceVideoSkipOnDrop()` to match versioned startup/title scene prefixes (`StartUpScene*`, `TitleScene*`) as well as `Intro-Splash-Final-V4` and `Main-Title-Bg-V3-Loop`, preserving vanilla `skipOnDrop` on startup and title screens while keeping Boss CGs & gameplay videos optimized.
+- **Official Game `v1.5.0` Static Verification (`0 / 12` Fixed Upstream)**:
+  - Upgraded `scripts/verify_bugs.py` to auto-detect both official `v1.0.7b` (BuildID `26151514`) and `v1.5.0` (BuildID `27464125`) via SHA-256 (`12/12 PASS` on both), confirming `0 / 12` defects were fixed in game `v1.5.0` (including the newly rewritten `LayerCanvasSettingsAudioPanel` duplicating Defect #12).
+  - Documented the `v1.5.0` audit results and the IL2CPP metadata `v108` compatibility note for BepInEx 6 users (standalone `hid.dll` works out of the box on game `v1.5.0`).
+
 ## 1.5.0
 - **Layer 12A — FMOD WASAPI Audio Device State Sync & Reconnect Recovery (Default ON, Lossless)**:
   - Fixes official Defect #12 where the game's FMOD wrapper registers `DEVICELISTCHANGED | DEVICELOST | DEVICEREINITIALIZE` (`0x2003`) callbacks via `ifapp_fmod_native.dll` but drops them in `_J._IF::_MGA` (only setting `_devicesDirty = true`), while `UiSettingAudioPanel` reads & deduplicates clicks solely against `PlayerPrefs("audio_device")` instead of FMOD's real active output driver.

@@ -2,9 +2,9 @@
 
 **语言 / Language**: 简体中文 | [English](TECHNICAL_ANALYSIS.en.md) | [通俗科普版（人话吐槽版）](PLAIN_EXPLAINER.md) | [返回 README](../README.md)
 
-> 本文档提供对《In Falsus》（`v1.0.7b` / Steam BuildID `26151514`）**十二项二进制性能与稳定性缺陷**（及 BongoCat / CrossOver 联动放大机制）的完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具复现步骤与实机运行遥测。
+> 本文档提供对《In Falsus》（`v1.0.7b` / BuildID `26151514` 及 **`v1.5.0` / BuildID `27464125` 全量复核**）**十二项二进制性能与稳定性缺陷**（及 BongoCat / CrossOver 联动放大机制）的完整静态反汇编实证、等价 C#/C++ 语义还原、全二进制交叉引用（Xref）统计、零工具复现步骤与实机运行遥测。
 >
-> 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)（`12/12` 项一键核验），供任何人直接对照自己的正版 Steam 文件独立复核。
+> 为遵守合规边界，本文档不分发任何游戏二进制文件或完整反编译代码，仅摘录用于定位缺陷的最小诊断性 x86-64 汇编片段，并提供完全只读、零依赖的本地校验脚本 [`scripts/verify_bugs.py`](../scripts/verify_bugs.py)（支持自动识别 `v1.0.7b` 与 `v1.5.0`，双版本均 `12/12` 项一键核验），供任何人直接对照自己的正版 Steam 文件独立复核。
 
 ### 文档目录与十二大缺陷总览
 
@@ -28,6 +28,7 @@
 - [三、零信任独立验证方法](#三零信任独立验证方法无需安装本补丁)
 - [四、判定零改动边界说明](#四判定零改动边界说明)
 - [五、代理入口选型（`hid.dll`）与 BepInEx 6 共存实证](#五代理入口选型hiddll与-bepinex-6-il2cpp-共存实证)
+- [六、官方游戏 `v1.5.0`（Unity `6000.6.12f1` / Metadata `v108`）全量复核实证：`0 / 12` 修复](#六官方游戏-v150unity-6000612f1--metadata-v108全量复核实证0--12-修复)
 
 ---
 
@@ -872,3 +873,79 @@ Summary: 12/12 checks verified against binary.
 3. **系统代理转发的 `LdrLoadDll` 自递归防坑（`v1.4.1` 加固记录）**：
    - Unity 在 `<RI> Initializing input.` 阶段首次调用 `HidD_GetHidGuid()`。若代理 DLL 通过裸文件名 `LoadLibraryExW(L"hid.dll", ..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 加载原版 DLL，Windows 与 Wine 的 `LdrLoadDll` 均会先匹配已加载模块列表并返回本地代理自身句柄，导致所有跳板自跳死循环。
    - 因此 `src/dll_proxy.cpp` 始终通过 `GetSystemDirectoryW` 拼接 `System32` 绝对路径加载真实 DLL，并施加双重自保护（`g_self_module` 句柄校验 + `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)` 函数地址校验），彻底杜绝转发自递归。
+
+---
+
+## 六、官方游戏 `v1.5.0`（Unity `6000.6.12f1` / Metadata `v108`）全量复核实证：`0 / 12` 修复
+
+2026 年 12 月 17 日官方发布大版本 **`v1.5.0`**（Steam BuildID `27464125`）。我们对未修改的官方 `v1.5.0` 二进制文件执行了逐项静态反汇编、交叉引用统计与实机遥测复核，**结论：上述全部 12 项缺陷修复进度为 `0 / 12`（几乎零修复）**。
+
+### 6.1 官方 `v1.5.0` 目标文件与二进制指纹
+
+| 项目 | 值 |
+| --- | --- |
+| 游戏版本 / 内部构建串 | **In Falsus** `v1.5.0`（`1.5.0 - [26-12-17-Thu-05-31 af118d1456]`） |
+| Steam App ID / Depot / BuildID | App `3971950` / Depot `3971951` / BuildID **`27464125`** |
+| Depot Manifest ID | `9128128280295772949` |
+| 引擎与后端 | Unity **`6000.6.12f1`** (`ab2f669eaf9f`, IL2CPP x86-64 / PE32+) |
+| `GameAssembly.dll` 大小 / SHA-256 | `47,448,576` bytes / `36db4bed0b69d17ca230683d76899a363a70e7675abf4b1c5a61e555d2d38dfc` |
+| `UnityPlayer.dll` SHA-256 | `8f0c4fdc8b0937cbd82afd16db90eb4407cc848a673f27fe28f3f344221e257d`（仍静态导入全部 14 个 `HID.DLL` 函数） |
+| `global-metadata.dat` 大小 / 版本 / SHA-256 | `12,745,820` bytes / **`version = 108`** / `20931f552edd55fee5d1a03112f887747430f7544952c027f5fb33bc92840f10` |
+| `ifapp_fmod_native.dll` & `fmodstudio.dll` | **完全未改动**（与 2026-09 旧版逐字节一致） |
+
+PE 节区映射（`ImageBase = 0x180000000`）：`.text`（`VA=0x1000`, `Raw=0x400`）、`il2cpp`（`VA=0x338000`, `Raw=0x337400`）、`.rdata`（`VA=0x22b3000`, `Raw=0x22b2400`），三者统一满足 `file_off = rva - 0xC00`。
+
+### 6.2 十二项缺陷逐条复核矩阵（`v1.0.7b` → `v1.5.0`）
+
+| # | 缺陷 | `v1.5.0` 修复状态 | `v1.5.0` `GameAssembly.dll` 关键实证 RVA / 字节 |
+| :---: | :--- | :---: | :--- |
+| **1** | `InputManager.Update()` 反转 `!visible` + 空队列回放 | **未修** | Mode 0 `0x404ff1`；Mode 2 反转检查 `0x4050a7` (`40 84 f6 74 05 83 ff 01 74 16`) → `set_visible` `0x4050b5` + `set_lockState` `0x4050c1`；空队列 `isReplayed=1` `0x404f33` (`c6 42 28 01`) |
+| **2** | 逐包 `Physics.SyncTransforms` + `ScreenPointToRay` + `RaycastNonAlloc` | **未修** | `SyncTransforms` 全库唯一调用点 `0x405511`；`RaycastNonAlloc` 唯一调用点 `0x405643`；`ScreenPointToRay` `0x405555` + `ProcessEventOnInputReceiver` 4 处 |
+| **3** | 逐包 `Display` / `Screen` / 2× `Application.platform`（含死代码） | **未修** | `OnInputSystemEvent` (`0x4024c0`) 仍含 2× `systemWidth/Height`、1× `Screen.width/height`、2× `get_platform`；死 macOS 滚轮反转仍在 `0x402de5..0x402e56`（取反写入 `xmm6`，落盘仍存原值 `xmm7`：`f3 0f 11 7b 1c`） |
+| **4** | 菜单态 512 格 `RingBuffer<InputEvent>` 未合包 | **未修** | `.ctor` 容量 `0x405c3a` (`ba 00 02 00 00` = 512)；48 字节步长循环 `0x40528a` (`48 8d 0c 40 48 03 c9`) |
+| **5** | 打歌态逐包刷写光标 `Transform` / `Material` | **未修** | `SetGhostCursorPos` (`0x598a80`) 仍为 `set_localPosition → get_position → set_localPosition`；`UpdateSkyCursorMat` (`0x5959d0`) 仍含 4× `SetTextureOffset` + 4× `SetFloat` + 2× `set_color` |
+| **6** | `GameScene::OnDestroy()` 泄漏 `+0x1e8` 1000 Hz 音频时钟线程 | **未修** | `GameScene::OnDestroy` (`0x67b640`) 仍只释放 `[+0x170, +0x180, +0x178, +0x1a0, +0x190, +0x1b0, +0x1c0]`，不碰 `+0x1e8`；`StopAndDispose` (`0x369d30`) 全库仍仅 1 个调用点 `0x67da2f`（**实机日志已复现回收**） |
+| **7** | 视频播放器与判定线 `RenderTexture` 仅 `Release()` 未 `Destroy()` | **未修** | `C2DVideoPlayer::OnDestroy` (`0x5b4950`)、`GenericMeshVideoPlayer::OnDestroy` (`0x5b5b91`)、`JudgementLineMeshEffect::OnDisable` (`0x39a982/0x39a9b7/0x39a9ef`) 全部 0 次 `Object::Destroy`（**实机日志已复现销毁 3 个泄漏 RT**） |
+| **8** | 魔王曲 2K VP8 软解视频 + 0 处 `skipOnDrop` + FMOD 默认 `256×3` | **未修（并新增 2 个）** | `VideoPlayer::set_skipOnDrop` 全库仍为 **0 调用**；原 11 个 145–170 MB VP8 `.webm` 全部保留且新增 2 个 50+ MB VP8 视频（总计 13 个）；FMOD 默认 `256×3` 位于 `0x36e9cb`/`0x36e9d6` → `0x36eab0` |
+| **9** | 全部 12 首魔王曲 `SpecialScene_*::Update()` 每帧 `Disable → EnableKeyword` | **未修** | `DisableKeyword(LocalKeyword)` (`0x1e8b810`) 仍为 **79** 处、`EnableKeyword` (`0x1e8bba0`) 仍为 **78** 处，12 首魔王曲逐曲次数 `[4,3,11,8,11,6,6,3,6,10,7,4]` / `[4,3,11,8,11,6,5,3,6,10,7,4]` 与旧版完全一致 |
+| **10** | 0 次 Shader 预热 + 15 处自定义 RenderGraph / 30 处后处理纹理 | **未修** | `WarmupAllShaders` = 0、`ShaderVariantCollection::WarmUp` = 0、`Hub::AddRenderGraph` = 15、`CreateRenderGraphTexture` 游戏侧 = 30 |
+| **11** | `FMOD.System.getDriverInfo` >192 kHz 采样率未限幅 | **未修** | `0x36e6a2` `getDriverInfo` → `0x36e6be` `movd xmm6,[rcx+0xc8]` → `0x36e73a` `mov edx,[rdx+0xc8]` → `0x36e740` `setSoftwareFormat`，期间无 `192000` 限幅常数 |
+| **12** | FMOD 设备事件被吞 + 单 `setDriver` + 设置 UI 盲信 `PlayerPrefs` | **未修（且复制到新 UI）** | `setDriver` 全库唯一调用点 `0x36e633`；`setCallbackRaw` 掩码 `0x2063` @ `0x36eece`；`_DtA` (`0x36bd88`/`0x36be7a`) 仍只置 `_devicesDirty=1`；旧下拉框 `_UE::_WDA` (`0x5c9634..0x5c9647`) **与新写的 `LayerCanvasSettingsAudioPanel::_oJA` (`0x5f2e98..0x5f2eab`) 均存在完全相同的 `PlayerPrefs` 短路 Bug** |
+
+### 6.3 客观记录：`v1.5.0` 的真实改动、新遗留问题与引擎 ABI 变化
+
+1. **两点正向改进**：
+   - 打歌场景引入了 `GarbageCollector.GCMode = Manual`（减少游玩中途的托管 GC 停顿，但无法解决原生线程与 `RenderTexture` 泄漏）；
+   - 新重写的 `Lowiro.LayerCanvas` UI 框架对其自身分配的 `RenderTexture` 正确调用了 `Object.Destroy()`（但未顺带修复旧视频播放器与 `JudgementLineMeshEffect`）。
+2. **新发现的调试遗留**：`TitleSceneV2` 中残留了 `Ctrl + G` 快捷键，触发后会连续强制调用 **4 次 `GC.Collect()`** + `GC.WaitForPendingFinalizers()`。
+3. **Unity `6000.6.12f1` 的两处底层变化及本补丁 `v1.5.1` 适配**：
+   - **`UnityEngine.SceneManagement.Scene` 句柄从 4 字节扩宽为 8 字节**：反汇编 `GameObject::get_scene` (`0x1edf2d0`) 与 `Scene::get_name` (`0x1f2c030`: `mov rcx, qword ptr [rcx]; jmp GetNameInternal`) 证实 Unity `6000.6` 将 `Scene` 结构体扩宽至 8 字节（x64 ABI 仍经由 `RAX` 返回并按指针传入成员函数）。本补丁 **`v1.5.1`** 在 Layer 7A 中动态同时支持 `4` 字节（`Unity <= 6000.3`）与 `8` 字节（`Unity >= 6000.6`）句柄，并将启动/标题场景过滤扩展至 `StartUpSceneV2` / `TitleSceneV2`。
+   - **`global-metadata.dat` 跳升至 `v108` 对 BepInEx 6 的影响**：旧版 `BepInExPack_IL2CPP 6.0.755` 内置的 Cpp2IL 尚未支持 Unity `6000.6` 的 Metadata `v108`；而本补丁**独立版 `hid.dll`** 直接通过 `GameAssembly.dll` 导出的公开 `il2cpp_*` C 运行时 API 进行反射，不依赖静态解析 `global-metadata.dat`，因此在官方 `v1.5.0` 发布当日即实现 **44/44 Hook 零报错激活**。
+
+### 6.4 `scripts/verify_bugs.py` 在官方 `v1.5.0` 上的完整输出
+
+```text
+========================================================================
+In Falsus (v1.5.0) — Read-Only Static Disassembly Bug Verification
+========================================================================
+File size : 47,448,576 bytes
+SHA-256   : 36db4bed0b69d17ca230683d76899a363a70e7675abf4b1c5a61e555d2d38dfc
+Match     : YES (v1.5.0 / BuildID 27464125 (Unity 6000.6.12f1, metadata v108))
+ImageBase : 0x180000000
+------------------------------------------------------------------------
+[PASS] Bug #1: Inverted !visible check in CursorMode.Locked + empty-queue replay (STILL UNFIXED in v1.5.0)
+[PASS] Bug #2: Per-packet Physics.SyncTransforms & RaycastNonAlloc (STILL UNFIXED in v1.5.0)
+[PASS] Bug #3: Per-packet Display / Screen / Application.platform queries + dead macOS scroll flip (STILL UNFIXED in v1.5.0)
+[PASS] Bug #4: RingBuffer<InputEvent>(512) & 48-byte InputEvent stride, no menu coalescing (STILL UNFIXED in v1.5.0)
+[PASS] Bug #5: Per-packet Transform (write->read->write) & Material writes in Gameplay (STILL UNFIXED in v1.5.0)
+[PASS] Bug #6: GameScene::OnDestroy() omits AudioClockTracker (+0x1e8) 1000 Hz thread stop (STILL UNFIXED in v1.5.0)
+[PASS] Bug #7: C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect Release() RTs without Object.Destroy() (STILL UNFIXED in v1.5.0)
+[PASS] Bug #8: Uncapped VideoPlayer RT (0 skipOnDrop callers) & FMOD default 256x3 DSP buffer (STILL UNFIXED in v1.5.0)
+[PASS] Bug #9: All 12 Boss SpecialScene_*.Update() thrash Material.DisableKeyword -> EnableKeyword every frame (STILL UNFIXED in v1.5.0)
+[PASS] Bug #10: Zero Shader warmup callers + 15 custom RenderGraph passes / 30 Game/Rendering RG textures (STILL UNFIXED in v1.5.0)
+[PASS] Bug #11: FMOD.System.getDriverInfo rate passed unclamped (>192 kHz) to audio clock & setSoftwareFormat (STILL UNFIXED in v1.5.0)
+[PASS] Bug #12: FMOD device events (0x2003) swallowed in _DtA, single setDriver caller, BOTH legacy & new LayerCanvas Settings UI short-circuit on PlayerPrefs (STILL UNFIXED in v1.5.0)
+------------------------------------------------------------------------
+Summary: 12/12 checks verified against binary.
+========================================================================
+```

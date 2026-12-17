@@ -7,6 +7,10 @@
 
 ---
 
+> **官方 `v1.5.0` 大版本复核结果（2026-12-17，BuildID `27464125` / Unity `6000.6.12f1`）**：  
+> 对官方 `v1.5.0` 的 `GameAssembly.dll` 逐项反汇编核验后确认，下文 **12 项底层缺陷修复进度为 `0 / 12`**（新重写的 `LayerCanvas` 音频设置面板甚至原样复制了缺陷 #12 的短路 Bug；官方仅新增了打歌期禁用自动 GC 与新 UI 自身 RT 的销毁，旧泄漏与卡顿链路全部健在）。  
+> 本补丁 **`v1.5.1`** 已适配 Unity `6000.6.12f1`（8 字节 `Scene` 句柄与 `StartUpSceneV2`/`TitleSceneV2`），**独立版 `hid.dll` 实测全层生效**。
+
 ## 解决的问题
 
 所有**无损修复默认开启**，涉及画质或底层参数的**可选项默认关闭**（按需开启）：
@@ -20,7 +24,7 @@
 | **ASIO 高采样率（>192 kHz）音频初始化失败 / 卡死** | `FMOD.System.getDriverInfo` 回报的采样率（如 384 kHz）未经 192 kHz 限幅直接传入音频时钟与 `setSoftwareFormat`，触发 `ERR_INVALID_PARAM` | **Layer 9（192 kHz 兼容默认开）**：成功查询且采样率 >192 kHz 时为游戏限幅至 `192000 Hz`（保证混音与时钟同步，不直接改硬件采样率）；另提供可选 DSP 缓冲调节 |
 | **切耳机/扬声器后设置与实际播放不一致（或需先切扬声器再切耳机）** | FMOD 原生回调虽收到 `0x2003` 设备变更事件，但托管层 `_MGA` 吃掉事件只置脏标志；全库仅 1 处 `setDriver`；设置 UI 与点击判断只信 `PlayerPrefs` 不查 FMOD 实际输出 | **Layer 12A（默认开，无损）**：同步 FMOD 实际输出到设置 UI（彻底消除“显示耳机实际响扬声器，点耳机没反应”）并支持耳机断连重连恢复；**Layer 12B（默认关，可选）**：WASAPI 模式下实时自动跟随 Windows 默认播放设备（ASIO 绝不干扰） |
 
-> 想自行验证全部 12 项官方缺陷？可在本地对未修改的 `GameAssembly.dll` 运行零依赖只读校验脚本：
+> 想自行验证全部 12 项官方缺陷（已同时支持官方 **`v1.0.7b`** 与 **`v1.5.0`** 自动识别）？可在本地对未修改的 `GameAssembly.dll` 运行零依赖只读校验脚本：
 > ```bash
 > python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
 > ```
@@ -44,6 +48,8 @@
 > **多 Mod 共存**：本补丁使用冲突率极低的 `hid.dll` 代理，与 BepInEx 6（`winhttp.dll`）及 `version.dll` 类 Mod 天然零冲突。若从早期 `winhttp.dll` 版升级，请先删掉旧版补丁的 `winhttp.dll`（**切勿误删 BepInEx 的 `winhttp.dll`**）。
 
 ### 方式 B：Thunderstore / BepInEx 6 (IL2CPP) 插件版
+
+> **游戏 `v1.5.0` 兼容性提醒**：官方 `v1.5.0` 将引擎升至 Unity `6000.6.12f1`、`global-metadata.dat` 跳升至 **`v108`**。在 `BepInExPack_IL2CPP` / Cpp2IL 尚未更新支持 Metadata `v108` 前，旧版 BepInEx 6 可能无法正常启动游戏；若遇启动失败，请直接改用上方 **方式 A 独立版 `hid.dll`**（不依赖 Cpp2IL，已在官方 `v1.5.0` 实机验证通过）。
 
 适用于使用 **Gale** / **r2modman** 管理 Mod 的玩家（要求 `BepInExPack_IL2CPP >= 6.0.755`）：
 
@@ -109,7 +115,8 @@
 启动游戏并游玩一小段后，检查游戏目录下的 `infalsus_perf_fix.log`（BepInEx 版见 `BepInEx/LogOutput.log`），看到类似输出即表示全部生效：
 
 ```text
-In Falsus Performance Patch v1.5.0 starting (hid.dll proxy)
+In Falsus Performance Patch v1.5.1 starting (hid.dll proxy)
+[OK] Layer 7: reflected Scene handle layout (size=8 bytes)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (...) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6

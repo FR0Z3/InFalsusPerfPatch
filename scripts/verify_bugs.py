@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-In Falsus (v1.0.7b / Steam BuildID 26151514) Read-Only Static Bug Verifier
-=========================================================================
+In Falsus (v1.0.7b & v1.5.0) Read-Only Static Bug Verifier
+==========================================================
 
 Independently verifies all 12 performance & stability defects directly against a local copy
 of `GameAssembly.dll` using only Python 3's standard library.
+
+Supported official Steam builds:
+  - v1.0.7b (BuildID 26151514, Unity 6000.3.9f1, IL2CPP metadata v31)
+  - v1.5.0  (BuildID 27464125, Unity 6000.6.12f1, IL2CPP metadata v108)
 
 - Strictly read-only: never modifies game files, never executes game code.
 - Zero external dependencies: works on Windows, macOS, and Linux.
@@ -24,11 +28,13 @@ import struct
 import sys
 from typing import Dict, List, Optional, Tuple
 
-EXPECTED_SHA256 = "0314adaedf482bb9c3d8d300b69e1fa47235aaf618033c03bd631ade567ab98f"
+EXPECTED_SHA256_V107B = "0314adaedf482bb9c3d8d300b69e1fa47235aaf618033c03bd631ade567ab98f"
+EXPECTED_SHA256_V150 = "36db4bed0b69d17ca230683d76899a363a70e7675abf4b1c5a61e555d2d38dfc"
+EXPECTED_SHA256 = EXPECTED_SHA256_V107B  # backward-compatible alias
 EXPECTED_IMAGE_BASE = 0x180000000
 
 # Verified v1.0.7b (Unity 6000.3.9f1 / IL2CPP) method RVAs
-RVA = {
+RVA_V107B = {
     "InputManager::OnInputSystemEvent": 0x4D65C0,
     "InputManager::ProcessEventOnInputReceiver": 0x4D72E0,
     "InputManager::Update": 0x4D88F0,
@@ -84,6 +90,62 @@ RVA = {
     "Hub::AddRenderGraph": 0x468E50,
     "UniversalRenderer::CreateRenderGraphTexture(desc)": 0x20708B0,
 }
+
+# Verified v1.5.0 (Unity 6000.6.12f1 / IL2CPP metadata v108) method RVAs
+RVA_V150 = {
+    "InputManager::OnInputSystemEvent": 0x4024C0,
+    "InputManager::ProcessEventOnInputReceiver": 0x403330,
+    "InputManager::Update": 0x404C80,
+    "InputManager::.ctor": 0x405BB0,
+    "AudioClockTracker::StopAndDispose": 0x369D30,
+    "AudioClockTracker::.ctor": 0x36A150,
+    "GameScene::OnDestroy": 0x67B640,
+    "UpdateSkyCursorMat": 0x5959D0,
+    "SetGhostCursorPos": 0x598A80,
+    "Physics::SyncTransforms": 0x1F95590,
+    "Physics::RaycastNonAlloc": 0x1F94830,
+    "Camera::ScreenPointToRay": 0x1E66190,
+    "Cursor::get_visible": 0x1EBB360,
+    "Cursor::set_visible": 0x1EBB3D0,
+    "Cursor::get_lockState": 0x1EBB330,
+    "Cursor::set_lockState": 0x1EBB390,
+    "Display::get_systemWidth": 0x1E7F940,
+    "Display::get_systemHeight": 0x1E7F8C0,
+    "Screen::get_width": 0x1EAD1D0,
+    "Screen::get_height": 0x1EAD000,
+    "Application::get_platform": 0x1E60250,
+    "Transform::get_position": 0x1F0E0A0,
+    "Transform::set_localPosition": 0x1F0E860,
+    "Material::SetFloat(int,float)": 0x1E92CE0,
+    "Material::SetTextureOffset(int,Vec2)": 0x1E94560,
+    "Material::set_color": 0x1E95C50,
+    "ManualResetEventSlim::Set": 0x165F970,
+    "Thread::Join()": 0x1666D80,
+    "ManualResetEventSlim::Wait(TimeSpan)": 0x165FE90,
+    "ManualResetEventSlim::Reset": 0x165F870,
+    "TimeSpan::FromMilliseconds": 0x16141A0,
+    "RenderTexture::.ctor(desc)": 0x1EC3E50,
+    "RenderTexture::Release": 0x1EC3420,
+    "Object::Destroy(obj)": 0x1EE4D10,
+    "VideoPlayer::set_targetTexture": 0x226AC10,
+    "VideoPlayer::set_skipOnDrop": 0x226A620,
+    "FMOD.System::setDSPBufferSize": 0x361850,
+    "FMOD.System::getDriverInfo": 0x361220,
+    "FMOD.System::setSoftwareFormat": 0x361B70,
+    "FMOD.System::setDriver": 0x3618F0,
+    "FMOD.System::setCallbackRaw": 0x3617B0,
+    "PlayerPrefs::GetString": 0x1EE93A0,
+    "String::op_Inequality": 0x148F590,
+    "Material::DisableKeyword(LocalKeyword)": 0x1E8B810,
+    "Material::EnableKeyword(LocalKeyword)": 0x1E8BBA0,
+    "Shader::WarmupAllShaders": 0x1EB3750,
+    "ShaderVariantCollection::WarmUp": 0x1F05B20,
+    "Hub::AddRenderGraph": 0x38DB50,
+    "UniversalRenderer::CreateRenderGraphTexture(desc)": 0x1D974E0,
+}
+
+# Backward-compatible alias
+RVA = RVA_V107B
 
 
 class PE64Image:
@@ -182,12 +244,14 @@ class PE64Image:
         return hits
 
 
-def verify_all(pe: PE64Image) -> Dict:
-    sha_match = pe.sha256 == EXPECTED_SHA256
+def _base_report(pe: PE64Image, profile: str, build_label: str, expected_sha: str) -> Dict:
+    sha_match = pe.sha256 == expected_sha
     report = {
+        "profile": profile,
+        "build_label": build_label,
         "file_size": pe.size,
         "sha256": pe.sha256,
-        "expected_sha256": EXPECTED_SHA256,
+        "expected_sha256": expected_sha,
         "sha256_match": sha_match,
         "image_base": hex(pe.image_base),
         "sections": [
@@ -203,36 +267,45 @@ def verify_all(pe: PE64Image) -> Dict:
         ],
         "checks": [],
     }
-
     if not sha_match:
         report["warning"] = (
-            "SHA-256 differs from verified v1.0.7b (BuildID 26151514). "
+            f"SHA-256 differs from verified {build_label}. "
             "Fixed-RVA checks below may fail if the game was updated."
         )
+    return report
 
-    # Single whole-binary E8 xref pass for all targets of interest
+
+def verify_v107b(pe: PE64Image) -> Dict:
+    rva = RVA_V107B
+    report = _base_report(
+        pe,
+        profile="v1.0.7b",
+        build_label="v1.0.7b / BuildID 26151514 (Unity 6000.3.9f1)",
+        expected_sha=EXPECTED_SHA256_V107B,
+    )
+
     xrefs = pe.scan_e8_callers(
         [
-            RVA["Physics::SyncTransforms"],
-            RVA["Physics::RaycastNonAlloc"],
-            RVA["AudioClockTracker::StopAndDispose"],
-            RVA["AudioClockTracker::.ctor"],
-            RVA["Material::SetTextureOffset(int,Vec2)"],
-            RVA["Material::SetTextureOffsetImpl"],
-            RVA["Material::set_color"],
-            RVA["VideoPlayer::set_skipOnDrop"],
-            RVA["RenderTexture::Release"],
-            RVA["Material::DisableKeyword(LocalKeyword)"],
-            RVA["Material::EnableKeyword(LocalKeyword)"],
-            RVA["Shader::WarmupAllShaders"],
-            RVA["ShaderVariantCollection::WarmUp"],
-            RVA["ShaderVariantCollection::WarmUp_Injected"],
-            RVA["Hub::AddRenderGraph"],
-            RVA["UniversalRenderer::CreateRenderGraphTexture(desc)"],
-            RVA["FMOD.System::getDriverInfo"],
-            RVA["FMOD.System::setSoftwareFormat"],
-            RVA["FMOD.System::setDriver"],
-            RVA["FMOD.System::setCallbackRaw"],
+            rva["Physics::SyncTransforms"],
+            rva["Physics::RaycastNonAlloc"],
+            rva["AudioClockTracker::StopAndDispose"],
+            rva["AudioClockTracker::.ctor"],
+            rva["Material::SetTextureOffset(int,Vec2)"],
+            rva["Material::SetTextureOffsetImpl"],
+            rva["Material::set_color"],
+            rva["VideoPlayer::set_skipOnDrop"],
+            rva["RenderTexture::Release"],
+            rva["Material::DisableKeyword(LocalKeyword)"],
+            rva["Material::EnableKeyword(LocalKeyword)"],
+            rva["Shader::WarmupAllShaders"],
+            rva["ShaderVariantCollection::WarmUp"],
+            rva["ShaderVariantCollection::WarmUp_Injected"],
+            rva["Hub::AddRenderGraph"],
+            rva["UniversalRenderer::CreateRenderGraphTexture(desc)"],
+            rva["FMOD.System::getDriverInfo"],
+            rva["FMOD.System::setSoftwareFormat"],
+            rva["FMOD.System::setDriver"],
+            rva["FMOD.System::setCallbackRaw"],
         ]
     )
 
@@ -246,8 +319,8 @@ def verify_all(pe: PE64Image) -> Dict:
     bug1_ok = (
         mode0_bytes == bytes.fromhex("84db740485c0746e")
         and mode2_bytes == bytes.fromhex("84db740583fa01748b")
-        and vis_call == RVA["Cursor::set_visible"]
-        and lock_call == RVA["Cursor::set_lockState"]
+        and vis_call == rva["Cursor::set_visible"]
+        and lock_call == rva["Cursor::set_lockState"]
         and replay_flag_bytes == bytes.fromhex("c6402801")
     )
     report["checks"].append(
@@ -266,16 +339,16 @@ def verify_all(pe: PE64Image) -> Dict:
     )
 
     # --- Bug #2: Per-packet Physics.SyncTransforms + ScreenPointToRay + RaycastNonAlloc ---
-    sync_callers = xrefs[RVA["Physics::SyncTransforms"]]
-    ray_callers = xrefs[RVA["Physics::RaycastNonAlloc"]]
+    sync_callers = xrefs[rva["Physics::SyncTransforms"]]
+    ray_callers = xrefs[rva["Physics::RaycastNonAlloc"]]
     ray_construct_update = pe.resolve_rel32_branch(0x4D8CDF, 0xE8)
     proc_ray_hits = pe.scan_calls_in_range(
-        0x4D72E0, 0x4D7980, {RVA["Camera::ScreenPointToRay"]: "Camera::ScreenPointToRay"}
+        0x4D72E0, 0x4D7980, {rva["Camera::ScreenPointToRay"]: "Camera::ScreenPointToRay"}
     )
     bug2_ok = (
         sync_callers == [0x4D8CAB]
         and ray_callers == [0x4D8D9D]
-        and ray_construct_update == RVA["Camera::ScreenPointToRay"]
+        and ray_construct_update == rva["Camera::ScreenPointToRay"]
         and len(proc_ray_hits) == 4
     )
     report["checks"].append(
@@ -294,20 +367,17 @@ def verify_all(pe: PE64Image) -> Dict:
 
     # --- Bug #3: Per-packet Display / Screen / Application.platform queries ---
     on_ev_targets = {
-        RVA["Display::get_main"]: "Display::get_main",
-        RVA["Display::get_systemWidth"]: "Display::get_systemWidth",
-        RVA["Display::get_systemHeight"]: "Display::get_systemHeight",
-        RVA["Screen::get_width"]: "Screen::get_width",
-        RVA["Screen::get_height"]: "Screen::get_height",
-        RVA["Application::get_platform"]: "Application::get_platform",
+        rva["Display::get_main"]: "Display::get_main",
+        rva["Display::get_systemWidth"]: "Display::get_systemWidth",
+        rva["Display::get_systemHeight"]: "Display::get_systemHeight",
+        rva["Screen::get_width"]: "Screen::get_width",
+        rva["Screen::get_height"]: "Screen::get_height",
+        rva["Application::get_platform"]: "Application::get_platform",
     }
     on_ev_hits = pe.scan_calls_in_range(0x4D65C0, 0x4D72D5, on_ev_targets)
     counts: Dict[str, int] = {}
     for _, name, _ in on_ev_hits:
         counts[name] = counts.get(name, 0) + 1
-    # Also verify the dead macOS scroll-inversion block at 0x4d6e4e..0x4d6ecc:
-    # checks OSXEditor (0) & OSXPlayer (1), negates scroll.y into xmm9, compares xmm9 != 0,
-    # then enqueues ORIGINAL un-negated xmm6 (scroll.y) at 0x4d6ecc!
     osx_ed_check = pe.read_bytes(0x4D6E53, 4)    # test eax,eax (85 c0); je +0x25 (74 25)
     osx_pl_check = pe.read_bytes(0x4D6E77, 5)    # cmp eax,1 (83 f8 01); jne +0x0c (75 0c)
     neg_xmm9_bytes = pe.read_bytes(0x4D6E7C, 12) # movaps xmm9,xmm6; xorps xmm9,[0x182608470]
@@ -369,20 +439,20 @@ def verify_all(pe: PE64Image) -> Dict:
         0x676B50,
         0x676CE0,
         {
-            RVA["Transform::set_localPosition"]: "Transform::set_localPosition",
-            RVA["Transform::get_position"]: "Transform::get_position",
+            rva["Transform::set_localPosition"]: "Transform::set_localPosition",
+            rva["Transform::get_position"]: "Transform::get_position",
         },
     )
     sky_hits = pe.scan_calls_in_range(
         0x6740D0,
         0x674EE0,
         {
-            RVA["Material::SetTextureOffset(int,Vec2)"]: "Material::SetTextureOffset(int,Vec2)",
-            RVA["Material::SetFloat(int,float)"]: "Material::SetFloat(int,float)",
-            RVA["Material::set_color"]: "Material::set_color",
+            rva["Material::SetTextureOffset(int,Vec2)"]: "Material::SetTextureOffset(int,Vec2)",
+            rva["Material::SetFloat(int,float)"]: "Material::SetFloat(int,float)",
+            rva["Material::set_color"]: "Material::set_color",
         },
     )
-    tex_impl_callers = xrefs[RVA["Material::SetTextureOffsetImpl"]]
+    tex_impl_callers = xrefs[rva["Material::SetTextureOffsetImpl"]]
     sky_counts: Dict[str, int] = {}
     for _, n, _ in sky_hits:
         sky_counts[n] = sky_counts.get(n, 0) + 1
@@ -407,7 +477,6 @@ def verify_all(pe: PE64Image) -> Dict:
     )
 
     # --- Bug #6: GameScene::OnDestroy() leaks 1000 Hz AudioClockTracker thread ---
-    # Scan mov rcx, QWORD PTR [rbx + disp32] (48 8b 8b <disp32>) inside GameScene::OnDestroy
     ondestroy_blob = pe.read_bytes(0x704540, 0x7047F2 - 0x704540)
     disposed_offsets: List[int] = []
     pos = 0
@@ -419,17 +488,17 @@ def verify_all(pe: PE64Image) -> Dict:
         disposed_offsets.append(disp)
         pos = idx + 3
 
-    stop_callers = xrefs[RVA["AudioClockTracker::StopAndDispose"]]
-    ctor_callers = xrefs[RVA["AudioClockTracker::.ctor"]]
-    stop_clear_running = pe.read_bytes(0x43D599, 4)  # mov BYTE PTR [rcx+0x28], 0 (c6 41 28 00)
+    stop_callers = xrefs[rva["AudioClockTracker::StopAndDispose"]]
+    ctor_callers = xrefs[rva["AudioClockTracker::.ctor"]]
+    stop_clear_running = pe.read_bytes(0x43D599, 4)
     stop_mre_set = pe.resolve_rel32_branch(0x43D5AD, 0xE8)
     stop_thread_join = pe.resolve_rel32_branch(0x43D5BD, 0xE8)
-    ctor_set_running = pe.read_bytes(0x43D693, 4)  # mov BYTE PTR [rdi+0x28], 1 (c6 47 28 01)
+    ctor_set_running = pe.read_bytes(0x43D693, 4)
     wait_ms_const = struct.unpack_from("<d", pe.read_bytes(0x2609110, 8), 0)[0]
     worker_from_ms = pe.resolve_rel32_branch(0x43E003, 0xE8)
     worker_mre_wait = pe.resolve_rel32_branch(0x43E01A, 0xE8)
     worker_mre_reset = pe.resolve_rel32_branch(0x43E02A, 0xE8)
-    worker_loop_cmp = pe.read_bytes(0x43E02F, 4)  # cmp BYTE PTR [rbp+0x28], 0 (80 7d 28 00)
+    worker_loop_cmp = pe.read_bytes(0x43E02F, 4)
 
     bug6_ok = (
         disposed_offsets == [0x170, 0x180, 0x178, 0x1A0, 0x190, 0x1B0, 0x1C0]
@@ -437,13 +506,13 @@ def verify_all(pe: PE64Image) -> Dict:
         and stop_callers == [0x70960F]
         and ctor_callers == [0x70962C, 0x709949]
         and stop_clear_running == bytes.fromhex("c6412800")
-        and stop_mre_set == RVA["ManualResetEventSlim::Set"]
-        and stop_thread_join == RVA["Thread::Join()"]
+        and stop_mre_set == rva["ManualResetEventSlim::Set"]
+        and stop_thread_join == rva["Thread::Join()"]
         and ctor_set_running == bytes.fromhex("c6472801")
         and wait_ms_const == 1.0
-        and worker_from_ms == RVA["TimeSpan::FromMilliseconds"]
-        and worker_mre_wait == RVA["ManualResetEventSlim::Wait(TimeSpan)"]
-        and worker_mre_reset == RVA["ManualResetEventSlim::Reset"]
+        and worker_from_ms == rva["TimeSpan::FromMilliseconds"]
+        and worker_mre_wait == rva["ManualResetEventSlim::Wait(TimeSpan)"]
+        and worker_mre_reset == rva["ManualResetEventSlim::Reset"]
         and worker_loop_cmp == bytes.fromhex("807d2800")
     )
     report["checks"].append(
@@ -471,18 +540,18 @@ def verify_all(pe: PE64Image) -> Dict:
         pe.resolve_rel32_branch(0x47596F, 0xE8),
     ]
     c2d_destroy_hits = pe.scan_calls_in_range(
-        0x6AC3D2, 0x6AC414, {RVA["Object::Destroy(obj)"]: "Object::Destroy"}
+        0x6AC3D2, 0x6AC414, {rva["Object::Destroy(obj)"]: "Object::Destroy"}
     )
     mesh_destroy_hits = pe.scan_calls_in_range(
-        0x6AD6F2, 0x6AD739, {RVA["Object::Destroy(obj)"]: "Object::Destroy"}
+        0x6AD6F2, 0x6AD739, {rva["Object::Destroy(obj)"]: "Object::Destroy"}
     )
     jl_destroy_hits = pe.scan_calls_in_range(
-        0x4758E0, 0x475980, {RVA["Object::Destroy(obj)"]: "Object::Destroy"}
+        0x4758E0, 0x475980, {rva["Object::Destroy(obj)"]: "Object::Destroy"}
     )
     bug7_ok = (
-        c2d_rt_release == RVA["RenderTexture::Release"]
-        and mesh_rt_release == RVA["RenderTexture::Release"]
-        and all(x == RVA["RenderTexture::Release"] for x in jl_rt_releases)
+        c2d_rt_release == rva["RenderTexture::Release"]
+        and mesh_rt_release == rva["RenderTexture::Release"]
+        and all(x == rva["RenderTexture::Release"] for x in jl_rt_releases)
         and len(c2d_destroy_hits) == 0
         and len(mesh_destroy_hits) == 0
         and len(jl_destroy_hits) == 0
@@ -502,19 +571,19 @@ def verify_all(pe: PE64Image) -> Dict:
     )
 
     # --- Bug #8 (v1.3.0): Uncapped VideoPlayer RT (0 skipOnDrop callers) & FMOD default 256x3 DSP buffer ---
-    skip_drop_callers = xrefs[RVA["VideoPlayer::set_skipOnDrop"]]
+    skip_drop_callers = xrefs[rva["VideoPlayer::set_skipOnDrop"]]
     c2d_rt_ctor = pe.resolve_rel32_branch(0x6AD22A, 0xE8)
     c2d_set_target = pe.resolve_rel32_branch(0x6AD25F, 0xE8)
-    fmod_buf_len_bytes = pe.read_bytes(0x443236, 8)  # mov DWORD PTR [rsp+0x50], 0x100 (c7 44 24 50 00 01 00 00)
-    fmod_num_buf_bytes = pe.read_bytes(0x44323E, 11)  # mov DWORD PTR [rsp+0x88], 0x3  (c7 84 24 88 00 00 00 03 00 00 00)
+    fmod_buf_len_bytes = pe.read_bytes(0x443236, 8)
+    fmod_num_buf_bytes = pe.read_bytes(0x44323E, 11)
     fmod_set_dsp_call = pe.resolve_rel32_branch(0x443398, 0xE8)
     bug8_ok = (
         len(skip_drop_callers) == 0
-        and c2d_rt_ctor == RVA["RenderTexture::.ctor(desc)"]
-        and c2d_set_target == RVA["VideoPlayer::set_targetTexture"]
+        and c2d_rt_ctor == rva["RenderTexture::.ctor(desc)"]
+        and c2d_set_target == rva["VideoPlayer::set_targetTexture"]
         and fmod_buf_len_bytes == bytes.fromhex("c744245000010000")
         and fmod_num_buf_bytes == bytes.fromhex("c784248800000003000000")
-        and fmod_set_dsp_call == RVA["FMOD.System::setDSPBufferSize"]
+        and fmod_set_dsp_call == rva["FMOD.System::setDSPBufferSize"]
     )
     report["checks"].append(
         {
@@ -547,13 +616,10 @@ def verify_all(pe: PE64Image) -> Dict:
         (0x6677BF, 0x668384),
         (0x67AE0C, 0x67B6E6),
     ]
-    dis_kw_callers = xrefs[RVA["Material::DisableKeyword(LocalKeyword)"]]
-    en_kw_callers = xrefs[RVA["Material::EnableKeyword(LocalKeyword)"]]
-    ss_dis_counts = []
-    ss_en_counts = []
-    for lo, hi in special_scene_updates:
-        ss_dis_counts.append(sum(1 for x in dis_kw_callers if lo <= x < hi))
-        ss_en_counts.append(sum(1 for x in en_kw_callers if lo <= x < hi))
+    dis_kw_callers = xrefs[rva["Material::DisableKeyword(LocalKeyword)"]]
+    en_kw_callers = xrefs[rva["Material::EnableKeyword(LocalKeyword)"]]
+    ss_dis_counts = [sum(1 for x in dis_kw_callers if lo <= x < hi) for lo, hi in special_scene_updates]
+    ss_en_counts = [sum(1 for x in en_kw_callers if lo <= x < hi) for lo, hi in special_scene_updates]
     bug9_ok = (
         len(dis_kw_callers) == 79
         and len(en_kw_callers) == 78
@@ -578,14 +644,14 @@ def verify_all(pe: PE64Image) -> Dict:
     )
 
     # --- Bug #10 (v1.4.0): Zero Shader warmup callers + 15 Hub::AddRenderGraph & 30 Game/Rendering CreateRenderGraphTexture sites ---
-    warmup_all_callers = xrefs[RVA["Shader::WarmupAllShaders"]]
+    warmup_all_callers = xrefs[rva["Shader::WarmupAllShaders"]]
     svc_warmup_callers = (
-        xrefs[RVA["ShaderVariantCollection::WarmUp"]]
-        + xrefs[RVA["ShaderVariantCollection::WarmUp_Injected"]]
+        xrefs[rva["ShaderVariantCollection::WarmUp"]]
+        + xrefs[rva["ShaderVariantCollection::WarmUp_Injected"]]
     )
-    add_rg_callers = xrefs[RVA["Hub::AddRenderGraph"]]
+    add_rg_callers = xrefs[rva["Hub::AddRenderGraph"]]
     create_rg_game_callers = [
-        x for x in xrefs[RVA["UniversalRenderer::CreateRenderGraphTexture(desc)"]] if 0x460000 <= x < 0x750000
+        x for x in xrefs[rva["UniversalRenderer::CreateRenderGraphTexture(desc)"]] if 0x460000 <= x < 0x750000
     ]
     bug10_ok = (
         len(warmup_all_callers) == 0
@@ -607,20 +673,18 @@ def verify_all(pe: PE64Image) -> Dict:
         }
     )
 
-    # --- Bug #11 (v1.4.2): FMOD.System.getDriverInfo sample rate passed unclamped to audio clock & setSoftwareFormat (>192 kHz fails with ERR_INVALID_PARAM) ---
-    fmod_driver_info_callers = xrefs[RVA["FMOD.System::getDriverInfo"]]
-    fmod_sw_fmt_callers = xrefs[RVA["FMOD.System::setSoftwareFormat"]]
+    # --- Bug #11 (v1.4.2): FMOD.System.getDriverInfo sample rate passed unclamped (>192 kHz) ---
+    fmod_driver_info_callers = xrefs[rva["FMOD.System::getDriverInfo"]]
+    fmod_sw_fmt_callers = xrefs[rva["FMOD.System::setSoftwareFormat"]]
     fmod_init_get_driver = pe.resolve_rel32_branch(0x442EEC, 0xE8)
     fmod_init_set_sw_fmt = pe.resolve_rel32_branch(0x442F8B, 0xE8)
-    # 0x442F08: mov ebx, DWORD PTR [rcx+0xc8] (8b 99 c8 00 00 00) -> feeds audio clock ratios (+0xD0 / +0xD8)
-    # 0x442F85: mov edx, DWORD PTR [rdx+0xc8] (8b 92 c8 00 00 00) -> feeds setSoftwareFormat(sampleRate, 0, 2)
     fmod_clock_load_bytes = pe.read_bytes(0x442F08, 6)
     fmod_sw_load_bytes = pe.read_bytes(0x442F85, 6)
     fmod_init_slice = pe.read_bytes(0x442EEC, 0x442F90 - 0x442EEC)
     has_192k_clamp_const = struct.pack("<I", 192000) in fmod_init_slice
     bug11_ok = (
-        fmod_init_get_driver == RVA["FMOD.System::getDriverInfo"]
-        and fmod_init_set_sw_fmt == RVA["FMOD.System::setSoftwareFormat"]
+        fmod_init_get_driver == rva["FMOD.System::getDriverInfo"]
+        and fmod_init_set_sw_fmt == rva["FMOD.System::setSoftwareFormat"]
         and fmod_sw_fmt_callers == [0x442F8B]
         and fmod_clock_load_bytes == bytes.fromhex("8b99c8000000")
         and fmod_sw_load_bytes == bytes.fromhex("8b92c8000000")
@@ -641,28 +705,25 @@ def verify_all(pe: PE64Image) -> Dict:
         }
     )
 
-    # --- Bug #12 (v1.5.0): FMOD device change events (0x2003) swallowed in _MGA + single setDriver caller + Settings UI PlayerPrefs desync ---
-    fmod_set_driver_callers = xrefs[RVA["FMOD.System::setDriver"]]
-    fmod_set_cb_callers = xrefs[RVA["FMOD.System::setCallbackRaw"]]
-    # _J._IF::_lGA @ 0x443848: mov r8d, 0x2063 (41 b8 63 20 00 00) followed by call setCallbackRaw @ 0x443851
+    # --- Bug #12 (v1.5.0): FMOD device events swallowed + single setDriver caller + Settings UI PlayerPrefs desync ---
+    fmod_set_driver_callers = xrefs[rva["FMOD.System::setDriver"]]
+    fmod_set_cb_callers = xrefs[rva["FMOD.System::setCallbackRaw"]]
     cb_mask_bytes = pe.read_bytes(0x443848, 6)
     cb_reg_target = pe.resolve_rel32_branch(0x443851, 0xE8)
-    # _J._IF::_MGA @ 0x43FD97: test byte ptr [rdi + 8*rcx], 1 (f6 04 cf 01); @ 0x43FE75: mov byte ptr [rcx + 0x40], 1 (c6 41 40 01)
     mga_test_kind1 = pe.read_bytes(0x43FD97, 4)
     mga_set_dirty = pe.read_bytes(0x43FE75, 4)
-    # _yA::_iK (audio device dropdown click handler): compares picked GUID vs PlayerPrefs.GetString instead of actual FMOD driver
     ik_get_string = pe.resolve_rel32_branch(0x6C3DA0, 0xE8)
     ik_str_neq = pe.resolve_rel32_branch(0x6C3DAE, 0xE8)
-    ik_skip_branch = pe.read_bytes(0x6C3DB3, 4)  # test al, al; je +0x74 (84 c0 74 74) -> skips _FK()
+    ik_skip_branch = pe.read_bytes(0x6C3DB3, 4)
     bug12_ok = (
         fmod_set_driver_callers == [0x442E6A]
         and cb_mask_bytes == bytes.fromhex("41b863200000")
-        and cb_reg_target == RVA["FMOD.System::setCallbackRaw"]
+        and cb_reg_target == rva["FMOD.System::setCallbackRaw"]
         and 0x443851 in fmod_set_cb_callers
         and mga_test_kind1 == bytes.fromhex("f604cf01")
         and mga_set_dirty == bytes.fromhex("c6414001")
-        and ik_get_string == RVA["PlayerPrefs::GetString"]
-        and ik_str_neq == RVA["String::op_Inequality"]
+        and ik_get_string == rva["PlayerPrefs::GetString"]
+        and ik_str_neq == rva["String::op_Inequality"]
         and ik_skip_branch == bytes.fromhex("84c07474")
     )
     report["checks"].append(
@@ -685,13 +746,497 @@ def verify_all(pe: PE64Image) -> Dict:
     return report
 
 
+def verify_v150(pe: PE64Image) -> Dict:
+    rva = RVA_V150
+    report = _base_report(
+        pe,
+        profile="v1.5.0",
+        build_label="v1.5.0 / BuildID 27464125 (Unity 6000.6.12f1, metadata v108)",
+        expected_sha=EXPECTED_SHA256_V150,
+    )
+
+    xrefs = pe.scan_e8_callers(
+        [
+            rva["Physics::SyncTransforms"],
+            rva["Physics::RaycastNonAlloc"],
+            rva["AudioClockTracker::StopAndDispose"],
+            rva["AudioClockTracker::.ctor"],
+            rva["Material::SetTextureOffset(int,Vec2)"],
+            rva["Material::set_color"],
+            rva["VideoPlayer::set_skipOnDrop"],
+            rva["RenderTexture::Release"],
+            rva["Material::DisableKeyword(LocalKeyword)"],
+            rva["Material::EnableKeyword(LocalKeyword)"],
+            rva["Shader::WarmupAllShaders"],
+            rva["ShaderVariantCollection::WarmUp"],
+            rva["Hub::AddRenderGraph"],
+            rva["UniversalRenderer::CreateRenderGraphTexture(desc)"],
+            rva["FMOD.System::getDriverInfo"],
+            rva["FMOD.System::setSoftwareFormat"],
+            rva["FMOD.System::setDriver"],
+            rva["FMOD.System::setCallbackRaw"],
+        ]
+    )
+
+    # --- Bug #1: Inverted !visible boolean in InputManager::Update (0x404c80) ---
+    mode0_bytes = pe.read_bytes(0x404FF1, 9)   # test sil,sil (40 84 f6); je +0x20 (74 20); test edi,edi (85 ff); jne +0x1c (75 1c)
+    mode2_bytes = pe.read_bytes(0x4050A7, 10)  # test sil,sil (40 84 f6); je +5 (74 05); cmp edi,1 (83 ff 01); je +0x16 (74 16)
+    vis_call = pe.resolve_rel32_branch(0x4050B5, 0xE8)
+    lock_call = pe.resolve_rel32_branch(0x4050C1, 0xE8)
+    replay_flag_bytes = pe.read_bytes(0x404F33, 4)  # mov BYTE PTR [rdx+0x28], 1 (c6 42 28 01)
+    bug1_ok = (
+        mode0_bytes == bytes.fromhex("4084f6742085ff751c")
+        and mode2_bytes == bytes.fromhex("4084f6740583ff017416")
+        and vis_call == rva["Cursor::set_visible"]
+        and lock_call == rva["Cursor::set_lockState"]
+        and replay_flag_bytes == bytes.fromhex("c6422801")
+    )
+    report["checks"].append(
+        {
+            "id": "bug1_inverted_cursor_visible",
+            "title": "Bug #1: Inverted !visible check in CursorMode.Locked + empty-queue replay (STILL UNFIXED in v1.5.0)",
+            "passed": bug1_ok,
+            "evidence": {
+                "mode0_check_0x404ff1": mode0_bytes.hex(),
+                "mode2_check_0x4050a7": mode2_bytes.hex(),
+                "mode2_set_visible_call_0x4050b5": hex(vis_call) if vis_call else None,
+                "mode2_set_lockState_call_0x4050c1": hex(lock_call) if lock_call else None,
+                "empty_queue_set_isReplayed_0x404f33": replay_flag_bytes.hex(),
+            },
+        }
+    )
+
+    # --- Bug #2: Per-packet Physics.SyncTransforms + ScreenPointToRay + RaycastNonAlloc ---
+    sync_callers = xrefs[rva["Physics::SyncTransforms"]]
+    ray_callers = xrefs[rva["Physics::RaycastNonAlloc"]]
+    ray_construct_update = pe.resolve_rel32_branch(0x405555, 0xE8)
+    proc_ray_hits = pe.scan_calls_in_range(
+        0x403330, 0x403C00, {rva["Camera::ScreenPointToRay"]: "Camera::ScreenPointToRay"}
+    )
+    bug2_ok = (
+        sync_callers == [0x405511]
+        and ray_callers == [0x405643]
+        and ray_construct_update == rva["Camera::ScreenPointToRay"]
+        and len(proc_ray_hits) == 4
+    )
+    report["checks"].append(
+        {
+            "id": "bug2_per_packet_physics_raycast",
+            "title": "Bug #2: Per-packet Physics.SyncTransforms & RaycastNonAlloc (STILL UNFIXED in v1.5.0)",
+            "passed": bug2_ok,
+            "evidence": {
+                "Physics::SyncTransforms_global_callers": [hex(x) for x in sync_callers],
+                "Physics::RaycastNonAlloc_global_callers": [hex(x) for x in ray_callers],
+                "Update_ScreenPointToRay_0x405555": hex(ray_construct_update) if ray_construct_update else None,
+                "ProcessEventOnInputReceiver_ScreenPointToRay_sites": [hex(x[0]) for x in proc_ray_hits],
+            },
+        }
+    )
+
+    # --- Bug #3: Per-packet Display / Screen / Application.platform queries (+ dead macOS scroll flip) ---
+    on_ev_targets = {
+        rva["Display::get_systemWidth"]: "Display::get_systemWidth",
+        rva["Display::get_systemHeight"]: "Display::get_systemHeight",
+        rva["Screen::get_width"]: "Screen::get_width",
+        rva["Screen::get_height"]: "Screen::get_height",
+        rva["Application::get_platform"]: "Application::get_platform",
+    }
+    on_ev_hits = pe.scan_calls_in_range(0x4024C0, 0x40332B, on_ev_targets)
+    counts: Dict[str, int] = {}
+    for _, name, _ in on_ev_hits:
+        counts[name] = counts.get(name, 0) + 1
+    osx_ed_check = pe.read_bytes(0x402DE5, 4)    # test eax,eax (85 c0); je +0x0f (74 0f)
+    osx_pl_check = pe.read_bytes(0x402DF3, 5)    # cmp eax,1 (83 f8 01); jne +0x0a (75 0a)
+    neg_xmm6_bytes = pe.read_bytes(0x402DF8, 10) # movaps xmm6,xmm7; xorps xmm6,[0x1822b4460]
+    store_xmm7_bytes = pe.read_bytes(0x402E56, 5) # movss DWORD PTR [rbx+0x1c], xmm7 (NOT xmm6!)
+    sign_mask_u32 = struct.unpack("<I", pe.read_bytes(0x22B4460, 4))[0]
+    zero_f32 = struct.unpack("<f", pe.read_bytes(0x22B53F0, 4))[0]
+    dead_osx_scroll_ok = (
+        osx_ed_check == bytes.fromhex("85c0740f")
+        and osx_pl_check == bytes.fromhex("83f801750a")
+        and neg_xmm6_bytes == bytes.fromhex("0f28f70f57355e16eb01")
+        and store_xmm7_bytes == bytes.fromhex("f30f117b1c")
+        and sign_mask_u32 == 0x80000000
+        and zero_f32 == 0.0
+    )
+    bug3_ok = (
+        counts.get("Display::get_systemWidth", 0) >= 2
+        and counts.get("Display::get_systemHeight", 0) >= 2
+        and counts.get("Screen::get_width", 0) >= 1
+        and counts.get("Screen::get_height", 0) >= 1
+        and counts.get("Application::get_platform", 0) >= 2
+        and dead_osx_scroll_ok
+    )
+    report["checks"].append(
+        {
+            "id": "bug3_on_input_event_metrics_storm",
+            "title": "Bug #3: Per-packet Display / Screen / Application.platform queries + dead macOS scroll flip (STILL UNFIXED in v1.5.0)",
+            "passed": bug3_ok,
+            "evidence": {
+                "call_counts_in_OnInputSystemEvent": counts,
+                "dead_osx_scroll_check_0x402de5_osxEditor0": osx_ed_check.hex(),
+                "dead_osx_scroll_check_0x402df3_osxPlayer1": osx_pl_check.hex(),
+                "dead_osx_scroll_negate_xmm6_0x402df8": neg_xmm6_bytes.hex(),
+                "dead_osx_scroll_stores_unnegated_xmm7_0x402e56": store_xmm7_bytes.hex(),
+                "rdata_sign_mask_0x22b4460": hex(sign_mask_u32),
+            },
+        }
+    )
+
+    # --- Bug #4: RingBuffer capacity 512 & InputEvent 48-byte stride ---
+    rb_cap_bytes = pe.read_bytes(0x405C3A, 5)    # mov edx, 0x200 (ba 00 02 00 00)
+    # 0x40528a: lea rcx,[rax+rax*2] (48 8d 0c 40); add rcx,rcx (48 03 c9) -> rcx*8 = rax*48
+    stride_bytes = pe.read_bytes(0x40528A, 7)
+    bug4_ok = rb_cap_bytes == bytes.fromhex("ba00020000") and stride_bytes == bytes.fromhex("488d0c404803c9")
+    report["checks"].append(
+        {
+            "id": "bug4_ringbuffer_layout",
+            "title": "Bug #4: RingBuffer<InputEvent>(512) & 48-byte InputEvent stride, no menu coalescing (STILL UNFIXED in v1.5.0)",
+            "passed": bug4_ok,
+            "evidence": {
+                "ctor_capacity_0x405c3a": rb_cap_bytes.hex(),
+                "loop_stride48_0x40528a": stride_bytes.hex(),
+            },
+        }
+    )
+
+    # --- Bug #5: Per-packet Gameplay cursor Transform & Material writes ---
+    ghost_hits = pe.scan_calls_in_range(
+        0x598A80,
+        0x598C40,
+        {
+            rva["Transform::set_localPosition"]: "Transform::set_localPosition",
+            rva["Transform::get_position"]: "Transform::get_position",
+        },
+    )
+    sky_hits = pe.scan_calls_in_range(
+        0x5959D0,
+        0x596800,
+        {
+            rva["Material::SetTextureOffset(int,Vec2)"]: "Material::SetTextureOffset(int,Vec2)",
+            rva["Material::SetFloat(int,float)"]: "Material::SetFloat(int,float)",
+            rva["Material::set_color"]: "Material::set_color",
+        },
+    )
+    sky_counts: Dict[str, int] = {}
+    for _, n, _ in sky_hits:
+        sky_counts[n] = sky_counts.get(n, 0) + 1
+    bug5_ok = (
+        [r for r, _, _ in ghost_hits] == [0x598B51, 0x598B71, 0x598BA6]
+        and sky_counts.get("Material::SetTextureOffset(int,Vec2)", 0) == 4
+        and sky_counts.get("Material::SetFloat(int,float)", 0) == 4
+        and sky_counts.get("Material::set_color", 0) == 2
+    )
+    report["checks"].append(
+        {
+            "id": "bug5_gameplay_cursor_visual_storm",
+            "title": "Bug #5: Per-packet Transform (write->read->write) & Material writes in Gameplay (STILL UNFIXED in v1.5.0)",
+            "passed": bug5_ok,
+            "evidence": {
+                "SetGhostCursorPos_calls": [{hex(r): n} for r, n, _ in ghost_hits],
+                "UpdateSkyCursorMat_counts": sky_counts,
+            },
+        }
+    )
+
+    # --- Bug #6: GameScene::OnDestroy() leaks 1000 Hz AudioClockTracker thread ---
+    ondestroy_blob = pe.read_bytes(0x67B640, 0x67B8F8 - 0x67B640)
+    disposed_offsets: List[int] = []
+    pos = 0
+    while True:
+        idx = ondestroy_blob.find(b"\x48\x8b\x8b", pos)
+        if idx == -1 or idx + 7 > len(ondestroy_blob):
+            break
+        disp = struct.unpack_from("<I", ondestroy_blob, idx + 3)[0]
+        disposed_offsets.append(disp)
+        pos = idx + 3
+
+    stop_callers = xrefs[rva["AudioClockTracker::StopAndDispose"]]
+    ctor_callers = xrefs[rva["AudioClockTracker::.ctor"]]
+    stop_clear_running = pe.read_bytes(0x369D39, 4)  # mov BYTE PTR [rcx+0x28], 0
+    stop_mre_set = pe.resolve_rel32_branch(0x369D4D, 0xE8)
+    stop_thread_join = pe.resolve_rel32_branch(0x369D5D, 0xE8)
+    ctor_set_running = pe.read_bytes(0x36A1C7, 4)    # mov BYTE PTR [rdi+0x28], 1
+    wait_ms_const = struct.unpack_from("<d", pe.read_bytes(0x22B5100, 8), 0)[0]
+    worker_from_ms = pe.resolve_rel32_branch(0x36A96B, 0xE8)
+    worker_mre_wait = pe.resolve_rel32_branch(0x36A97E, 0xE8)
+    worker_mre_reset = pe.resolve_rel32_branch(0x36A98E, 0xE8)
+    worker_loop_cmp = pe.read_bytes(0x36A993, 5)     # cmp BYTE PTR [r13+0x28], 0 (41 80 7d 28 00)
+
+    bug6_ok = (
+        disposed_offsets == [0x170, 0x180, 0x178, 0x1A0, 0x190, 0x1B0, 0x1C0]
+        and 0x1E8 not in disposed_offsets
+        and stop_callers == [0x67DA2F]
+        and ctor_callers == [0x67DA4C, 0x680439]
+        and stop_clear_running == bytes.fromhex("c6412800")
+        and stop_mre_set == rva["ManualResetEventSlim::Set"]
+        and stop_thread_join == rva["Thread::Join()"]
+        and ctor_set_running == bytes.fromhex("c6472801")
+        and wait_ms_const == 1.0
+        and worker_from_ms == rva["TimeSpan::FromMilliseconds"]
+        and worker_mre_wait == rva["ManualResetEventSlim::Wait(TimeSpan)"]
+        and worker_mre_reset == rva["ManualResetEventSlim::Reset"]
+        and worker_loop_cmp == bytes.fromhex("41807d2800")
+    )
+    report["checks"].append(
+        {
+            "id": "bug6_audio_clock_thread_leak",
+            "title": "Bug #6: GameScene::OnDestroy() omits AudioClockTracker (+0x1e8) 1000 Hz thread stop (STILL UNFIXED in v1.5.0)",
+            "passed": bug6_ok,
+            "evidence": {
+                "OnDestroy_disposed_field_offsets": [hex(x) for x in disposed_offsets],
+                "OnDestroy_touches_0x1e8": 0x1E8 in disposed_offsets,
+                "StopAndDispose_0x369d30_global_callers": [hex(x) for x in stop_callers],
+                "AudioClockTracker_ctor_global_callers": [hex(x) for x in ctor_callers],
+                "StopAndDispose_clears_running_0x369d39": stop_clear_running.hex(),
+                "WorkerLoop_wait_interval_ms": wait_ms_const,
+            },
+        }
+    )
+
+    # --- Bug #7: RenderTexture::Release() without Object::Destroy() ---
+    c2d_rt_release = pe.resolve_rel32_branch(0x5B4950, 0xE8)
+    mesh_rt_release = pe.resolve_rel32_branch(0x5B5B91, 0xE8)
+    jl_rt_releases = [
+        pe.resolve_rel32_branch(0x39A982, 0xE8),
+        pe.resolve_rel32_branch(0x39A9B7, 0xE8),
+        pe.resolve_rel32_branch(0x39A9EF, 0xE8),
+    ]
+    c2d_destroy_hits = pe.scan_calls_in_range(
+        0x5B4910, 0x5B4960, {rva["Object::Destroy(obj)"]: "Object::Destroy"}
+    )
+    mesh_destroy_hits = pe.scan_calls_in_range(
+        0x5B5B50, 0x5B5BA0, {rva["Object::Destroy(obj)"]: "Object::Destroy"}
+    )
+    jl_destroy_hits = pe.scan_calls_in_range(
+        0x39A960, 0x39AA00, {rva["Object::Destroy(obj)"]: "Object::Destroy"}
+    )
+    bug7_ok = (
+        c2d_rt_release == rva["RenderTexture::Release"]
+        and mesh_rt_release == rva["RenderTexture::Release"]
+        and all(x == rva["RenderTexture::Release"] for x in jl_rt_releases)
+        and len(c2d_destroy_hits) == 0
+        and len(mesh_destroy_hits) == 0
+        and len(jl_destroy_hits) == 0
+    )
+    report["checks"].append(
+        {
+            "id": "bug7_rendertexture_native_leak",
+            "title": "Bug #7: C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect Release() RTs without Object.Destroy() (STILL UNFIXED in v1.5.0)",
+            "passed": bug7_ok,
+            "evidence": {
+                "C2DVideoPlayer_OnDestroy_Release_0x5b4950": hex(c2d_rt_release) if c2d_rt_release else None,
+                "GenericMeshVideoPlayer_OnDestroy_Release_0x5b5b91": hex(mesh_rt_release) if mesh_rt_release else None,
+                "JudgementLineMeshEffect_OnDisable_3x_Release": [hex(x) if x else None for x in jl_rt_releases],
+                "Object_Destroy_calls_in_RT_teardown_blocks": len(c2d_destroy_hits) + len(mesh_destroy_hits) + len(jl_destroy_hits),
+            },
+        }
+    )
+
+    # --- Bug #8: Uncapped VideoPlayer RT (0 skipOnDrop callers) & FMOD default 256x3 DSP buffer ---
+    skip_drop_callers = xrefs[rva["VideoPlayer::set_skipOnDrop"]]
+    c2d_rt_ctor = pe.resolve_rel32_branch(0x5B56D5, 0xE8)
+    c2d_set_target = pe.resolve_rel32_branch(0x5B5702, 0xE8)
+    fmod_buf_len_bytes = pe.read_bytes(0x36E9CB, 11)  # mov DWORD PTR [rsp+0x80], 0x100
+    fmod_num_buf_bytes = pe.read_bytes(0x36E9D6, 11)  # mov DWORD PTR [rsp+0x84], 0x3
+    fmod_set_dsp_call = pe.resolve_rel32_branch(0x36EAB0, 0xE8)
+    bug8_ok = (
+        len(skip_drop_callers) == 0
+        and c2d_rt_ctor == rva["RenderTexture::.ctor(desc)"]
+        and c2d_set_target == rva["VideoPlayer::set_targetTexture"]
+        and fmod_buf_len_bytes == bytes.fromhex("c784248000000000010000")
+        and fmod_num_buf_bytes == bytes.fromhex("c784248400000003000000")
+        and fmod_set_dsp_call == rva["FMOD.System::setDSPBufferSize"]
+    )
+    report["checks"].append(
+        {
+            "id": "bug8_video_rt_and_fmod_dsp",
+            "title": "Bug #8: Uncapped VideoPlayer RT (0 skipOnDrop callers) & FMOD default 256x3 DSP buffer (STILL UNFIXED in v1.5.0)",
+            "passed": bug8_ok,
+            "evidence": {
+                "VideoPlayer_set_skipOnDrop_global_callers": len(skip_drop_callers),
+                "C2DVideoPlayer_rt_ctor_0x5b56d5": hex(c2d_rt_ctor) if c2d_rt_ctor else None,
+                "C2DVideoPlayer_set_targetTexture_0x5b5702": hex(c2d_set_target) if c2d_set_target else None,
+                "FMOD_default_dsp_256_bytes_0x36e9cb": fmod_buf_len_bytes.hex(),
+                "FMOD_default_numbuf_3_bytes_0x36e9d6": fmod_num_buf_bytes.hex(),
+                "FMOD_setDSPBufferSize_call_0x36eab0": hex(fmod_set_dsp_call) if fmod_set_dsp_call else None,
+            },
+        }
+    )
+
+    # --- Bug #9: All 12 Boss SpecialScene_*.Update() thrash Material.DisableKeyword -> EnableKeyword every frame ---
+    special_scene_updates = [
+        (0x52AFD0, 0x52B630),
+        (0x531700, 0x531C00),
+        (0x53CFD0, 0x53DA90),
+        (0x541230, 0x541B00),
+        (0x54CEB0, 0x54D980),
+        (0x568F70, 0x569750),
+        (0x56D0A0, 0x56D870),
+        (0x576AF0, 0x576F80),
+        (0x57B2B0, 0x57BA60),
+        (0x583D60, 0x584820),
+        (0x5862F0, 0x586B00),
+        (0x5A1310, 0x5A1890),
+    ]
+    dis_kw_callers = xrefs[rva["Material::DisableKeyword(LocalKeyword)"]]
+    en_kw_callers = xrefs[rva["Material::EnableKeyword(LocalKeyword)"]]
+    ss_dis_counts = [sum(1 for x in dis_kw_callers if lo <= x < hi) for lo, hi in special_scene_updates]
+    ss_en_counts = [sum(1 for x in en_kw_callers if lo <= x < hi) for lo, hi in special_scene_updates]
+    bug9_ok = (
+        len(dis_kw_callers) == 79
+        and len(en_kw_callers) == 78
+        and sum(ss_dis_counts) == 79
+        and sum(ss_en_counts) == 78
+        and max(ss_dis_counts) == 11
+        and max(ss_en_counts) == 11
+    )
+    report["checks"].append(
+        {
+            "id": "bug9_boss_specialscene_keyword_thrash",
+            "title": "Bug #9: All 12 Boss SpecialScene_*.Update() thrash Material.DisableKeyword -> EnableKeyword every frame (STILL UNFIXED in v1.5.0)",
+            "passed": bug9_ok,
+            "evidence": {
+                "Material_DisableLocalKeyword_global_callers": len(dis_kw_callers),
+                "Material_EnableLocalKeyword_global_callers": len(en_kw_callers),
+                "per_boss_scene_disable_counts": ss_dis_counts,
+                "per_boss_scene_enable_counts": ss_en_counts,
+                "max_keyword_transitions_per_frame": max(ss_dis_counts) + max(ss_en_counts),
+            },
+        }
+    )
+
+    # --- Bug #10: Zero Shader warmup callers + 15 Hub::AddRenderGraph & 30 Game/Rendering CreateRenderGraphTexture sites ---
+    warmup_all_callers = xrefs[rva["Shader::WarmupAllShaders"]]
+    svc_warmup_callers = xrefs[rva["ShaderVariantCollection::WarmUp"]]
+    add_rg_callers = xrefs[rva["Hub::AddRenderGraph"]]
+    create_rg_game_callers = [
+        x for x in xrefs[rva["UniversalRenderer::CreateRenderGraphTexture(desc)"]] if 0x380000 <= x < 0x700000
+    ]
+    bug10_ok = (
+        len(warmup_all_callers) == 0
+        and len(svc_warmup_callers) == 0
+        and len(add_rg_callers) == 15
+        and len(create_rg_game_callers) == 30
+    )
+    report["checks"].append(
+        {
+            "id": "bug10_zero_shader_warmup_and_boss_rendergraph",
+            "title": "Bug #10: Zero Shader warmup callers + 15 custom RenderGraph passes / 30 Game/Rendering RG textures (STILL UNFIXED in v1.5.0)",
+            "passed": bug10_ok,
+            "evidence": {
+                "Shader_WarmupAllShaders_callers": len(warmup_all_callers),
+                "ShaderVariantCollection_WarmUp_callers": len(svc_warmup_callers),
+                "Hub_AddRenderGraph_callers": len(add_rg_callers),
+                "CreateRenderGraphTexture_game_and_rendering_callers": len(create_rg_game_callers),
+            },
+        }
+    )
+
+    # --- Bug #11: FMOD.System.getDriverInfo sample rate passed unclamped (>192 kHz) ---
+    fmod_driver_info_callers = xrefs[rva["FMOD.System::getDriverInfo"]]
+    fmod_sw_fmt_callers = xrefs[rva["FMOD.System::setSoftwareFormat"]]
+    fmod_init_get_driver = pe.resolve_rel32_branch(0x36E6A2, 0xE8)
+    fmod_init_set_sw_fmt = pe.resolve_rel32_branch(0x36E740, 0xE8)
+    # 0x36E6BE: movd xmm6, DWORD PTR [rcx+0xc8] (66 0f 6e b1 c8 00 00 00)
+    # 0x36E73A: mov edx, DWORD PTR [rdx+0xc8]   (8b 92 c8 00 00 00)
+    fmod_clock_load_bytes = pe.read_bytes(0x36E6BE, 8)
+    fmod_sw_load_bytes = pe.read_bytes(0x36E73A, 6)
+    fmod_init_slice = pe.read_bytes(0x36E6A2, 0x36E745 - 0x36E6A2)
+    has_192k_clamp_const = struct.pack("<I", 192000) in fmod_init_slice
+    bug11_ok = (
+        fmod_init_get_driver == rva["FMOD.System::getDriverInfo"]
+        and fmod_init_set_sw_fmt == rva["FMOD.System::setSoftwareFormat"]
+        and fmod_sw_fmt_callers == [0x36E740]
+        and fmod_clock_load_bytes == bytes.fromhex("660f6eb1c8000000")
+        and fmod_sw_load_bytes == bytes.fromhex("8b92c8000000")
+        and not has_192k_clamp_const
+    )
+    report["checks"].append(
+        {
+            "id": "bug11_fmod_unclamped_high_sample_rate",
+            "title": "Bug #11: FMOD.System.getDriverInfo rate passed unclamped (>192 kHz) to audio clock & setSoftwareFormat (STILL UNFIXED in v1.5.0)",
+            "passed": bug11_ok,
+            "evidence": {
+                "FMOD_getDriverInfo_callers": [hex(x) for x in fmod_driver_info_callers],
+                "FMOD_setSoftwareFormat_callers": [hex(x) for x in fmod_sw_fmt_callers],
+                "clock_rate_load_0x36e6be": fmod_clock_load_bytes.hex(),
+                "sw_format_rate_load_0x36e73a": fmod_sw_load_bytes.hex(),
+                "has_192000_clamp_constant_between_calls": has_192k_clamp_const,
+            },
+        }
+    )
+
+    # --- Bug #12: FMOD device events swallowed + single setDriver caller + BOTH old & NEW LayerCanvas Settings UI short-circuit on PlayerPrefs ---
+    fmod_set_driver_callers = xrefs[rva["FMOD.System::setDriver"]]
+    fmod_set_cb_callers = xrefs[rva["FMOD.System::setCallbackRaw"]]
+    cb_mask_bytes = pe.read_bytes(0x36EECE, 6)    # mov r8d, 0x2063 (41 b8 63 20 00 00)
+    cb_reg_target = pe.resolve_rel32_branch(0x36EED7, 0xE8)
+    dta_test_kind1 = pe.read_bytes(0x36BD88, 5)   # test byte ptr [r14+8*rcx], 1 (41 f6 04 ce 01)
+    dta_set_dirty = pe.read_bytes(0x36BE7A, 4)    # mov byte ptr [rcx+0x40], 1 (c6 41 40 01)
+    # Legacy dropdown handler (_UE::_WDA)
+    old_ui_get_str = pe.resolve_rel32_branch(0x5C9634, 0xE8)
+    old_ui_str_neq = pe.resolve_rel32_branch(0x5C9642, 0xE8)
+    old_ui_skip = pe.read_bytes(0x5C9647, 4)      # test al, al; je +0x5f (84 c0 74 5f)
+    # Brand-new v1.5.0 LayerCanvasSettingsAudioPanel::_oJA (copy-pasted the exact same bug!)
+    new_ui_get_str = pe.resolve_rel32_branch(0x5F2E98, 0xE8)
+    new_ui_str_neq = pe.resolve_rel32_branch(0x5F2EA6, 0xE8)
+    new_ui_skip = pe.read_bytes(0x5F2EAB, 4)      # test al, al; je +0x49 (84 c0 74 49)
+    bug12_ok = (
+        fmod_set_driver_callers == [0x36E633]
+        and cb_mask_bytes == bytes.fromhex("41b863200000")
+        and cb_reg_target == rva["FMOD.System::setCallbackRaw"]
+        and 0x36EED7 in fmod_set_cb_callers
+        and dta_test_kind1 == bytes.fromhex("41f604ce01")
+        and dta_set_dirty == bytes.fromhex("c6414001")
+        and old_ui_get_str == rva["PlayerPrefs::GetString"]
+        and old_ui_str_neq == rva["String::op_Inequality"]
+        and old_ui_skip == bytes.fromhex("84c0745f")
+        and new_ui_get_str == rva["PlayerPrefs::GetString"]
+        and new_ui_str_neq == rva["String::op_Inequality"]
+        and new_ui_skip == bytes.fromhex("84c07449")
+    )
+    report["checks"].append(
+        {
+            "id": "bug12_fmod_device_events_swallowed_and_ui_desync",
+            "title": "Bug #12: FMOD device events (0x2003) swallowed in _DtA, single setDriver caller, BOTH legacy & new LayerCanvas Settings UI short-circuit on PlayerPrefs (STILL UNFIXED in v1.5.0)",
+            "passed": bug12_ok,
+            "evidence": {
+                "FMOD_setDriver_callers": [hex(x) for x in fmod_set_driver_callers],
+                "FMOD_setCallbackRaw_callers": [hex(x) for x in fmod_set_cb_callers],
+                "callback_mask_0x36eece": cb_mask_bytes.hex(),
+                "DtA_event_kind1_test_0x36bd88": dta_test_kind1.hex(),
+                "DtA_only_sets_devicesDirty_0x36be7a": dta_set_dirty.hex(),
+                "legacy_ui_short_circuit_0x5c9647": old_ui_skip.hex(),
+                "new_LayerCanvas_ui_short_circuit_0x5f2eab": new_ui_skip.hex(),
+            },
+        }
+    )
+
+    report["all_passed"] = all(c["passed"] for c in report["checks"])
+    return report
+
+
+def verify_all(pe: PE64Image, profile: str = "auto") -> Dict:
+    if profile == "v1.0.7b":
+        return verify_v107b(pe)
+    if profile == "v1.5.0":
+        return verify_v150(pe)
+    if pe.sha256 == EXPECTED_SHA256_V150:
+        return verify_v150(pe)
+    if pe.sha256 == EXPECTED_SHA256_V107B:
+        return verify_v107b(pe)
+    # Default to latest profile when SHA-256 is unknown
+    return verify_v150(pe)
+
+
 def print_human(report: Dict) -> None:
     print("=" * 72)
-    print("In Falsus (v1.0.7b) — Read-Only Static Disassembly Bug Verification")
+    print(f"In Falsus ({report['profile']}) — Read-Only Static Disassembly Bug Verification")
     print("=" * 72)
     print(f"File size : {report['file_size']:,} bytes")
     print(f"SHA-256   : {report['sha256']}")
-    print(f"Match     : {'YES (v1.0.7b / BuildID 26151514)' if report['sha256_match'] else 'NO (different build!)'}")
+    print(f"Match     : {'YES (' + report['build_label'] + ')' if report['sha256_match'] else 'NO (different build!)'}")
     print(f"ImageBase : {report['image_base']}")
     if "warning" in report:
         print(f"[WARNING] {report['warning']}")
@@ -716,6 +1261,12 @@ def main() -> int:
     )
     parser.add_argument("game_assembly_dll", help="Path to GameAssembly.dll")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    parser.add_argument(
+        "--profile",
+        choices=["auto", "v1.0.7b", "v1.5.0"],
+        default="auto",
+        help="Target official build profile (default: auto-detect by SHA-256)",
+    )
     args = parser.parse_args()
 
     if not os.path.isfile(args.game_assembly_dll):
@@ -724,7 +1275,7 @@ def main() -> int:
 
     try:
         pe = PE64Image(args.game_assembly_dll)
-        report = verify_all(pe)
+        report = verify_all(pe, profile=args.profile)
     except Exception as exc:
         print(f"Error parsing PE binary: {exc}", file=sys.stderr)
         return 2

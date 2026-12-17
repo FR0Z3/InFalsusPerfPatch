@@ -267,7 +267,7 @@ inline std::string UpdateGuiConfigIni(const std::string& existingContent, const 
     if (existingContent.empty()) {
         std::string out;
         out.reserve(512);
-        out += "; In Falsus Performance Patch v1.5.0 Configuration\r\n";
+        out += "; In Falsus Performance Patch v1.5.1 Configuration\r\n";
         out += "[General]\r\n";
         for (const auto& kv : kvList) {
             out += kv.first;

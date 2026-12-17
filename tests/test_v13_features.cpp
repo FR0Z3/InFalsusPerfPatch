@@ -41,11 +41,16 @@ static void TestCursorDedupGuard() {
 
 static void TestVideoSkipOnDropScenePolicy() {
     assert(!CanForceVideoSkipOnDrop(u"StartUpScene", u"Intro-Splash-Final-V4"));
+    assert(!CanForceVideoSkipOnDrop(u"StartUpSceneV2", u"Intro-Splash-Final-V4"));
+    assert(!CanForceVideoSkipOnDrop(u"StartUpSceneV2", u"AnyStartupClip"));
+    assert(!CanForceVideoSkipOnDrop(u"generated-scene-name", u"Intro-Splash-Final-V4"));
     assert(!CanForceVideoSkipOnDrop(u"TitleScene", u"AnotherClip"));
+    assert(!CanForceVideoSkipOnDrop(u"TitleSceneV2", u"AnotherClip"));
     assert(!CanForceVideoSkipOnDrop(u"generated-scene-name", u"Main-Title-Bg-V3-Loop"));
     assert(!CanForceVideoSkipOnDrop({}, u"BossCG"));
     assert(!CanForceVideoSkipOnDrop(u"GameScene", {}));
     assert(CanForceVideoSkipOnDrop(u"GameScene", u"BossCG"));
+    assert(CanForceVideoSkipOnDrop(u"SpecialScene_Boss", u"BossIntroVideo"));
     assert(CanForceVideoSkipOnDrop(u"generated-scene-name", u"AnotherClip"));
 }
 
