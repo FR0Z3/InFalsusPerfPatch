@@ -8,10 +8,20 @@ extern "C" {
 constexpr uint32_t kPerfFixApiVersionV1 = 1;
 constexpr uint32_t kPerfFixApiVersionV2 = 2;
 constexpr uint32_t kPerfFixApiVersionV3 = 3;
-constexpr uint32_t kPerfFixApiVersion = 4;
+constexpr uint32_t kPerfFixApiVersionV4 = 4;
+constexpr uint32_t kPerfFixApiVersionV5 = 5;
+constexpr uint32_t kPerfFixApiVersionV6 = 6;
+constexpr uint32_t kPerfFixApiVersionV7 = 7;
+constexpr uint32_t kPerfFixApiVersionV8 = 8;
+constexpr uint32_t kPerfFixApiVersion = 9;
 constexpr uint32_t kPerfFixConfigSizeV1 = 80;
 constexpr uint32_t kPerfFixConfigSizeV2 = 112;
 constexpr uint32_t kPerfFixConfigSizeV3 = 128;
+constexpr uint32_t kPerfFixConfigSizeV4 = 144;
+constexpr uint32_t kPerfFixConfigSizeV5 = 160;
+constexpr uint32_t kPerfFixConfigSizeV6 = 176;
+constexpr uint32_t kPerfFixConfigSizeV7 = 192;
+constexpr uint32_t kPerfFixConfigSizeV8 = 208;
 
 enum PerfFixLogLevel : int32_t {
     kPerfFixLogInfo = 0,
@@ -73,6 +83,27 @@ struct PerfFixExternalConfig {
     int32_t fmod_auto_follow_default_device;// Layer 12B: optional WASAPI auto-follow Windows default playback device (default 0)
     int32_t reserved_v4_pad0;               // Reserved (must be 0; keeps 16-byte alignment)
     int32_t reserved_v4_pad1;               // Reserved (must be 0; keeps 16-byte alignment)
+
+    // API v5: startup-only title playback experiment. Leave v4 padding untouched.
+    int32_t disable_title_frame_skipping;   // 1 = opt in; all other values preserve vanilla
+    int32_t reserved_v5_pad[3];             // Reserved (must be 0)
+
+    // API v6: independent startup-only options, never read from v5 padding.
+    int32_t disable_reveal_frame_skipping;
+    int32_t disable_bga_intro_frame_skipping;
+    int32_t reserved_v6_pad[2];
+
+    // API v7: keep the Dive Records menu independent of existing opt-ins.
+    int32_t disable_dive_records_frame_skipping;
+    int32_t reserved_v7_pad[3];
+
+    // API v8: optional diagnostic-log timing separation (default 0 preserves prior timing).
+    int32_t exclude_logging_from_timing;
+    int32_t reserved_v8_pad[3];
+
+    // API v9: opt-in high-frequency diagnostic logs (hitch/focus/lock/periodic stats).
+    int32_t noisy_logging;
+    int32_t reserved_v9_pad[3];
 };
 
 static_assert(offsetof(PerfFixExternalConfig, optimize_video_player) == kPerfFixConfigSizeV1,
@@ -81,8 +112,18 @@ static_assert(offsetof(PerfFixExternalConfig, fix_boss_vfx_keyword_thrash) == kP
               "PerfFixExternalConfig v2 prefix must remain 112 bytes");
 static_assert(offsetof(PerfFixExternalConfig, fix_fmod_audio_device_sync) == kPerfFixConfigSizeV3,
               "PerfFixExternalConfig v3 prefix must remain 128 bytes");
-static_assert(sizeof(PerfFixExternalConfig) == 144,
-              "PerfFixExternalConfig v4 must stay 144 bytes on 64-bit platforms");
+static_assert(offsetof(PerfFixExternalConfig, disable_title_frame_skipping) == kPerfFixConfigSizeV4,
+              "PerfFixExternalConfig v4 prefix must remain 144 bytes");
+static_assert(offsetof(PerfFixExternalConfig, disable_reveal_frame_skipping) == kPerfFixConfigSizeV5,
+              "PerfFixExternalConfig v5 prefix must remain 160 bytes");
+static_assert(offsetof(PerfFixExternalConfig, disable_dive_records_frame_skipping) == kPerfFixConfigSizeV6,
+              "PerfFixExternalConfig v6 prefix must remain 176 bytes");
+static_assert(offsetof(PerfFixExternalConfig, exclude_logging_from_timing) == kPerfFixConfigSizeV7,
+              "PerfFixExternalConfig v7 prefix must remain 192 bytes");
+static_assert(offsetof(PerfFixExternalConfig, noisy_logging) == kPerfFixConfigSizeV8,
+              "PerfFixExternalConfig v8 prefix must remain 208 bytes");
+static_assert(sizeof(PerfFixExternalConfig) == 224,
+              "PerfFixExternalConfig v9 must stay 224 bytes on 64-bit platforms");
 
 } // extern "C"
 
@@ -91,6 +132,21 @@ namespace mousefix {
 inline bool IsValidExternalConfigHeader(const PerfFixExternalConfig* cfg) {
     if (!cfg) return false;
     if (cfg->api_version == kPerfFixApiVersion && cfg->struct_size == sizeof(PerfFixExternalConfig)) {
+        return true;
+    }
+    if (cfg->api_version == kPerfFixApiVersionV7 && cfg->struct_size == kPerfFixConfigSizeV7) {
+        return true;
+    }
+    if (cfg->api_version == kPerfFixApiVersionV8 && cfg->struct_size == kPerfFixConfigSizeV8) {
+        return true;
+    }
+    if (cfg->api_version == kPerfFixApiVersionV6 && cfg->struct_size == kPerfFixConfigSizeV6) {
+        return true;
+    }
+    if (cfg->api_version == kPerfFixApiVersionV5 && cfg->struct_size == kPerfFixConfigSizeV5) {
+        return true;
+    }
+    if (cfg->api_version == kPerfFixApiVersionV4 && cfg->struct_size == kPerfFixConfigSizeV4) {
         return true;
     }
     if (cfg->api_version == kPerfFixApiVersionV3 && cfg->struct_size == kPerfFixConfigSizeV3) {
@@ -114,7 +170,30 @@ inline bool HasExternalConfigV3Fields(const PerfFixExternalConfig& cfg) {
 }
 
 inline bool HasExternalConfigV4Fields(const PerfFixExternalConfig& cfg) {
-    return cfg.api_version >= kPerfFixApiVersion && cfg.struct_size >= sizeof(PerfFixExternalConfig);
+    return cfg.api_version >= kPerfFixApiVersionV4 && cfg.struct_size >= kPerfFixConfigSizeV4;
+}
+
+inline bool TitleFrameSkippingDisabledByHost(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version >= kPerfFixApiVersionV5 && IsValidExternalConfigHeader(&cfg) &&
+           cfg.disable_title_frame_skipping == 1;
+}
+
+inline bool HasExternalConfigV6Fields(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version >= kPerfFixApiVersionV6 && IsValidExternalConfigHeader(&cfg);
+}
+
+inline bool HasExternalConfigV7Fields(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version >= kPerfFixApiVersionV7 && cfg.struct_size >= kPerfFixConfigSizeV7 &&
+           IsValidExternalConfigHeader(&cfg);
+}
+
+inline bool HasExternalConfigV8Fields(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version >= kPerfFixApiVersionV8 && cfg.struct_size >= kPerfFixConfigSizeV8 &&
+           IsValidExternalConfigHeader(&cfg);
+}
+
+inline bool HasExternalConfigV9Fields(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version == kPerfFixApiVersion && cfg.struct_size == sizeof(PerfFixExternalConfig);
 }
 
 inline int ClampDisplayRefreshMs(int ms) {

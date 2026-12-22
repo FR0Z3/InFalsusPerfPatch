@@ -137,7 +137,13 @@ static void TestPrologueClassification() {
 }
 
 static void TestExternalConfigAbiAndClamping() {
-    static_assert(sizeof(PerfFixExternalConfig) == 144, "ABI v4 struct size mismatch");
+    static_assert(sizeof(PerfFixExternalConfig) == 224, "ABI v9 struct size mismatch");
+    static_assert(offsetof(PerfFixExternalConfig, disable_title_frame_skipping) == 144);
+    static_assert(offsetof(PerfFixExternalConfig, disable_reveal_frame_skipping) == 160);
+    static_assert(offsetof(PerfFixExternalConfig, disable_bga_intro_frame_skipping) == 164);
+    static_assert(offsetof(PerfFixExternalConfig, disable_dive_records_frame_skipping) == 176);
+    static_assert(offsetof(PerfFixExternalConfig, exclude_logging_from_timing) == 192);
+    static_assert(offsetof(PerfFixExternalConfig, noisy_logging) == 208);
 
     PerfFixExternalConfig cfg{};
     cfg.struct_size = sizeof(PerfFixExternalConfig);
@@ -146,6 +152,79 @@ static void TestExternalConfigAbiAndClamping() {
     assert(HasExternalConfigV2Fields(cfg) == true);
     assert(HasExternalConfigV3Fields(cfg) == true);
     assert(HasExternalConfigV4Fields(cfg) == true);
+    assert(!TitleFrameSkippingDisabledByHost(cfg));
+    cfg.disable_title_frame_skipping = 2;
+    assert(!TitleFrameSkippingDisabledByHost(cfg));
+    cfg.disable_title_frame_skipping = 1;
+    assert(TitleFrameSkippingDisabledByHost(cfg));
+    assert(HasExternalConfigV6Fields(cfg));
+    assert(HasExternalConfigV7Fields(cfg));
+    assert(HasExternalConfigV8Fields(cfg));
+    assert(HasExternalConfigV9Fields(cfg));
+    cfg.exclude_logging_from_timing = 1;
+    assert(HasExternalConfigV8Fields(cfg));
+    cfg.noisy_logging = 1;
+    assert(HasExternalConfigV9Fields(cfg));
+
+    auto cfgV7 = cfg;
+    cfgV7.api_version = kPerfFixApiVersionV7;
+    assert(!IsValidExternalConfigHeader(&cfgV7) && !HasExternalConfigV7Fields(cfgV7));
+    cfgV7.struct_size = kPerfFixConfigSizeV7;
+    assert(IsValidExternalConfigHeader(&cfgV7) && HasExternalConfigV7Fields(cfgV7));
+    assert(!HasExternalConfigV8Fields(cfgV7));
+    cfgV7.api_version = kPerfFixApiVersion;
+    assert(!IsValidExternalConfigHeader(&cfgV7) && !HasExternalConfigV8Fields(cfgV7));
+    cfgV7.exclude_logging_from_timing = 1; // poison after v7 prefix
+    cfgV7.api_version = kPerfFixApiVersionV7;
+    cfgV7.struct_size = kPerfFixConfigSizeV7;
+    assert(IsValidExternalConfigHeader(&cfgV7) && HasExternalConfigV7Fields(cfgV7));
+    assert(!HasExternalConfigV8Fields(cfgV7));
+
+    auto cfgV8 = cfg;
+    cfgV8.api_version = kPerfFixApiVersionV8;
+    assert(!IsValidExternalConfigHeader(&cfgV8) && !HasExternalConfigV8Fields(cfgV8));
+    cfgV8.struct_size = kPerfFixConfigSizeV8;
+    assert(IsValidExternalConfigHeader(&cfgV8) && HasExternalConfigV8Fields(cfgV8));
+    assert(!HasExternalConfigV9Fields(cfgV8));
+    cfgV8.api_version = kPerfFixApiVersion;
+    assert(!IsValidExternalConfigHeader(&cfgV8) && !HasExternalConfigV9Fields(cfgV8));
+    cfgV8.noisy_logging = 1; // poison after v8 prefix
+    cfgV8.api_version = kPerfFixApiVersionV8;
+    cfgV8.struct_size = kPerfFixConfigSizeV8;
+    assert(IsValidExternalConfigHeader(&cfgV8) && HasExternalConfigV8Fields(cfgV8));
+    assert(!HasExternalConfigV9Fields(cfgV8));
+
+    auto cfgV6 = cfg;
+    cfgV6.api_version = kPerfFixApiVersionV6;
+    assert(!IsValidExternalConfigHeader(&cfgV6) && !HasExternalConfigV6Fields(cfgV6));
+    cfgV6.struct_size = kPerfFixConfigSizeV6;
+    assert(IsValidExternalConfigHeader(&cfgV6) && TitleFrameSkippingDisabledByHost(cfgV6));
+    assert(HasExternalConfigV6Fields(cfgV6) && !HasExternalConfigV7Fields(cfgV6));
+    cfgV6.api_version = kPerfFixApiVersion;
+    assert(!IsValidExternalConfigHeader(&cfgV6) && !HasExternalConfigV7Fields(cfgV6));
+    assert(!HasExternalConfigV6Fields(cfgV6) && !TitleFrameSkippingDisabledByHost(cfgV6));
+
+    auto cfgV5 = cfg;
+    cfgV5.api_version = kPerfFixApiVersionV5;
+    assert(!IsValidExternalConfigHeader(&cfgV5) && !TitleFrameSkippingDisabledByHost(cfgV5));
+    cfgV5.struct_size = kPerfFixConfigSizeV5;
+    assert(IsValidExternalConfigHeader(&cfgV5) && TitleFrameSkippingDisabledByHost(cfgV5));
+    assert(!HasExternalConfigV6Fields(cfgV5));
+    cfgV5.api_version = kPerfFixApiVersion;
+    assert(!IsValidExternalConfigHeader(&cfgV5) && !HasExternalConfigV6Fields(cfgV5));
+    assert(!TitleFrameSkippingDisabledByHost(cfgV5));
+
+    // The v4 layout ends before the new field, even if trailing memory is nonzero.
+    auto cfgV4 = cfg;
+    cfgV4.api_version = kPerfFixApiVersionV4;
+    assert(!IsValidExternalConfigHeader(&cfgV4));
+    cfgV4.struct_size = kPerfFixConfigSizeV4;
+    assert(IsValidExternalConfigHeader(&cfgV4));
+    assert(HasExternalConfigV4Fields(cfgV4));
+    assert(!TitleFrameSkippingDisabledByHost(cfgV4));
+    cfgV4.api_version = kPerfFixApiVersion;
+    assert(!IsValidExternalConfigHeader(&cfgV4));
+    assert(!TitleFrameSkippingDisabledByHost(cfgV4));
 
     // Backwards compatibility with ABI v3 (128-byte) callers
     PerfFixExternalConfig cfgV3{};

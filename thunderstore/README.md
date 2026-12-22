@@ -64,9 +64,11 @@ Settings live in `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg` (editable
 | `Audio` | `FmodAutoFollowDefaultDevice` | `false` | Layer 12B (optional): auto-follow Windows' default WASAPI playback device live (ASIO untouched) |
 | `BepInEx` | `InitTimeoutSec` | `180` | Startup wait timeout (covers first-run Cpp2IL / Il2CppInterop generation) |
 | `BepInEx` | `PostWindowGraceMs` | `1500` | Extra grace after `UnityWndClass` appears so sibling HarmonyX plugins load first |
-| `Diagnostics` | `LogEnabled` | `true` | Route startup & periodic stats logs to `BepInEx/LogOutput.log` |
+| `Diagnostics` | `LogEnabled` | `true` | Route startup/error logs to `BepInEx/LogOutput.log` |
+| `Diagnostics` | `NoisyLogging` | `false` | Opt in to high-frequency HITCH/FOCUS/LOCK & periodic STATS logs (written via bounded async queue) |
 | `Diagnostics` | `LogStatsIntervalSec` | `10` | Periodic stats interval in seconds (`0` = startup logs only) |
-| `Diagnostics` | `LogHitchMs` | `0` | Optional frame-hitch profiler threshold in ms (`0` = off) |
+| `Diagnostics` | `LogHitchMs` | `0` | Optional frame-hitch profiler threshold in ms (`0` = off; requires `NoisyLogging`) |
+| `Diagnostics` | `ExcludeLoggingFromTiming` | `false` | Experimental timing-accounting switch for the frame profiler |
 | `Diagnostics` | `WriteStandaloneLogFile` | `false` | Also write a separate `infalsus_perf_fix.log` inside the BepInEx profile |
 
 ---

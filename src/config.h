@@ -18,6 +18,10 @@ struct PerfFixConfig {
     bool fix_audio_thread_leak = true;
     // v1.3.0 Layer 7: VideoPlayer & Boss CG/VFX optimization
     bool optimize_video_player = true;     // default ON: skipOnDrop=true + screen-capped RT (lossless)
+    bool disable_title_frame_skipping = false; // startup only; requires optimize_video_player
+    bool disable_reveal_frame_skipping = false;
+    bool disable_bga_intro_frame_skipping = false;
+    bool disable_dive_records_frame_skipping = false;
     bool video_rt_cap_to_screen = true;    // default ON: cap oversized 2560x1440 video RT to screen res
     int video_rt_max_height = 0;           // default OFF (0): optional lower height cap (e.g. 720, 540)
     bool reduce_post_process_blur = false; // default OFF: optional force downsampled BlurRendererFeature
@@ -47,6 +51,8 @@ struct PerfFixConfig {
     bool log_enabled = true;
     int log_stats_interval_sec = 10;
     int log_hitch_ms = 0;
+    bool noisy_logging = false; // API v9: allow high-frequency hitch/focus/lock/periodic logs
+    bool exclude_logging_from_timing = false; // API v8/BepInEx: keep diagnostic logging out of hitch timing
 };
 
 extern PerfFixConfig g_cfg;
