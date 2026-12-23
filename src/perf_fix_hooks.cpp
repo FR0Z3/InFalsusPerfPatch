@@ -365,6 +365,9 @@ thread_local int g_in_input_event = 0;
 thread_local bool g_physics_synced_this_frame = false;
 thread_local mousefix::VisualBatch g_visual_batch{};
 thread_local mousefix::CursorDedupGuard g_cursor_guard{};
+// Display/Screen caching is only beneficial on the locked gameplay input path.
+// Unlocked title/menu high-rate mouse input executes these getters far more often.
+thread_local int g_display_cache_locked = -1;
 thread_local mousefix::MaterialKeywordGuard g_mat_kw_guard{};
 
 // Cached Display / Screen / RuntimePlatform metrics
@@ -633,22 +636,32 @@ bool IsGameplayCursorLocked() {
 void RefreshDisplayAndScreenCache() {
     if (!g_cfg.cache_display_metrics) return;
 
-    const int32_t sw = g_orig_screen_get_width ? g_orig_screen_get_width(nullptr) : 0;
-    const int32_t sh = g_orig_screen_get_height ? g_orig_screen_get_height(nullptr) : 0;
-    const int32_t prevSw = g_cached_screen_w.load(std::memory_order_relaxed);
-    const int32_t prevSh = g_cached_screen_h.load(std::memory_order_relaxed);
-    const bool resized = (sw != prevSw || sh != prevSh);
-    if (sw > 0 && sh > 0) {
-        g_cached_screen_w.store(sw, std::memory_order_relaxed);
-        g_cached_screen_h.store(sh, std::memory_order_relaxed);
-    }
-
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG refreshIntervalMs = static_cast<ULONGLONG>(g_cfg.display_cache_refresh_ms);
-    if (resized ||
+    const bool screenMissing = g_cached_screen_w.load(std::memory_order_relaxed) <= 0 ||
+                               g_cached_screen_h.load(std::memory_order_relaxed) <= 0;
+    const bool due = g_last_display_refresh_ms == 0 ||
+                     (now - g_last_display_refresh_ms) >= refreshIntervalMs;
+    if (!screenMissing && !due) return;
+    // Poll native Screen/Display metrics at display_cache_refresh_ms, not every frame.
+    g_display_cache_locked = IsGameplayCursorLocked() ? 1 : 0;
+
+    bool resized = false;
+    if (screenMissing || due) {
+        const int32_t sw = g_orig_screen_get_width ? g_orig_screen_get_width(nullptr) : 0;
+        const int32_t sh = g_orig_screen_get_height ? g_orig_screen_get_height(nullptr) : 0;
+        const int32_t prevSw = g_cached_screen_w.load(std::memory_order_relaxed);
+        const int32_t prevSh = g_cached_screen_h.load(std::memory_order_relaxed);
+        resized = (sw > 0 && sh > 0 && (sw != prevSw || sh != prevSh));
+        if (sw > 0 && sh > 0) {
+            g_cached_screen_w.store(sw, std::memory_order_relaxed);
+            g_cached_screen_h.store(sh, std::memory_order_relaxed);
+        }
+    }
+
+    if (resized || due ||
         g_cached_sys_w.load(std::memory_order_relaxed) <= 0 ||
-        g_cached_sys_h.load(std::memory_order_relaxed) <= 0 ||
-        (now - g_last_display_refresh_ms) >= refreshIntervalMs) {
+        g_cached_sys_h.load(std::memory_order_relaxed) <= 0) {
         if (g_orig_display_get_main && g_orig_display_get_sys_width && g_orig_display_get_sys_height) {
             void* mainDisp = g_orig_display_get_main(nullptr);
             if (mainDisp) {
@@ -662,6 +675,10 @@ void RefreshDisplayAndScreenCache() {
                 }
             }
         }
+    }
+    if (due && g_last_display_refresh_ms == 0) {
+        // Display hooks are not resolved yet; throttle the Screen refresh as well.
+        g_last_display_refresh_ms = now;
     }
 }
 
@@ -1146,6 +1163,9 @@ void Hook_Cursor_set_visible(uint8_t value, void* method) {
 }
 
 void Hook_Cursor_set_lockState(int32_t value, void* method) {
+    if (g_cursor_mode_locked_valid) {
+        g_display_cache_locked = (value == g_cursor_mode_locked) ? 1 : 0;
+    }
     if (g_cfg.enabled && g_cfg.fix_cursor_spam && g_orig_cursor_get_lock_state) {
         if (g_in_input_update == 0 && g_fn_app_get_is_focused) {
             g_cursor_guard.OnFocusSample(g_fn_app_get_is_focused(nullptr) ? 1 : 0);
@@ -1168,6 +1188,7 @@ void Hook_Cursor_set_lockState(int32_t value, void* method) {
 
 void* Hook_Display_get_main(void* method) {
     if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         void* cached = g_cached_main_display.load(std::memory_order_relaxed);
         if (cached != nullptr) {
@@ -1186,6 +1207,7 @@ int32_t Hook_Display_get_systemWidth(void* self, void* method) {
     void* mainDisp = g_cached_main_display.load(std::memory_order_relaxed);
     const bool isMainDisplay = (mainDisp != nullptr && self == mainDisp);
     if (g_cfg.enabled && g_cfg.cache_display_metrics && isMainDisplay &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_sys_w.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -1207,6 +1229,7 @@ int32_t Hook_Display_get_systemHeight(void* self, void* method) {
     void* mainDisp = g_cached_main_display.load(std::memory_order_relaxed);
     const bool isMainDisplay = (mainDisp != nullptr && self == mainDisp);
     if (g_cfg.enabled && g_cfg.cache_display_metrics && isMainDisplay &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_sys_h.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -1226,6 +1249,7 @@ int32_t Hook_Display_get_systemHeight(void* self, void* method) {
 
 int32_t Hook_Screen_get_width(void* method) {
     if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_screen_w.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -1240,6 +1264,7 @@ int32_t Hook_Screen_get_width(void* method) {
 
 int32_t Hook_Screen_get_height(void* method) {
     if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_screen_h.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -1254,6 +1279,7 @@ int32_t Hook_Screen_get_height(void* method) {
 
 int32_t Hook_Application_get_platform(void* method) {
     if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_platform.load(std::memory_order_relaxed);
         if (cached >= 0) {
