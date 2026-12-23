@@ -126,6 +126,14 @@ vanilla gameplay judgment, while staying 100% conflict-free with BepInEx 6
        WASAPI devices automatically. Never touches ASIO or NOSOUND.
      - Optional default-OFF tuning (Layer 12B): fmod_auto_follow_default_device
        follows Windows' current default WASAPI playback device live.
+  7. FMOD-UpdateThread 120 Hz busy-spin fix (Layer 13, default ON, lossless):
+     - Eliminates the permanent 100% single-core CPU spin in FMOD-UpdateThread
+       while keeping exact 120 Hz FMOD.System.update() timing.
+  8. Gameplay VFX blur-pass collapse & idle post-process pruning (Layers 14-15):
+     - Optional default-OFF vfx_blur_mode (1 = collapse 16->3 passes & skip 8
+       unused transient RTs; 2 = collapse + half-rate cadence) for integrated
+       GPUs / macOS CrossOver D3DMetal.
+     - Default-ON lossless pruning of inactive URP post-process features.
 
 --- Easy Visual Configuration (No Code / No Manual INI Editing Needed) ---
 Double-click "补丁设置.exe" (Chinese) or "Config.exe" (English) in the game

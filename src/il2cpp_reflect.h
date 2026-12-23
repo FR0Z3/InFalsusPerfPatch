@@ -86,9 +86,24 @@ public:
                                             uint32_t paramIndex,
                                             const char* typeNameSubstring) const;
 
+    // Obfuscation-proof structural method lookup: matches a unique method on `klass`
+    // solely by exact parameter count and per-parameter type-name substrings.
+    void* ResolveUniqueMethodByParamTypeSubstrings(Il2CppClass* klass,
+                                                   int paramCount,
+                                                   const char* const* typeSubstrings,
+                                                   const char* label) const;
+
     FieldInfo* FindField(Il2CppClass* klass, const char* fieldName) const;
     int32_t GetFieldOffset(FieldInfo* field) const;
     int32_t ResolveFieldOffset(Il2CppClass* klass, const char* fieldName) const;
+    int32_t FindInstanceFieldOffsetByClass(Il2CppClass* ownerClass, Il2CppClass* targetFieldClass) const;
+    bool FindInstanceFieldWithMethod(Il2CppClass* ownerClass,
+                                     const char* methodName,
+                                     int paramCount,
+                                     int32_t& outOffset,
+                                     void*& outMethodPtr,
+                                     const char* label) const;
+    int CollectInstanceFloatFieldOffsets(Il2CppClass* klass, int32_t* outOffsets, int maxCount) const;
     Il2CppClass* GetFieldClass(FieldInfo* field) const;
     Il2CppClass* GetMethodReturnClass(const MethodInfo* mi) const;
 

@@ -4,8 +4,8 @@ schemaVersion = "0.0.1"
 [package]
 namespace = "Nanagokyuu"
 name = "InFalsusPerfPatch"
-versionNumber = "1.5.1"
-description = "Fixes mouse/BongoCat FPS drops (L1-L5), audio/RT leaks (L6,L8), 2K Boss CGs (L7), Boss VFX thrashing & scaling (L10-L11), FMOD >192kHz ASIO/CrossOver (L9), and WASAPI audio device sync/auto-follow (L12). 100% vanilla judgment."
+versionNumber = "1.6.0"
+description = "Fixes mouse/BongoCat drops (L1-5), leaks (L6,8), 2K CGs & Boss VFX (L7,10,11), FMOD >192kHz/WASAPI/120Hz spin (L9,12,13), and VFX blur collapse + idle post-process pruning (L14-15)."
 websiteUrl = "https://github.com/Nanagokyuu/InFalsusPerfPatch"
 containsNsfwContent = false
 

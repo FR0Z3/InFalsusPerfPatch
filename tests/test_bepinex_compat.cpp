@@ -137,7 +137,7 @@ static void TestPrologueClassification() {
 }
 
 static void TestExternalConfigAbiAndClamping() {
-    static_assert(sizeof(PerfFixExternalConfig) == 144, "ABI v4 struct size mismatch");
+    static_assert(sizeof(PerfFixExternalConfig) == 160, "ABI v5 struct size mismatch");
 
     PerfFixExternalConfig cfg{};
     cfg.struct_size = sizeof(PerfFixExternalConfig);
@@ -146,6 +146,17 @@ static void TestExternalConfigAbiAndClamping() {
     assert(HasExternalConfigV2Fields(cfg) == true);
     assert(HasExternalConfigV3Fields(cfg) == true);
     assert(HasExternalConfigV4Fields(cfg) == true);
+    assert(HasExternalConfigV5Fields(cfg) == true);
+
+    // Backwards compatibility with ABI v4 (144-byte) callers
+    PerfFixExternalConfig cfgV4{};
+    cfgV4.struct_size = kPerfFixConfigSizeV4;
+    cfgV4.api_version = kPerfFixApiVersionV4;
+    assert(IsValidExternalConfigHeader(&cfgV4) == true);
+    assert(HasExternalConfigV2Fields(cfgV4) == true);
+    assert(HasExternalConfigV3Fields(cfgV4) == true);
+    assert(HasExternalConfigV4Fields(cfgV4) == true);
+    assert(HasExternalConfigV5Fields(cfgV4) == false);
 
     // Backwards compatibility with ABI v3 (128-byte) callers
     PerfFixExternalConfig cfgV3{};
@@ -155,6 +166,7 @@ static void TestExternalConfigAbiAndClamping() {
     assert(HasExternalConfigV2Fields(cfgV3) == true);
     assert(HasExternalConfigV3Fields(cfgV3) == true);
     assert(HasExternalConfigV4Fields(cfgV3) == false);
+    assert(HasExternalConfigV5Fields(cfgV3) == false);
 
     // Backwards compatibility with ABI v2 (112-byte) callers
     PerfFixExternalConfig cfgV2{};

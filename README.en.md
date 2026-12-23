@@ -7,9 +7,9 @@
 
 ---
 
-> **Official Game `v1.5.0` Audit (2026-12-17, BuildID `27464125` / Unity `6000.6.12f1`)**:  
-> Static disassembly of the new `v1.5.0` `GameAssembly.dll` confirms **`0 / 12`** of the documented defects were fixed upstream (the newly rewritten `LayerCanvasSettingsAudioPanel` even copy-pasted Defect #12's `PlayerPrefs` short-circuit verbatim; official `v1.5.0` only added `GarbageCollector.GCMode = Manual` during songs and proper `Object.Destroy` inside its new `LayerCanvas` RTs).  
-> Patch **`v1.5.1`** adapts Layer 7A for Unity `6000.6.12f1`'s 8-byte `Scene` handle and `StartUpSceneV2`/`TitleSceneV2` — **standalone `hid.dll` is tested and working on game `v1.5.0`**.
+> **Official Game `v1.5.0` / `v1.5.0b` Audit (BuildID `27464125` / `27494335`, Unity `6000.6.12f1`)**:  
+> Static disassembly of `v1.5.0` and `v1.5.0b` `GameAssembly.dll` confirms upstream **substantively fixed Defect #4** (adding consecutive `MousePosition` coalescing in `InputManager.Update`, which also mitigates #2/#5 bursts at high mouse polling rates), plus `GCMode = Manual` during songs and proper `Object.Destroy` inside new `LayerCanvas` RTs. However, the remaining core defects (**#1, #3, #6, legacy #7, #8–#12**) as well as newly verified **#13 (16-pass gameplay VFX blur chain)** and **#14 (`FMOD-UpdateThread` 120 Hz busy-spin pinning 1 CPU core at 100%)** remain unfixed.  
+> Patch **`v1.6.0`** adds **Layers 13–15** with full `v1.5.0b` compatibility — **standalone `hid.dll` works out of the box**.
 
 ## What It Fixes
 
@@ -23,8 +23,10 @@ All **lossless fixes are ON by default**; visual or audio **tuning options are O
 | **Boss Challenge in-game VFX stutter** | All 12 Boss `SpecialScene_*.Update()` controllers thrash `Material.DisableKeyword → EnableKeyword` up to 22×/frame; 0 shader warmups + stacked full-res URP RenderGraph passes | **Layer 10 (Default ON, lossless)**: `GameScene::Update()`-scoped keyword diff guard eliminates steady-state thrashing (`→ 0` calls); **Layer 11 (Default OFF, optional)**: allowlist resolution scaling for Boss/JudgementLine post-effect RTs |
 | **FMOD ASIO (>192 kHz) init failure / startup hang** | `FMOD.System.getDriverInfo` rates above 192 kHz (e.g. 384 kHz DACs) are passed unclamped to audio clock math & `setSoftwareFormat`, causing `ERR_INVALID_PARAM` | **Layer 9 (192 kHz compat Default ON)**: caps successful `getDriverInfo` rates above `192000 Hz` to `192000 Hz` for consistent mixer + audio clock init (does not touch hardware clock directly); optional DSP buffer override |
 | **Audio playback device switching bugs (Settings shows Headphones while sound plays on Speakers)** | Native FMOD callback receives `0x2003` device events, but managed `_MGA` drops them after setting `_devicesDirty`; only 1 `setDriver` call exists; Settings UI & click guard only trust `PlayerPrefs` | **Layer 12A (Default ON, lossless)**: syncs Settings UI with FMOD's real WASAPI output (fixes click-ignored desync) & restores reconnected devices automatically; **Layer 12B (Default OFF, optional)**: auto-follows Windows' default WASAPI playback device live (never touches ASIO) |
+| **Audio thread permanently pins 1 CPU core at 100%** | `FMOD-UpdateThread` (`Game.Audio.dll!_k._jG::_dtA`) polls `ifapp_time_native_now_ticks()` for `1/120 s` with **zero `Thread.Sleep`** | **Layer 13 (Default ON, lossless)**: yields 1 ms slices on `FMOD-UpdateThread` only between 120 Hz beats (with 1.5 ms wake guard), dropping thread CPU `~100% → < 2%` with zero audio latency change |
+| **High-refresh / iGPU / CrossOver D3DMetal gameplay GPU drops** | `BackgroundDiamond` (1+7) & `JudgementLineMeshEffect` (1+7) submit **16 RenderGraph passes + 8 transient RTs** every frame; 26 inactive URP post-process passes are also enqueued every frame | **Layer 14 (Default OFF, optional)**: obfuscation-proof structural reflection keeps Pass #0 intact (zero readability loss), collapses 13 blur passes (`16 → 3`), skips 8 unused transient RTs, plus optional half-rate cadence; **Layer 15 (Default ON, lossless)**: skips inactive URP post-process features when strength is `0` |
 
-> Independently verify all 12 bugs against your own unmodified `GameAssembly.dll` (auto-detects both **`v1.0.7b`** and **`v1.5.0`**, read-only, Python stdlib only):
+> Independently verify all 14 documented defects against your own unmodified `GameAssembly.dll` (auto-detects **`v1.0.7b`**, **`v1.5.0`**, and **`v1.5.0b`**, read-only, Python stdlib only):
 > ```bash
 > python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
 > ```
@@ -68,6 +70,7 @@ Default settings enable all lossless fixes automatically — no manual INI editi
 | Scenario | Standalone INI Key | BepInEx Config Key | Suggested Value |
 | :--- | :--- | :--- | :--- |
 | Auto-follow Windows default playback device (WASAPI) | `fmod_auto_follow_default_device` | `Audio.FmodAutoFollowDefaultDevice` | `1` / `true` (WASAPI only; ASIO untouched) |
+| High-refresh / iGPU / CrossOver gameplay GPU drops | `vfx_blur_mode` | `VideoAndVfx.VfxBlurMode` | `1` (collapse `16→3`) or `2` (collapse + half-rate) |
 | Boss 2K CGs still drop FPS | `video_rt_max_height` | `VideoAndVfx.VideoRtMaxHeight` | `720` or `540` (`0` = screen cap only) |
 | Boss VFX GPU fillrate bottleneck | `boss_vfx_rt_scale` | `VideoAndVfx.BossVfxRtScalePercent` | `75` or `50` (`100` = vanilla) |
 | Judgement line / diamond blur heavy | `judgement_vfx_rt_scale` | `VideoAndVfx.JudgementVfxRtScalePercent` | `75` or `50` (`100` = vanilla) |
@@ -100,6 +103,9 @@ Default settings enable all lossless fixes automatically — no manual INI editi
 | `judgement_vfx_rt_scale` | `100` | Layer 11 (optional): scale `_JudgementLine_*` & `_BackgroundDiamond_*` blur RTs (`50..100`) |
 | `fix_fmod_audio_device_sync` | `1` | Layer 12A (default ON, lossless): sync Settings UI with real FMOD WASAPI output & recover reconnected devices |
 | `fmod_auto_follow_default_device` | `0` | Layer 12B (optional): auto-follow Windows' default WASAPI playback device live (ASIO untouched) |
+| `fix_fmod_spin_thread` | `1` | Layer 13 (default ON, lossless): eliminate 100% single-core `FMOD-UpdateThread` 120 Hz busy-spin |
+| `vfx_blur_mode` | `0` | Layer 14 (optional): collapse `BackgroundDiamond` & `JudgementLineMeshEffect` blur passes (`0`=Native, `1`=Collapse `16→3`, `2`=Collapse + half-rate) |
+| `skip_idle_postprocess` | `1` | Layer 15 (default ON, lossless): skip inactive URP post-process features when strength is `0` |
 | `bepinex_compat_mode` | `auto` | BepInEx coexistence mode (`auto` / `1` / `0`) |
 | `bepinex_init_timeout_sec` | `180` | Startup timeout under BepInEx (covers first-run Cpp2IL / Il2CppInterop) |
 | `bepinex_post_window_grace_ms` | `1500` | Extra delay (ms) after `UnityWndClass` appears so sibling HarmonyX plugins load first |
@@ -115,7 +121,7 @@ Default settings enable all lossless fixes automatically — no manual INI editi
 After launching the game, check `infalsus_perf_fix.log` (or `BepInEx/LogOutput.log`) for:
 
 ```text
-In Falsus Performance Patch v1.5.1 starting (hid.dll proxy)
+In Falsus Performance Patch v1.6.0 starting (hid.dll proxy)
 [OK] Layer 7: reflected Scene handle layout (size=8 bytes)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (...) -> Layer 6 active

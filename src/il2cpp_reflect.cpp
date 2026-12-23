@@ -10,6 +10,7 @@ namespace {
 // Standard ECMA-335 metadata constants
 constexpr int kIl2CppTypeBoolean = 0x02;
 constexpr int kIl2CppTypeI4 = 0x08;
+constexpr int kIl2CppTypeR4 = 0x0C;
 constexpr int kIl2CppTypeClass = 0x12;
 constexpr int kIl2CppTypeSzArray = 0x1D;
 constexpr int kFieldAttrStatic = 0x0010;
@@ -371,6 +372,56 @@ void* Il2CppReflect::ResolveMethodByParamTypeSubstring(const Il2CppImage* image,
     return nullptr;
 }
 
+void* Il2CppReflect::ResolveUniqueMethodByParamTypeSubstrings(Il2CppClass* klass,
+                                                              int paramCount,
+                                                              const char* const* typeSubstrings,
+                                                              const char* label) const {
+    if (!klass || paramCount < 0 || (paramCount > 0 && !typeSubstrings) ||
+        !class_get_methods_ || !method_get_param_count_ || !method_get_param_ || !type_get_name_) {
+        return nullptr;
+    }
+
+    const MethodInfo* matched = nullptr;
+    int matchCount = 0;
+    void* iter = nullptr;
+    while (const MethodInfo* mi = class_get_methods_(klass, &iter)) {
+        if (static_cast<int>(method_get_param_count_(mi)) != paramCount) continue;
+        bool allMatch = true;
+        for (int i = 0; i < paramCount; ++i) {
+            const Il2CppType* tp = method_get_param_(mi, static_cast<uint32_t>(i));
+            if (!tp) {
+                allMatch = false;
+                break;
+            }
+            char* tname = type_get_name_(tp);
+            const bool ok = (tname && typeSubstrings[i] && std::strstr(tname, typeSubstrings[i]) != nullptr);
+            if (tname && il2cpp_free_) {
+                il2cpp_free_(tname);
+            }
+            if (!ok) {
+                allMatch = false;
+                break;
+            }
+        }
+        if (allMatch) {
+            matched = mi;
+            ++matchCount;
+        }
+    }
+
+    if (matchCount != 1 || !matched) {
+        PerfFixLog("[WARN] Structural method match failed for %s (matches=%d, params=%d)",
+                   label ? label : "?", matchCount, paramCount);
+        return nullptr;
+    }
+
+    const char* mn = method_get_name_ ? method_get_name_(matched) : "?";
+    char fullLabel[256]{};
+    std::snprintf(fullLabel, sizeof(fullLabel), "%s -> %s(%d)",
+                  label ? label : "?", mn ? mn : "?", paramCount);
+    return GetValidatedMethodPointer(matched, fullLabel);
+}
+
 FieldInfo* Il2CppReflect::FindField(Il2CppClass* klass, const char* fieldName) const {
     if (!klass || !fieldName || !class_get_field_from_name_) return nullptr;
     return class_get_field_from_name_(klass, fieldName);
@@ -383,6 +434,95 @@ int32_t Il2CppReflect::GetFieldOffset(FieldInfo* field) const {
 
 int32_t Il2CppReflect::ResolveFieldOffset(Il2CppClass* klass, const char* fieldName) const {
     return GetFieldOffset(FindField(klass, fieldName));
+}
+
+int32_t Il2CppReflect::FindInstanceFieldOffsetByClass(Il2CppClass* ownerClass,
+                                                      Il2CppClass* targetFieldClass) const {
+    if (!ownerClass || !targetFieldClass || !class_get_fields_ ||
+        !field_get_type_ || !field_get_offset_ || !class_from_type_) {
+        return -1;
+    }
+    void* iter = nullptr;
+    while (FieldInfo* fi = class_get_fields_(ownerClass, &iter)) {
+        if (field_get_flags_ && (field_get_flags_(fi) & kFieldAttrStatic) != 0) {
+            continue;
+        }
+        const Il2CppType* ft = field_get_type_(fi);
+        if (!ft) continue;
+        if (class_from_type_(ft) == targetFieldClass) {
+            return static_cast<int32_t>(field_get_offset_(fi));
+        }
+    }
+    return -1;
+}
+
+bool Il2CppReflect::FindInstanceFieldWithMethod(Il2CppClass* ownerClass,
+                                                const char* methodName,
+                                                int paramCount,
+                                                int32_t& outOffset,
+                                                void*& outMethodPtr,
+                                                const char* label) const {
+    outOffset = -1;
+    outMethodPtr = nullptr;
+    if (!ownerClass || !methodName || !class_get_fields_ || !field_get_type_ ||
+        !field_get_offset_ || !class_from_type_ || !class_get_method_from_name_) {
+        return false;
+    }
+    int matches = 0;
+    int32_t foundOff = -1;
+    const MethodInfo* foundMi = nullptr;
+    void* iter = nullptr;
+    while (FieldInfo* fi = class_get_fields_(ownerClass, &iter)) {
+        if (field_get_flags_ && (field_get_flags_(fi) & kFieldAttrStatic) != 0) {
+            continue;
+        }
+        const Il2CppType* ft = field_get_type_(fi);
+        if (!ft) continue;
+        Il2CppClass* fieldCls = class_from_type_(ft);
+        if (!fieldCls) continue;
+        const MethodInfo* mi = class_get_method_from_name_(fieldCls, methodName, paramCount);
+        if (!mi) continue;
+        foundOff = static_cast<int32_t>(field_get_offset_(fi));
+        foundMi = mi;
+        ++matches;
+    }
+    if (matches != 1 || !foundMi || foundOff < 0) {
+        PerfFixLog("[WARN] Field-method match failed for %s::%s(%d) (matches=%d)",
+                   label ? label : "?", methodName, paramCount, matches);
+        return false;
+    }
+    char fullLabel[256]{};
+    std::snprintf(fullLabel, sizeof(fullLabel), "%s -> %s(%d)",
+                  label ? label : "?", methodName, paramCount);
+    void* ptr = GetValidatedMethodPointer(foundMi, fullLabel);
+    if (!ptr) return false;
+    outOffset = foundOff;
+    outMethodPtr = ptr;
+    return true;
+}
+
+int Il2CppReflect::CollectInstanceFloatFieldOffsets(Il2CppClass* klass,
+                                                    int32_t* outOffsets,
+                                                    int maxCount) const {
+    if (!klass || !outOffsets || maxCount <= 0 ||
+        !class_get_fields_ || !field_get_type_ || !field_get_offset_ || !type_get_type_) {
+        return 0;
+    }
+    int count = 0;
+    void* iter = nullptr;
+    while (FieldInfo* fi = class_get_fields_(klass, &iter)) {
+        if (field_get_flags_ && (field_get_flags_(fi) & kFieldAttrStatic) != 0) {
+            continue;
+        }
+        const Il2CppType* ft = field_get_type_(fi);
+        if (!ft) continue;
+        if (type_get_type_(ft) == kIl2CppTypeR4) {
+            if (count < maxCount) {
+                outOffsets[count++] = static_cast<int32_t>(field_get_offset_(fi));
+            }
+        }
+    }
+    return count;
 }
 
 Il2CppClass* Il2CppReflect::GetFieldClass(FieldInfo* field) const {

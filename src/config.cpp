@@ -1,5 +1,6 @@
 #include "boss_vfx_opt.h"
 #include "config.h"
+#include "render_vfx_opt.h"
 #include "video_opt.h"
 
 #include <windows.h>
@@ -178,6 +179,15 @@ void LoadPerfFixConfig(const std::wstring& exeDir) {
             else if (key == "fmod_auto_follow_default_device") {
                 g_cfg.fmod_auto_follow_default_device = ParseBool(val, false);
             }
+            else if (key == "fix_fmod_spin_thread") {
+                g_cfg.fix_fmod_spin_thread = ParseBool(val, true);
+            }
+            else if (key == "vfx_blur_mode") {
+                g_cfg.vfx_blur_mode = mousefix::ClampVfxBlurMode(ParseInt(val, 0));
+            }
+            else if (key == "skip_idle_postprocess") {
+                g_cfg.skip_idle_postprocess = ParseBool(val, true);
+            }
             else if (key == "gameplay_coalesce_ms") {
                 if (ParseDouble(val, 0.0) > 0.0) {
                     g_cfg.legacy_gameplay_coalesce_ignored = true;
@@ -249,6 +259,11 @@ void ApplyExternalPerfFixConfig(const PerfFixExternalConfig& cfg, bool initialLo
     if (mousefix::HasExternalConfigV4Fields(cfg)) {
         g_cfg.fix_fmod_audio_device_sync = (cfg.fix_fmod_audio_device_sync != 0);
         g_cfg.fmod_auto_follow_default_device = (cfg.fmod_auto_follow_default_device != 0);
+    }
+    if (mousefix::HasExternalConfigV5Fields(cfg)) {
+        g_cfg.fix_fmod_spin_thread = (cfg.fix_fmod_spin_thread != 0);
+        g_cfg.vfx_blur_mode = mousefix::ClampVfxBlurMode(cfg.vfx_blur_mode);
+        g_cfg.skip_idle_postprocess = (cfg.skip_idle_postprocess != 0);
     }
     g_cfg.log_enabled = (cfg.log_enabled != 0);
     g_cfg.log_stats_interval_sec = mousefix::ClampNonNegative(cfg.log_stats_interval_sec);

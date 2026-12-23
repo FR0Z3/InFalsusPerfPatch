@@ -156,19 +156,23 @@ python3 scripts/verify_bugs.py "/你的游戏路径/In Falsus/GameAssembly.dll"
 
 ---
 
-## 六、官方 v1.5.0 大版本更新后：到底修了多少？
+## 六、官方 v1.5.0 / v1.5.0b 大版本更新后：到底修了多少？（及新查出的 2 个性能黑洞）
 
-2026 年 12 月，官方放出了大版本 **`v1.5.0`**（Steam BuildID `27464125`），直接把引擎升到了最新的 **Unity `6000.6.12f1`**，还顺手重写了一套新的 `LayerCanvas` UI。本来大家都期待这一波大更新能把上面的老毛病修掉一批，结果我们第一时间把新 `GameAssembly.dll` 拆开，把 **12 项缺陷逐条对照了一遍**：
+2026 年 12 月，官方放出了大版本 **`v1.5.0`**（BuildID `27464125`）及热修 **`v1.5.0b`**（BuildID `27494335`），把引擎升到了最新的 **Unity `6000.6.12f1`**，并重写了一套 `LayerCanvas` UI。把最新 `GameAssembly.dll` 完整拆开并与旧版逐条比对后，实事求是的复核结论如下：
 
-> **结论：修复进度 `0 / 12`，几乎一点没动。**
+> **结论：原 12 项中官方实质修复了 `1 / 12`（缺陷 #4），连带缓解了 `2 / 12`（缺陷 #2、#5），另有 2 项新框架正向改进；其余核心老坑全未修，且我们还新查出了导致高刷/转译掉帧和单核满载的 2 个大坑（缺陷 #13、#14）。**
 
-不光老代码里的 12 处坑一个不落地保留了下来，新版本里还顺带发现了几个让人啼笑皆非的细节：
-1. **把旧 Bug 原样复制进了新 UI**：`v1.5.0` 新写了一整套 `LayerCanvasSettingsAudioPanel` 音频设置面板，结果连缺陷 #12 那段“只查 `PlayerPrefs` 账本、不问 FMOD 实际输出、选中同一个设备直接短路跳过”的代码也原封不动复制粘贴了过去。
-2. **2K 软解 VP8 视频只增不减**：原来的 11 个 145–170 MB VP8 大视频全部原样保留，又新增了 2 个超过 50 MB 的 VP8 视频（总计 13 个），全游戏对 `VideoPlayer.skipOnDrop` 的调用依然精确为 `0`。
-3. **标题界面忘删的调试快捷键**：在新的 `TitleSceneV2` 里甚至还留着一个 `Ctrl + G` 快捷键——按下去会连着强制调用 **4 次 `GC.Collect()`** 外加等待终结器，显然是开发时忘删的调试代码。
-4. **两条客观存在的正向改动**：公平地说，官方 `v1.5.0` 并非完全没碰性能——他们在打歌期加上了 `GarbageCollector.GCMode = Manual`（减少打歌中途托管 GC 卡顿，但管不了原生线程和显存泄漏），并且新写的 `LayerCanvas` 组件内部自己的 `RenderTexture` 终于记得调 `Object.Destroy()` 了（可惜旧的视频播放器和判定线依然只 `Release()` 不销毁）。
+1. **客观认可官方真正修/改好的 3 处**：
+   - **实质修复缺陷 #4（并连带缓解 #2 / #5）**：`InputManager.Update()` 在进入 `switch` 前新增了连续 `MousePosition` 事件合包并累加 `DeltaVector2Value`，高回报率鼠标在菜单和打歌连续移动时不再线性炸穿 `SyncTransforms`/`Material`（但打歌锁光标仍每帧白跑物理同步，且合包前的 `OnInputSystemEvent` 依然逐包狂查屏幕/平台）。
+   - **局内切 `GarbageCollector.GCMode = Manual`**：减轻打歌中途的托管 GC 停顿（对原生线程/显存泄漏和 GPU 渲染无能为力）。
+   - **新写的 `LayerCanvas` 组件终于记得调 `Object.Destroy()`**：但旧的视频播放器和判定线依然只 `Release()` 不销毁。
+2. **依然没修的旧坑与离谱细节**：
+   - 缺陷 #1（`!Cursor.visible` 反转）、#3（含那段取反 `xmm6` 却存 `xmm7` 的死 macOS 滚轮代码）、#6（每局漏 1000 Hz 僵尸线程）、#7 旧模块、#8（2K VP8 视频从 11 个反增到 13 个，`skipOnDrop` 仍 0 调用）、#9（12 首魔王曲 79/78 处材质关键词抖动）、#10（0 Shader 预热）、#11（ASIO >192 kHz）、#12（连新写的 `LayerCanvasSettingsAudioPanel` 都把 `PlayerPrefs` 短路 Bug 原样复制了一份）全部健在；外加新 `TitleSceneV2` 里残留了按 `Ctrl + G` 连调 4 次 `GC.Collect()` 的调试热键。
+3. **新实锤的两大隐藏性能黑洞（`v1.6.0` 新增 Layer 13–15 专治）**：
+   - **缺陷 #13（打歌每帧 16 Pass 连环模糊 + 8 张临时 RT）**：背景菱形（`BackgroundDiamond`）和判定线光效（`JudgementLineMeshEffect`）各自画完 1 遍基础网格后，竟然每帧紧接着连续跑 **7 轮降/升采样模糊**，外加 URP 每帧无条件塞进 26 个强度为 0 的空后处理 Pass。在 180Hz / 核显 / CrossOver D3DMetal 下，多 Pass 切换开销被放大数倍直接把 GPU 帧时顶破红线。补丁 **Layer 14（可选，默认关）** 保留基础绘制（读谱完全正常）把 16 Pass 折叠成 3 Pass 并支持隔帧更新；**Layer 15（默认开，无损）** 自动剪枝强度为 0 的空后处理。
+   - **缺陷 #14（`FMOD-UpdateThread` 120 Hz 死循环吃满 1 颗 CPU 核心）**：游戏后台音频线程每 `8.33 ms` 轮询一次时间，但循环里一个 `Sleep` 都没写，启动游戏就永久把 1 颗核心烧到 **100%**。补丁 **Layer 13（默认开，无损）** 仅在该线程两次节拍间隙以 1 ms 让出 CPU，瞬间从 `~100%` 降到 `< 2%`，零音频延迟影响。
 
-> **给 BepInEx 6 / Thunderstore 玩家的额外提醒**：官方 `v1.5.0` 升级 Unity `6000.6.12f1` 后，IL2CPP 元数据版本跳升到了 **`v108`**，旧版 `BepInExPack_IL2CPP` / Cpp2IL 在适配前可能直接报元数据解析失败。本补丁的**独立版 `hid.dll`（`v1.5.1`）**直接调用原生 IL2CPP 运行时接口，不依赖 Cpp2IL，已完整适配 `v1.5.0`（包括 Unity 6000.6 的 8 字节 `Scene` 句柄与 `StartUpSceneV2`/`TitleSceneV2`），实机可正常流畅游玩。
+> **给 BepInEx 6 / Thunderstore 玩家的额外提醒**：官方 `v1.5.0+` 升级 Unity `6000.6.12f1` 后，IL2CPP 元数据跳升至 **`v108`**，旧版 `BepInExPack_IL2CPP` / Cpp2IL 在适配前可能无法启动。本补丁的**独立版 `hid.dll`（`v1.6.0`）**直接调用原生 IL2CPP 运行时接口，不依赖 Cpp2IL，已完整适配 `v1.5.0b`。
 
 ---
 

@@ -876,9 +876,17 @@ Summary: 12/12 checks verified against binary.
 
 ---
 
-## 六、官方游戏 `v1.5.0`（Unity `6000.6.12f1` / Metadata `v108`）全量复核实证：`0 / 12` 修复
+## 六、官方游戏 `v1.5.0` / `v1.5.0b`（Unity `6000.6.12f1` / Metadata `v108`）全量复核与新增缺陷实证（#13–#14）
 
-2026 年 12 月 17 日官方发布大版本 **`v1.5.0`**（Steam BuildID `27464125`）。我们对未修改的官方 `v1.5.0` 二进制文件执行了逐项静态反汇编、交叉引用统计与实机遥测复核，**结论：上述全部 12 项缺陷修复进度为 `0 / 12`（几乎零修复）**。
+2026 年 12 月 17 日与 19 日官方先后发布 **`v1.5.0`**（Steam BuildID `27464125`）与 **`v1.5.0b`**（Steam BuildID `27494335`，`GameAssembly.dll` `47,454,720` bytes，SHA-256 `972e0bb6a121b1719f759bbc19741efe84026e81eeb108efc13c09b67e347b7a`）。
+
+经对 `v1.5.0` 与 `v1.5.0b` 二进制的逐条深度反汇编复核，更正早期仅核验步长指令时的误判，**客观结论如下**：
+- **原 12 项缺陷**：官方实质性完整修复了 **`1 / 12`（缺陷 #4：`InputManager.Update` 在 `v1.5.0` `0x405205..0x40531b` / `v1.5.0b` `0x405345..0x40545b` 新增了连续 `type == 6 && !IsReplayed` 的 `MousePosition` 合包并累加 `DeltaVector2Value`）**，并由此**连带大幅缓解了缺陷 #2 与 #5** 在高回报率鼠标下的爆发频次；其余核心缺陷（**#1、#3、#6、旧模块 #7、#8–#12**）均未修复；
+- **新增实证缺陷（#13、#14）**：
+  - **缺陷 #13（打歌每帧 16-Pass 模糊链 + 8 张临时 RT）**：`BackgroundDiamond::_n`（`0x396830`，1 Pass 基础绘制 + 7× `_M` 模糊 + 4× `CreateRenderGraphTexture`）与 `JudgementLineMeshEffect::_w`（`0x39ce60`，1 Pass 基础绘制 + 7× `_V` 模糊 + 4× `CreateRenderGraphTexture`）每帧提交 16 个 RenderGraph Pass，另加 26 个无条件入队的空闲 URP 后处理 Pass。在 CrossOver D3DMetal / 核显上放大 GPU 帧时并导致主线程阻塞于 `GfxDeviceClient::WaitForPendingPresent`（补丁 `v1.6.0` 以防混淆结构反射 **Layer 14** 折叠至 3 Pass / 可选隔帧 + **Layer 15** 剪枝空闲后处理）。
+  - **缺陷 #14（`FMOD-UpdateThread` 120 Hz 无 `Sleep` 单核 100% 空转）**：`Game.Audio.dll!_k._jG::_dtA`（`0x36f4d0`，全库唯一调用 `FMOD.System::update` `0x36f746`）以 `0.008333333 s`（`0x22b60d8`）轮询 `ifapp_time_native.dll!ifapp_time_native_now_ticks`，全程 `0` 次 `Thread.Sleep`（补丁 `v1.6.0` **Layer 13** 仅针对该线程在节拍间隙 1 ms 让出 CPU，零音频延迟影响）。
+
+> `scripts/verify_bugs.py` 已升级支持 `v1.0.7b`、`v1.5.0` 与 `v1.5.0b` 三版本自动识别，在 `v1.5.0b` 上全部 **14 / 14 项实证核验通过**。
 
 ### 6.1 官方 `v1.5.0` 目标文件与二进制指纹
 
@@ -902,7 +910,7 @@ PE 节区映射（`ImageBase = 0x180000000`）：`.text`（`VA=0x1000`, `Raw=0x4
 | **1** | `InputManager.Update()` 反转 `!visible` + 空队列回放 | **未修** | Mode 0 `0x404ff1`；Mode 2 反转检查 `0x4050a7` (`40 84 f6 74 05 83 ff 01 74 16`) → `set_visible` `0x4050b5` + `set_lockState` `0x4050c1`；空队列 `isReplayed=1` `0x404f33` (`c6 42 28 01`) |
 | **2** | 逐包 `Physics.SyncTransforms` + `ScreenPointToRay` + `RaycastNonAlloc` | **未修** | `SyncTransforms` 全库唯一调用点 `0x405511`；`RaycastNonAlloc` 唯一调用点 `0x405643`；`ScreenPointToRay` `0x405555` + `ProcessEventOnInputReceiver` 4 处 |
 | **3** | 逐包 `Display` / `Screen` / 2× `Application.platform`（含死代码） | **未修** | `OnInputSystemEvent` (`0x4024c0`) 仍含 2× `systemWidth/Height`、1× `Screen.width/height`、2× `get_platform`；死 macOS 滚轮反转仍在 `0x402de5..0x402e56`（取反写入 `xmm6`，落盘仍存原值 `xmm7`：`f3 0f 11 7b 1c`） |
-| **4** | 菜单态 512 格 `RingBuffer<InputEvent>` 未合包 | **未修** | `.ctor` 容量 `0x405c3a` (`ba 00 02 00 00` = 512)；48 字节步长循环 `0x40528a` (`48 8d 0c 40 48 03 c9`) |
+| **4** | 菜单态/打歌态 512 格 `RingBuffer<InputEvent>` 连续 `MousePosition` 合包 | **已实质修复（v1.5.0+）** | `v1.5.0` `0x405205..0x40531b` / `v1.5.0b` `0x405345..0x40545b` 新增 `cmp esi, 6` 连续合包并 `addss` 累加 `DeltaVector2Value`（连带缓解 #2/#5 爆发） |
 | **5** | 打歌态逐包刷写光标 `Transform` / `Material` | **未修** | `SetGhostCursorPos` (`0x598a80`) 仍为 `set_localPosition → get_position → set_localPosition`；`UpdateSkyCursorMat` (`0x5959d0`) 仍含 4× `SetTextureOffset` + 4× `SetFloat` + 2× `set_color` |
 | **6** | `GameScene::OnDestroy()` 泄漏 `+0x1e8` 1000 Hz 音频时钟线程 | **未修** | `GameScene::OnDestroy` (`0x67b640`) 仍只释放 `[+0x170, +0x180, +0x178, +0x1a0, +0x190, +0x1b0, +0x1c0]`，不碰 `+0x1e8`；`StopAndDispose` (`0x369d30`) 全库仍仅 1 个调用点 `0x67da2f`（**实机日志已复现回收**） |
 | **7** | 视频播放器与判定线 `RenderTexture` 仅 `Release()` 未 `Destroy()` | **未修** | `C2DVideoPlayer::OnDestroy` (`0x5b4950`)、`GenericMeshVideoPlayer::OnDestroy` (`0x5b5b91`)、`JudgementLineMeshEffect::OnDisable` (`0x39a982/0x39a9b7/0x39a9ef`) 全部 0 次 `Object::Destroy`（**实机日志已复现销毁 3 个泄漏 RT**） |

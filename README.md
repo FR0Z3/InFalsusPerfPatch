@@ -7,9 +7,9 @@
 
 ---
 
-> **官方 `v1.5.0` 大版本复核结果（2026-12-17，BuildID `27464125` / Unity `6000.6.12f1`）**：  
-> 对官方 `v1.5.0` 的 `GameAssembly.dll` 逐项反汇编核验后确认，下文 **12 项底层缺陷修复进度为 `0 / 12`**（新重写的 `LayerCanvas` 音频设置面板甚至原样复制了缺陷 #12 的短路 Bug；官方仅新增了打歌期禁用自动 GC 与新 UI 自身 RT 的销毁，旧泄漏与卡顿链路全部健在）。  
-> 本补丁 **`v1.5.1`** 已适配 Unity `6000.6.12f1`（8 字节 `Scene` 句柄与 `StartUpSceneV2`/`TitleSceneV2`），**独立版 `hid.dll` 实测全层生效**。
+> **官方 `v1.5.0` / `v1.5.0b` 复核结果（BuildID `27464125` / `27494335`，Unity `6000.6.12f1`）**：  
+> 对官方 `v1.5.0` 与 `v1.5.0b` 的 `GameAssembly.dll` 逐项反汇编复核后确认：官方在 `v1.5.0+` 中**实质性修复了原缺陷 #4**（`InputManager.Update` 新增连续 `MousePosition` 事件合包，间接大幅缓解了 #2/#5 在高回报率鼠标下的爆发频次），并新增了局内 `GCMode = Manual` 及新 `LayerCanvas` 自身 RT 的正确销毁；但其余核心缺陷（**#1、#3、#6、#7 旧模块、#8–#12**）以及新实证的 **#13（背景菱形/判定线 16-Pass 模糊链）**、**#14（`FMOD-UpdateThread` 120 Hz 无 `Sleep` 单核 100% 空转）**均未修复。  
+> 本补丁 **`v1.6.0`** 已全面适配 `v1.5.0b`（Unity `6000.6.12f1`），并新增 **Layer 13–15**，**独立版 `hid.dll` 实测全层生效**。
 
 ## 解决的问题
 
@@ -23,8 +23,10 @@
 | **魔王曲局内特效掉帧** | 全部 12 首魔王曲每帧对同一材质先 `DisableKeyword` 再 `EnableKeyword`（最多 22 次/帧）；全游戏 0 次 Shader 预热 + 多层全分辨率 URP RenderGraph 后处理叠加 | **Layer 10（默认开，无损）**：`GameScene::Update()` 作用域内差量去重，稳态切换归零；**Layer 11（默认关，可选）**：白名单缩放魔王曲/判定线后处理 RT |
 | **ASIO 高采样率（>192 kHz）音频初始化失败 / 卡死** | `FMOD.System.getDriverInfo` 回报的采样率（如 384 kHz）未经 192 kHz 限幅直接传入音频时钟与 `setSoftwareFormat`，触发 `ERR_INVALID_PARAM` | **Layer 9（192 kHz 兼容默认开）**：成功查询且采样率 >192 kHz 时为游戏限幅至 `192000 Hz`（保证混音与时钟同步，不直接改硬件采样率）；另提供可选 DSP 缓冲调节 |
 | **切耳机/扬声器后设置与实际播放不一致（或需先切扬声器再切耳机）** | FMOD 原生回调虽收到 `0x2003` 设备变更事件，但托管层 `_MGA` 吃掉事件只置脏标志；全库仅 1 处 `setDriver`；设置 UI 与点击判断只信 `PlayerPrefs` 不查 FMOD 实际输出 | **Layer 12A（默认开，无损）**：同步 FMOD 实际输出到设置 UI（彻底消除“显示耳机实际响扬声器，点耳机没反应”）并支持耳机断连重连恢复；**Layer 12B（默认关，可选）**：WASAPI 模式下实时自动跟随 Windows 默认播放设备（ASIO 绝不干扰） |
+| **音频后台线程永久吃满 1 颗 CPU 核心（发热/掉电/转译调度抖动）** | `FMOD-UpdateThread`（`Game.Audio.dll!_k._jG::_dtA`）以 `1/120 s` 轮询 `ifapp_time_native_now_ticks()` 但全程 **0 次 `Thread.Sleep`**，导致游戏启动后常年 100% 空转 | **Layer 13（默认开，无损）**：仅对 `FMOD-UpdateThread` 线程在两次 120 Hz 节拍间隙以 1 ms 微睡让出 CPU（距节拍最后 1.5 ms 退出休眠保准时），线程 CPU `~100% → < 2%`，零音频延迟影响 |
+| **高刷 / 核显 / CrossOver D3DMetal 打歌 GPU 掉帧与顿挫** | 打歌时 `BackgroundDiamond`（1+7）与 `JudgementLineMeshEffect`（1+7）每帧硬跑 **16 个 RenderGraph Pass + 8 张临时 RT**；另有 26 个强度为 0 的空闲 URP 后处理 Pass 每帧无条件入队 | **Layer 14（默认关，可选）**：防混淆结构反射保留 Pass #0 基础绘制（读谱完全正常），折叠中间 13 个模糊 Pass（`16 → 3 Pass`）并跳过 8 张无用临时 RT，支持可选隔帧更新；**Layer 15（默认开，无损）**：强度为 0 时自动剪枝 5 类空闲 URP 后处理入队 |
 
-> 想自行验证全部 12 项官方缺陷（已同时支持官方 **`v1.0.7b`** 与 **`v1.5.0`** 自动识别）？可在本地对未修改的 `GameAssembly.dll` 运行零依赖只读校验脚本：
+> 想自行验证全部 14 项官方缺陷（已同时支持官方 **`v1.0.7b`**、**`v1.5.0`** 与 **`v1.5.0b`** 自动识别）？可在本地对未修改的 `GameAssembly.dll` 运行零依赖只读校验脚本：
 > ```bash
 > python3 scripts/verify_bugs.py "/path/to/In Falsus/GameAssembly.dll"
 > ```
@@ -68,6 +70,7 @@
 | 场景 | 独立版 INI 配置 | BepInEx 配置项 | 建议值 |
 | :--- | :--- | :--- | :--- |
 | 经常切耳机/扬声器（希望自动跟 Windows 走） | `fmod_auto_follow_default_device` | `Audio.FmodAutoFollowDefaultDevice` | `1` / `true`（仅 WASAPI，ASIO 不受影响） |
+| 高刷 / 核显 / CrossOver 打歌掉帧 | `vfx_blur_mode` | `VideoAndVfx.VfxBlurMode` | `1`（折叠模糊 `16→3`）或 `2`（折叠+隔帧，音符轨道仍满帧） |
 | 魔王曲 2K CG 仍掉帧 | `video_rt_max_height` | `VideoAndVfx.VideoRtMaxHeight` | `720` 或 `540`（`0`=仅按屏幕封顶） |
 | 魔王曲特效 GPU 吃紧 | `boss_vfx_rt_scale` | `VideoAndVfx.BossVfxRtScalePercent` | `75` 或 `50`（`100`=原版） |
 | 判定线/背景菱形模糊吃紧 | `judgement_vfx_rt_scale` | `VideoAndVfx.JudgementVfxRtScalePercent` | `75` 或 `50`（`100`=原版） |
@@ -100,6 +103,9 @@
 | `judgement_vfx_rt_scale` | `100` | Layer 11（可选）：判定线/背景菱形模糊 RT 缩放百分比（`50..100`） |
 | `fix_fmod_audio_device_sync` | `1` | Layer 12A（默认开，无损）：同步 FMOD 实际输出与设置 UI + 耳机断连重连恢复（仅 WASAPI） |
 | `fmod_auto_follow_default_device` | `0` | Layer 12B（可选）：WASAPI 模式下自动跟随 Windows 默认播放设备（ASIO 不受影响） |
+| `fix_fmod_spin_thread` | `1` | Layer 13（默认开，无损）：修复 `FMOD-UpdateThread` 120 Hz 无 `Sleep` 单核 100% 空转 |
+| `vfx_blur_mode` | `0` | Layer 14（可选）：背景菱形/判定线 16-Pass 模糊链减负（`0`=原画，`1`=折叠 `16→3`，`2`=折叠+隔帧） |
+| `skip_idle_postprocess` | `1` | Layer 15（默认开，无损）：跳过强度为 0 的 5 类空闲 URP 后处理 Feature 入队 |
 | `bepinex_compat_mode` | `auto` | BepInEx 协同模式（`auto` / `1` / `0`） |
 | `bepinex_init_timeout_sec` | `180` | BepInEx 首次启动等待超时（秒） |
 | `bepinex_post_window_grace_ms` | `1500` | 检测到 `UnityWndClass` 后的额外等待时间（ms） |
@@ -115,7 +121,7 @@
 启动游戏并游玩一小段后，检查游戏目录下的 `infalsus_perf_fix.log`（BepInEx 版见 `BepInEx/LogOutput.log`），看到类似输出即表示全部生效：
 
 ```text
-In Falsus Performance Patch v1.5.1 starting (hid.dll proxy)
+In Falsus Performance Patch v1.6.0 starting (hid.dll proxy)
 [OK] Layer 7: reflected Scene handle layout (size=8 bytes)
 [OK] Reflected enum CursorMode.Locked = 2
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (...) -> Layer 6 active

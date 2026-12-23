@@ -64,6 +64,8 @@ struct UiStrings {
     const wchar_t* audioBufDesc;
 
     // Page 2: Graphics
+    const wchar_t* gfxVfxBlurLbl;
+    const wchar_t* gfxVfxBlurItems[3];
     const wchar_t* gfxBossLbl;
     const wchar_t* gfxJudgeLbl;
     const wchar_t* gfxScaleItems[3];
@@ -124,8 +126,10 @@ constexpr UiStrings kStr = {
     {L"Default (256 x 3)", L"Stable (512 x 4)", L"Maximum (1024 x 4)"},
     L"Increase only if you hear audio crackles, dropouts, or drift under Wine/CrossOver.",
 
+    L"BG & judgement blur:",
+    {L"Native (Default)", L"Collapse blur passes", L"Collapse + Half-rate"},
     L"Boss VFX resolution:",
-    L"Judgement & BG blur:",
+    L"Judgement RT scale:",
     {L"100% (Native)", L"75%", L"50%"},
     L"Cutscene max height:",
     {L"Match screen (Default)", L"1080p", L"720p", L"540p"},
@@ -181,8 +185,10 @@ constexpr UiStrings kStr = {
     {L"默认 (256 × 3)", L"较稳 (512 × 4)", L"最高稳定 (1024 × 4)"},
     L"仅在出现音频爆音、断续或转译环境音画漂移时调高。",
 
+    L"背景与判定线模糊：",
+    {L"原画（默认）", L"折叠多层模糊（减负）", L"折叠 + 隔帧（转译/高刷）"},
     L"魔王曲特效分辨率：",
-    L"判定线与背景模糊：",
+    L"判定线特效分辨率：",
     {L"100%（原画）", L"75%", L"50%"},
     L"过场动画最高分辨率：",
     {L"跟随屏幕（默认）", L"1080p", L"720p", L"540p"},
@@ -226,7 +232,8 @@ enum ControlId : int {
     IDC_CMB_AUDIO_BUF,
 
     // Page 2: Graphics
-    IDC_CMB_BOSS_SCALE = 301,
+    IDC_CMB_VFX_BLUR = 301,
+    IDC_CMB_BOSS_SCALE,
     IDC_CMB_JUDGE_SCALE,
     IDC_CMB_VIDEO_MAX_H,
     IDC_CHK_BLUR_DOWN,
@@ -301,6 +308,7 @@ struct AppState {
     HWND hChkAudioFollow = nullptr;
     HWND hCmbAudioBuf = nullptr;
 
+    HWND hCmbVfxBlur = nullptr;
     HWND hCmbBossScale = nullptr;
     HWND hCmbJudgeScale = nullptr;
     HWND hCmbVideoMaxH = nullptr;
@@ -538,6 +546,7 @@ void SyncUiFromConfig() {
     SendMessageW(g_app.hCmbAudioBuf, CB_SETCURSEL, dspIdx, 0);
 
     // Page 2: Graphics
+    SendMessageW(g_app.hCmbVfxBlur, CB_SETCURSEL, mousefix::ClampVfxBlurMode(c.vfx_blur_mode), 0);
     auto scaleToIdx = [](int sc) {
         if (sc <= 62) return 2;
         if (sc <= 87) return 1;
@@ -578,6 +587,8 @@ void ReadConfigFromControls() {
     else { c.fmod_dsp_buffer_length = 0; c.fmod_dsp_num_buffers = 0; }
 
     // Graphics
+    c.vfx_blur_mode = mousefix::ClampVfxBlurMode(
+        static_cast<int>(SendMessageW(g_app.hCmbVfxBlur, CB_GETCURSEL, 0, 0)));
     auto idxToScale = [](int idx) {
         if (idx == 2) return 50;
         if (idx == 1) return 75;
@@ -678,21 +689,30 @@ void CreateAllControls() {
             rx, 232, rw, 34, mutedId++, true, false, true);
 
     // ---- Page 2: Graphics ----
-    const int lblW = 186;
+    const int lblW = 166;
     const int cmbX = rx + lblW + 6;
     const int cmbW = rw - lblW - 6;
 
+    AddCtrl(2, L"STATIC", kStr.gfxVfxBlurLbl, SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE,
+            rx, 60, lblW, 22, mutedId++, false, false, false);
+    g_app.hCmbVfxBlur = AddCtrl(
+        2, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+        cmbX, 58, cmbW, 140, IDC_CMB_VFX_BLUR);
+    for (int i = 0; i < 3; ++i) {
+        SendMessageW(g_app.hCmbVfxBlur, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kStr.gfxVfxBlurItems[i]));
+    }
+
     AddCtrl(2, L"STATIC", kStr.gfxBossLbl, SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE,
-            rx, 64, lblW, 22, mutedId++, false, false, false);
+            rx, 96, lblW, 22, mutedId++, false, false, false);
     g_app.hCmbBossScale = AddCtrl(
         2, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-        cmbX, 62, cmbW, 140, IDC_CMB_BOSS_SCALE);
+        cmbX, 94, cmbW, 140, IDC_CMB_BOSS_SCALE);
 
     AddCtrl(2, L"STATIC", kStr.gfxJudgeLbl, SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE,
-            rx, 104, lblW, 22, mutedId++, false, false, false);
+            rx, 132, lblW, 22, mutedId++, false, false, false);
     g_app.hCmbJudgeScale = AddCtrl(
         2, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-        cmbX, 102, cmbW, 140, IDC_CMB_JUDGE_SCALE);
+        cmbX, 130, cmbW, 140, IDC_CMB_JUDGE_SCALE);
 
     for (int i = 0; i < 3; ++i) {
         SendMessageW(g_app.hCmbBossScale, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kStr.gfxScaleItems[i]));
@@ -700,19 +720,19 @@ void CreateAllControls() {
     }
 
     AddCtrl(2, L"STATIC", kStr.gfxVideoLbl, SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE,
-            rx, 144, lblW, 22, mutedId++, false, false, false);
+            rx, 168, lblW, 22, mutedId++, false, false, false);
     g_app.hCmbVideoMaxH = AddCtrl(
         2, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-        cmbX, 142, cmbW, 160, IDC_CMB_VIDEO_MAX_H);
+        cmbX, 166, cmbW, 160, IDC_CMB_VIDEO_MAX_H);
     for (int i = 0; i < 4; ++i) {
         SendMessageW(g_app.hCmbVideoMaxH, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kStr.gfxVideoItems[i]));
     }
 
     g_app.hChkBlurDown = AddCtrl(
         2, L"BUTTON", kStr.gfxBlurChk, BS_AUTOCHECKBOX | WS_TABSTOP,
-        rx, 190, rw, 20, IDC_CHK_BLUR_DOWN);
+        rx, 210, rw, 20, IDC_CHK_BLUR_DOWN);
     AddCtrl(2, L"STATIC", kStr.gfxNote, SS_LEFT | SS_NOPREFIX,
-            rx, 228, rw, 48, mutedId++, true, false, true);
+            rx, 244, rw, 48, mutedId++, true, false, true);
 
     // ---- Page 3: Advanced ----
     g_app.hChkEnabled = AddCtrl(
@@ -971,8 +991,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                         id == IDC_CHK_BLUR_DOWN || id == IDC_CHK_ENABLED ||
                                         id == IDC_CHK_MOUSE || id == IDC_CHK_LEAKS ||
                                         id == IDC_CHK_VIDEO_VFX || id == IDC_CHK_LOG)) ||
-                (code == CBN_SELCHANGE && (id == IDC_CMB_AUDIO_BUF || id == IDC_CMB_BOSS_SCALE ||
-                                           id == IDC_CMB_JUDGE_SCALE || id == IDC_CMB_VIDEO_MAX_H));
+                (code == CBN_SELCHANGE && (id == IDC_CMB_AUDIO_BUF || id == IDC_CMB_VFX_BLUR ||
+                                           id == IDC_CMB_BOSS_SCALE || id == IDC_CMB_JUDGE_SCALE ||
+                                           id == IDC_CMB_VIDEO_MAX_H));
             if (isSettingChange) {
                 ReadConfigFromControls();
                 SyncUiFromConfig(); // Refresh preset radio match state

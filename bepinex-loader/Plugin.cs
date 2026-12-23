@@ -14,9 +14,9 @@ public sealed class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.nanagokyuu.infalsusperfpatch";
     public const string PluginName = "In Falsus Performance Patch";
-    public const string PluginVersion = "1.5.1";
+    public const string PluginVersion = "1.6.0";
 
-    private const uint NativeApiVersion = 4;
+    private const uint NativeApiVersion = 5;
     private const int InitStarted = 0;
     private const int InitAlreadyActive = 1;
 
@@ -64,6 +64,11 @@ public sealed class Plugin : BasePlugin
         public int FmodAutoFollowDefaultDevice;
         public int ReservedV4Pad0;
         public int ReservedV4Pad1;
+        // API v5 (v1.6.0): Layers 13, 14, 15
+        public int FixFmodSpinThread;
+        public int VfxBlurMode;
+        public int SkipIdlePostProcess;
+        public int ReservedV5Pad;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -103,6 +108,9 @@ public sealed class Plugin : BasePlugin
     private ConfigEntry<int> _fmodDspNumBuffers = null!;
     private ConfigEntry<bool> _fixFmodAudioDeviceSync = null!;
     private ConfigEntry<bool> _fmodAutoFollowDefaultDevice = null!;
+    private ConfigEntry<bool> _fixFmodSpinThread = null!;
+    private ConfigEntry<int> _vfxBlurMode = null!;
+    private ConfigEntry<bool> _skipIdlePostProcess = null!;
     private ConfigEntry<bool> _fixBossVfxKeywordThrash = null!;
     private ConfigEntry<int> _bossVfxRtScale = null!;
     private ConfigEntry<int> _judgementVfxRtScale = null!;
@@ -345,6 +353,26 @@ public sealed class Plugin : BasePlugin
             false,
             "[可选项 Optional, 默认 false] 开启后，系统切换耳机/扬声器时游戏自动跟随切换默认播放设备（仅 WASAPI，不影响 ASIO，手动选非默认设备时自动让步）。Auto-follow Windows default WASAPI playback device.");
 
+        _fixFmodSpinThread = Config.Bind(
+            "Audio",
+            "FixFmodSpinThread",
+            true,
+            "[默认开启] 修复 FMOD-UpdateThread 120 Hz 无休眠死循环单核 100% 空转（零音频延迟影响）。Eliminate FMOD-UpdateThread 120 Hz busy-spin pinning 1 CPU core at 100%.");
+
+        _vfxBlurMode = Config.Bind(
+            "VideoAndVfx",
+            "VfxBlurMode",
+            0,
+            new ConfigDescription(
+                "[可选项 Optional, 默认 0 = 原画] 背景菱形/判定线 16-Pass 模糊链减负模式：0=原画，1=折叠模糊(16->3 Pass)，2=折叠+隔帧更新(音符轨道仍满帧)。0=Native, 1=Collapse 16->3 passes, 2=Collapse+Half-Rate.",
+                new AcceptableValueRange<int>(0, 2)));
+
+        _skipIdlePostProcess = Config.Bind(
+            "VideoAndVfx",
+            "SkipIdlePostProcess",
+            true,
+            "[默认开启] 跳过强度为 0 的空闲 URP 后处理 Feature 入队（暂停模糊/魔王曲激活时立刻放行）。Skip enqueuing inactive URP post-process features losslessly.");
+
         _bepInExInitTimeoutSec = Config.Bind(
             "BepInEx",
             "InitTimeoutSec",
@@ -427,7 +455,11 @@ public sealed class Plugin : BasePlugin
             FixFmodAudioDeviceSync = _fixFmodAudioDeviceSync.Value ? 1 : 0,
             FmodAutoFollowDefaultDevice = _fmodAutoFollowDefaultDevice.Value ? 1 : 0,
             ReservedV4Pad0 = 0,
-            ReservedV4Pad1 = 0
+            ReservedV4Pad1 = 0,
+            FixFmodSpinThread = _fixFmodSpinThread.Value ? 1 : 0,
+            VfxBlurMode = _vfxBlurMode.Value,
+            SkipIdlePostProcess = _skipIdlePostProcess.Value ? 1 : 0,
+            ReservedV5Pad = 0
         };
     }
 

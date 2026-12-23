@@ -28,7 +28,7 @@
 - [3. Zero-Trust Independent Verification](#3-zero-trust-independent-verification-no-patch-required)
 - [4. Proof of 100% Vanilla Gameplay Judgment Preservation](#4-proof-of-100-vanilla-gameplay-judgment-preservation)
 - [5. Proxy Selection (`hid.dll`) & BepInEx 6 Coexistence Forensics](#5-proxy-selection-hiddll--bepinex-6-il2cpp-coexistence-forensics)
-- [6. Official Game `v1.5.0` (Unity `6000.6.12f1` / Metadata `v108`) Full Audit: `0 / 12` Fixed](#6-official-game-v150-unity-6000612f1--metadata-v108-full-audit-0--12-fixed)
+- [6. Official Game `v1.5.0` / `v1.5.0b` (Unity `6000.6.12f1` / Metadata `v108`) Audit & New Defects #13–#14](#6-official-game-v150--v150b-unity-6000612f1--metadata-v108-audit--new-defects-1314)
 
 ---
 
@@ -683,9 +683,9 @@ PE import-table and initialization-path analysis across `infalsus.exe`, `UnityPl
 
 ---
 
-## 6. Official Game `v1.5.0` (Unity `6000.6.12f1` / Metadata `v108`) Full Audit: `0 / 12` Fixed
+## 6. Official Game `v1.5.0` / `v1.5.0b` (Unity `6000.6.12f1` / Metadata `v108`) Audit & New Defects #13–#14
 
-On 2026-12-17, **In Falsus `v1.5.0`** (Steam BuildID `27464125`) shipped with a Unity `6000.6.12f1` engine upgrade and a rewritten `LayerCanvas` UI. A complete read-only binary audit + live playthrough verification confirmed that **`0 / 12`** of the documented defects were fixed upstream.
+On 2026-12-17 and 2026-12-19, **In Falsus `v1.5.0`** (Steam BuildID `27464125`) and **`v1.5.0b`** (Steam BuildID `27494335`, `GameAssembly.dll` SHA-256 `972e0bb6a121b1719f759bbc19741efe84026e81eeb108efc13c09b67e347b7a`) shipped with a Unity `6000.6.12f1` engine upgrade and a rewritten `LayerCanvas` UI. Re-checking every check against the full disassembly corrects our initial `0 / 12` headline: upstream **substantively fixed Defect #4** (adding consecutive `MousePosition` coalescing in `InputManager.Update`, which also mitigates #2/#5 bursts), while leaving the remaining core defects (**#1, #3, #6, legacy #7, #8–#12**) plus newly verified **Defects #13 (16-pass gameplay VFX blur chain)** and **#14 (`FMOD-UpdateThread` 120 Hz busy-spin pinning 1 CPU core at 100%)** unfixed.
 
 ### 6.1 Official `v1.5.0` Binary Fingerprints
 
@@ -702,7 +702,7 @@ On 2026-12-17, **In Falsus `v1.5.0`** (Steam BuildID `27464125`) shipped with a 
 
 PE section layout (`ImageBase = 0x180000000`): `.text` (`VA=0x1000`, `Raw=0x400`), `il2cpp` (`VA=0x338000`, `Raw=0x337400`), `.rdata` (`VA=0x22b3000`, `Raw=0x22b2400`) — uniform `file_off = rva - 0xC00`.
 
-### 6.2 `0 / 12` Verification Matrix on Official `v1.5.0`
+### 6.2 Verification Matrix on Official `v1.5.0` / `v1.5.0b`
 
 | # | Defect | `v1.5.0` Status | Verified `v1.5.0` RVAs / Bytes |
 | :---: | :--- | :---: | :--- |
@@ -726,18 +726,21 @@ PE section layout (`ImageBase = 0x180000000`): `.text` (`VA=0x1000`, `Raw=0x400`
 - **Unity `6000.6.12f1` 8-byte `Scene` handle (fixed in Patch `v1.5.1`)**: Disassembly of `GameObject::get_scene` (`0x1edf2d0`) and `Scene::get_name` (`0x1f2c030`: `mov rcx, qword ptr [rcx]; jmp GetNameInternal`) shows Unity `6000.6` widened `UnityEngine.SceneManagement.Scene` from 4 bytes to 8 bytes. Patch `v1.5.1` dynamically handles both 4-byte (`Unity <= 6000.3`) and 8-byte (`Unity >= 6000.6`) `Scene` structs and excludes `StartUpSceneV2`/`TitleSceneV2` from `skipOnDrop` forcing.
 - **IL2CPP Metadata `v108` vs. BepInEx 6**: Older `BepInExPack_IL2CPP 6.0.755` / Cpp2IL builds cannot yet parse metadata `v108`. Because standalone `hid.dll` uses `GameAssembly.dll`'s public runtime `il2cpp_*` C API directly (zero static metadata parser dependency), all 44 hooks activate cleanly on official game `v1.5.0`.
 
-### 6.4 Verbatim `verify_bugs.py` Output on Official `v1.5.0`
+### 6.4 Verbatim `verify_bugs.py` Output on Official `v1.5.0b`
 
 ```text
 ========================================================================
-In Falsus (v1.5.0) — Read-Only Static Disassembly Bug Verification
+In Falsus (v1.5.0b) — Read-Only Static Disassembly Bug Verification
 ========================================================================
-File size : 47,448,576 bytes
-SHA-256   : 36db4bed0b69d17ca230683d76899a363a70e7675abf4b1c5a61e555d2d38dfc
-Match     : YES (v1.5.0 / BuildID 27464125 (Unity 6000.6.12f1, metadata v108))
+File size : 47,454,720 bytes
+SHA-256   : 972e0bb6a121b1719f759bbc19741efe84026e81eeb108efc13c09b67e347b7a
+Match     : YES (v1.5.0b / BuildID 27494335 (Unity 6000.6.12f1, metadata v108))
 ImageBase : 0x180000000
 ------------------------------------------------------------------------
-[PASS] Bug #1 .. Bug #12 (STILL UNFIXED in v1.5.0)
-Summary: 12/12 checks verified against binary.
+[PASS] Bug #1 .. #3, #5 .. #12 (UNFIXED in v1.5.0b; #2/#5 burst mitigated by #4)
+[PASS] Bug #4 (FIXED BY OFFICIAL v1.5.0+: consecutive MousePosition coalescing @ 0x405345..0x40545b)
+[PASS] Bug #13 (BackgroundDiamond 1+7 & JudgementLineMeshEffect 1+7 = 16 RenderGraph passes + 8 transient RTs/frame)
+[PASS] Bug #14 (FMOD-UpdateThread _dtA 120 Hz busy-spin @ 0x36f4d0 with 0 Thread.Sleep calls, pinning 1 CPU core at 100%)
+Summary: 14/14 checks verified against binary.
 ========================================================================
 ```

@@ -5,8 +5,10 @@
 #include "config.h"
 #include "cursor_guard.h"
 #include "fmod_device_sync.h"
+#include "fmod_spin_fix.h"
 #include "il2cpp_reflect.h"
 #include "material_keyword_guard.h"
+#include "render_vfx_opt.h"
 #include "ring_coalesce.h"
 #include "rt_leak_fix.h"
 #include "video_opt.h"
@@ -66,9 +68,21 @@ struct ReflectionAnchors {
     const char* clsC2DVideoPlayer = "C2DVideoPlayer";
     const char* clsGenericMeshVideoPlayer = "GenericMeshVideoPlayer";
     const char* clsJudgementLineMeshEffect = "JudgementLineMeshEffect";
+    const char* clsBackgroundDiamond = "BackgroundDiamond";
     const char* nsGameCommonRendering = "ifapp.Game.Common.Rendering";
     const char* clsRuntimeRendererFeaturesAccess = "RuntimeRendererFeaturesAccess";
     const char* mtdSetBlur = "SetBlur";
+    const char* clsBlurFeature = "BlurRendererFeature";
+    const char* fldBlurAmount = "BlurAmount";
+    const char* clsCrtFeature = "CrtRendererFeature";
+    const char* fldCrtAmount = "CrtAmount";
+    const char* clsCaFeature = "ChromaticAberrationRendererFeature";
+    const char* fldCaStrength = "StrengthAmount";
+    const char* clsGlitchFeature = "AnalogGlitchRendererFeature";
+    const char* clsGlassFeature = "GlassEffectRendererFeature";
+    const char* mtdGetSettings = "get_Settings";
+    const char* mtdAddRenderPasses = "AddRenderPasses";
+    const char* mtdShouldRender = "ShouldRender";
     const char* mtdOnDestroy = "OnDestroy";
     const char* mtdOnDisable = "OnDisable";
 
@@ -432,7 +446,59 @@ std::atomic<uint64_t> g_stat_mat_kw_enables_skipped{0};
 std::atomic<uint64_t> g_stat_boss_vfx_rts_scaled{0};
 std::atomic<uint64_t> g_stat_fmod_device_switches{0};
 std::atomic<uint64_t> g_stat_fmod_prefs_synced{0};
+std::atomic<uint64_t> g_stat_vfx_blur_skipped{0};
+std::atomic<uint64_t> g_stat_vfx_rts_skipped{0};
+std::atomic<uint64_t> g_stat_idle_pp_skipped{0};
 ULONGLONG g_last_stats_log_ms = 0;
+
+// Layer 13: FMOD-UpdateThread 120 Hz busy-spin pacer
+using FnIfappNowTicks = int64_t (*)();
+using FnNtDelayExecution = LONG (NTAPI*)(BOOLEAN alertable, LARGE_INTEGER* delayInterval);
+FnIfappNowTicks g_orig_ifapp_now_ticks = nullptr;
+FnNtDelayExecution g_fn_nt_delay_execution = nullptr;
+std::atomic<int64_t> g_qpc_freq_hz{0};
+std::atomic<int> g_fmod_spin_hook_state{0}; // 0=uninitialized, 1=installing, 2=installed, -1=unavailable
+mousefix::FmodSpinPacer g_fmod_spin_pacer;
+
+// Layer 14: Gameplay VFX blur-pass collapse & optional half-rate cadence
+using FnRecordRenderGraph2 = void (*)(void* self, void* rg, void* frameData, void* method);
+using FnVfxBlurStep5 = void (*)(void* self, void* rg, void* passName, const void* srcTex, const void* dstTex, int32_t passIdx, void* method);
+FnRecordRenderGraph2 g_orig_diamond_rg = nullptr;
+FnRecordRenderGraph2 g_orig_jline_rg = nullptr;
+FnVfxBlurStep5 g_orig_diamond_blur = nullptr;
+FnVfxBlurStep5 g_orig_jline_blur = nullptr;
+struct alignas(16) TextureHandle16 { uint8_t bytes[16]; };
+thread_local int g_diamond_blur_idx = -1;
+thread_local int g_jline_blur_idx = -1;
+thread_local TextureHandle16 g_jline_saved_raw{};
+mousefix::VfxHalfRateCadence g_diamond_cadence;
+mousefix::VfxHalfRateCadence g_jline_cadence;
+
+// Layer 15: Lossless idle URP post-process pruning
+using FnAddRenderPasses2 = void (*)(void* self, void* renderer, const void* renderingData, void* method);
+using FnGetSettings0 = void* (*)(void* self, void* method);
+using FnShouldRender0 = uint8_t (*)(void* self, void* method);
+
+FnAddRenderPasses2 g_orig_blur_add_passes = nullptr;
+FnGetSettings0 g_fn_blur_get_settings = nullptr;
+int32_t g_off_blur_amount = -1;
+
+FnAddRenderPasses2 g_orig_crt_add_passes = nullptr;
+FnGetSettings0 g_fn_crt_get_settings = nullptr;
+int32_t g_off_crt_amount = -1;
+
+FnAddRenderPasses2 g_orig_ca_add_passes = nullptr;
+FnGetSettings0 g_fn_ca_get_settings = nullptr;
+int32_t g_off_ca_strength = -1;
+
+FnAddRenderPasses2 g_orig_glitch_add_passes = nullptr;
+FnGetSettings0 g_fn_glitch_get_settings = nullptr;
+int32_t g_off_glitch_floats[8]{};
+int g_glitch_float_count = 0;
+
+FnAddRenderPasses2 g_orig_glass_add_passes = nullptr;
+FnShouldRender0 g_fn_glass_should_render = nullptr;
+int32_t g_off_glass_pass = -1;
 
 std::atomic<bool> g_minhook_initialized{false};
 std::atomic<bool> g_init_started{false};
@@ -663,6 +729,10 @@ void MaybeLogPeriodicStats() {
     uint64_t bossRtScaled = g_stat_boss_vfx_rts_scaled.exchange(0, std::memory_order_relaxed);
     uint64_t audioSw = g_stat_fmod_device_switches.exchange(0, std::memory_order_relaxed);
     uint64_t audioPrefs = g_stat_fmod_prefs_synced.exchange(0, std::memory_order_relaxed);
+    uint64_t fmodSleeps = g_fmod_spin_pacer.DrainSleepCount();
+    uint64_t vfxBlurSkip = g_stat_vfx_blur_skipped.exchange(0, std::memory_order_relaxed);
+    uint64_t vfxRtSkip = g_stat_vfx_rts_skipped.exchange(0, std::memory_order_relaxed);
+    uint64_t idlePpSkip = g_stat_idle_pp_skipped.exchange(0, std::memory_order_relaxed);
 
     const uint32_t winFrames = g_window_frame_count;
     const double winMaxFrameMs = g_window_max_frame_ms;
@@ -674,6 +744,7 @@ void MaybeLogPeriodicStats() {
 
     if (syncS || rayS || s2rS || curV || curL || dispC || platC || visB || coalM || reaped || dispH ||
         vidCap || blurLow || rtDest || kwDis || kwEn || bossRtScaled || audioSw || audioPrefs ||
+        fmodSleeps || vfxBlurSkip || vfxRtSkip || idlePpSkip ||
         (g_cfg.log_hitch_ms > 0 && winFrames > 0)) {
         if (g_cfg.log_hitch_ms > 0) {
             PerfFixLog("[STATS %ds] skipped: SyncTransforms=%llu, Raycast=%llu, ScreenToRay=%llu, "
@@ -681,6 +752,7 @@ void MaybeLogPeriodicStats() {
                        "batched Visual=%llu | coalesced menu=%llu | reaped AudioThreads=%llu (handles=%llu) | "
                        "VideoRTsCapped=%llu, BlurHQDowngraded=%llu, LeakedRTsDestroyed=%llu | "
                        "MatKwSkipped=%llu/%llu, BossVfxRTsScaled=%llu | AudioDevSwitch=%llu (prefsSync=%llu) | "
+                       "FmodSpinSleeps=%llu, VfxBlurSkip=%llu (RTs=%llu), IdlePpSkip=%llu | "
                        "frames=%u, maxFrame=%.1fms (hitches>=%dms: %u)",
                        g_cfg.log_stats_interval_sec,
                        static_cast<unsigned long long>(syncS),
@@ -702,6 +774,10 @@ void MaybeLogPeriodicStats() {
                        static_cast<unsigned long long>(bossRtScaled),
                        static_cast<unsigned long long>(audioSw),
                        static_cast<unsigned long long>(audioPrefs),
+                       static_cast<unsigned long long>(fmodSleeps),
+                       static_cast<unsigned long long>(vfxBlurSkip),
+                       static_cast<unsigned long long>(vfxRtSkip),
+                       static_cast<unsigned long long>(idlePpSkip),
                        winFrames,
                        winMaxFrameMs,
                        g_cfg.log_hitch_ms,
@@ -711,7 +787,8 @@ void MaybeLogPeriodicStats() {
                        "CursorVis=%llu, CursorLock=%llu | cached: Display/Screen=%llu, Platform=%llu | "
                        "batched Visual=%llu | coalesced menu=%llu | reaped AudioThreads=%llu (handles=%llu) | "
                        "VideoRTsCapped=%llu, BlurHQDowngraded=%llu, LeakedRTsDestroyed=%llu | "
-                       "MatKwSkipped=%llu/%llu, BossVfxRTsScaled=%llu | AudioDevSwitch=%llu (prefsSync=%llu)",
+                       "MatKwSkipped=%llu/%llu, BossVfxRTsScaled=%llu | AudioDevSwitch=%llu (prefsSync=%llu) | "
+                       "FmodSpinSleeps=%llu, VfxBlurSkip=%llu (RTs=%llu), IdlePpSkip=%llu",
                        g_cfg.log_stats_interval_sec,
                        static_cast<unsigned long long>(syncS),
                        static_cast<unsigned long long>(rayS),
@@ -731,7 +808,11 @@ void MaybeLogPeriodicStats() {
                        static_cast<unsigned long long>(kwEn),
                        static_cast<unsigned long long>(bossRtScaled),
                        static_cast<unsigned long long>(audioSw),
-                       static_cast<unsigned long long>(audioPrefs));
+                       static_cast<unsigned long long>(audioPrefs),
+                       static_cast<unsigned long long>(fmodSleeps),
+                       static_cast<unsigned long long>(vfxBlurSkip),
+                       static_cast<unsigned long long>(vfxRtSkip),
+                       static_cast<unsigned long long>(idlePpSkip));
         }
     }
 }
@@ -1858,8 +1939,82 @@ void ExecuteFmodDeviceSwitchAction(void* rawSys,
     }
 }
 
+int64_t Hook_IfappTimeNativeNowTicks() {
+    if (g_cfg.enabled && g_cfg.fix_fmod_spin_thread) {
+        const int64_t freq = g_qpc_freq_hz.load(std::memory_order_relaxed);
+        const uint32_t tid = GetCurrentThreadId();
+        if (tid == g_fmod_spin_pacer.TrackedTid() && freq > 0) {
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            const uint32_t sleepMs = g_fmod_spin_pacer.ComputeSleepMs(tid, now.QuadPart, freq);
+            if (sleepMs > 0) {
+                if (g_fn_nt_delay_execution) {
+                    LARGE_INTEGER rel{};
+                    rel.QuadPart = -10000LL * static_cast<int64_t>(sleepMs);
+                    g_fn_nt_delay_execution(FALSE, &rel);
+                } else {
+                    Sleep(sleepMs);
+                }
+            }
+        }
+    }
+    return g_orig_ifapp_now_ticks();
+}
+
+void EnsureIfappTimeNativeHooked(bool enableImmediately) {
+    int expected = 0;
+    if (!g_fmod_spin_hook_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!g_fn_nt_delay_execution) {
+        if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+            g_fn_nt_delay_execution = reinterpret_cast<FnNtDelayExecution>(
+                GetProcAddress(ntdll, "NtDelayExecution"));
+        }
+    }
+    HMODULE timeMod = GetModuleHandleW(L"ifapp_time_native.dll");
+    if (!timeMod) {
+        // DLL not loaded yet; allow lazy retry once FMOD-UpdateThread runs.
+        g_fmod_spin_hook_state.store(0, std::memory_order_release);
+        return;
+    }
+    void* target = reinterpret_cast<void*>(GetProcAddress(timeMod, "ifapp_time_native_now_ticks"));
+    if (!target) {
+        g_fmod_spin_hook_state.store(-1, std::memory_order_release);
+        PerfFixLog("[WARN] Layer 13: ifapp_time_native_now_ticks export not found.");
+        return;
+    }
+    MH_STATUS cr = MH_CreateHook(target,
+                                 reinterpret_cast<void*>(&Hook_IfappTimeNativeNowTicks),
+                                 reinterpret_cast<void**>(&g_orig_ifapp_now_ticks));
+    if (cr != MH_OK) {
+        g_fmod_spin_hook_state.store(-1, std::memory_order_release);
+        PerfFixLog("[WARN] Layer 13: MH_CreateHook(ifapp_time_native_now_ticks) failed: %d", static_cast<int>(cr));
+        return;
+    }
+    if (enableImmediately) {
+        MH_STATUS en = MH_EnableHook(target);
+        if (en != MH_OK) {
+            g_fmod_spin_hook_state.store(-1, std::memory_order_release);
+            PerfFixLog("[WARN] Layer 13: MH_EnableHook(ifapp_time_native_now_ticks) failed: %d", static_cast<int>(en));
+            return;
+        }
+    }
+    g_fmod_spin_hook_state.store(2, std::memory_order_release);
+    PerfFixLog("[OK] Layer 13 active: hooked ifapp_time_native.dll!ifapp_time_native_now_ticks (FMOD 120 Hz spin pacer, ntDelay=%d)",
+               g_fn_nt_delay_execution ? 1 : 0);
+}
+
 int32_t Hook_FmodUpdate(void* self, void* method) {
     const int32_t result = g_orig_fmod_update(self, method);
+    if (g_cfg.enabled && g_cfg.fix_fmod_spin_thread) {
+        if (g_fmod_spin_hook_state.load(std::memory_order_acquire) == 0) {
+            EnsureIfappTimeNativeHooked(true);
+        }
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        g_fmod_spin_pacer.OnFmodUpdateComplete(GetCurrentThreadId(), now.QuadPart);
+    }
     if (!g_cfg.enabled ||
         (!g_cfg.fix_fmod_audio_device_sync && !g_cfg.fmod_auto_follow_default_device)) {
         return result;
@@ -2180,6 +2335,23 @@ void* Hook_UniversalRenderer_CreateRenderGraphTexture(void* outTextureHandle,
                                                       int32_t filterMode,
                                                       int32_t wrapMode,
                                                       void* method) {
+    const int blurMode = g_cfg.vfx_blur_mode;
+    if (g_cfg.enabled && blurMode > 0 &&
+        (g_diamond_blur_idx >= 0 || g_jline_blur_idx >= 0) &&
+        outTextureHandle && nameStr && g_object_header_size > 0) {
+        const auto* strBase = reinterpret_cast<const uint8_t*>(nameStr);
+        int32_t strLen = 0;
+        std::memcpy(&strLen, strBase + g_object_header_size, sizeof(strLen));
+        if (strLen > 0 && strLen < 256) {
+            const auto* chars = reinterpret_cast<const uint16_t*>(strBase + g_object_header_size + 4);
+            if (mousefix::IsCollapsibleVfxTransientTexName(chars, strLen)) {
+                std::memset(outTextureHandle, 0, sizeof(TextureHandle16));
+                g_stat_vfx_rts_skipped.fetch_add(1, std::memory_order_relaxed);
+                return outTextureHandle;
+            }
+        }
+    }
+
     const int bossScale = g_cfg.boss_vfx_rt_scale;
     const int judgeScale = g_cfg.judgement_vfx_rt_scale;
     if (g_cfg.enabled &&
@@ -2225,11 +2397,161 @@ void* Hook_UniversalRenderer_CreateRenderGraphTexture(void* outTextureHandle,
                                     clear, filterMode, wrapMode, method);
 }
 
+void Hook_BackgroundDiamond_RecordRG(void* self, void* rg, void* fd, void* method) {
+    const int mode = g_cfg.vfx_blur_mode;
+    if (g_cfg.enabled && mode > 0) {
+        if (!g_diamond_cadence.ShouldRenderFrame(self, mode)) {
+            g_stat_vfx_blur_skipped.fetch_add(8, std::memory_order_relaxed);
+            g_stat_vfx_rts_skipped.fetch_add(4, std::memory_order_relaxed);
+            return;
+        }
+        g_diamond_blur_idx = 0;
+        auto guard = MakeScopeExit([]() { g_diamond_blur_idx = -1; });
+        g_orig_diamond_rg(self, rg, fd, method);
+        return;
+    }
+    g_orig_diamond_rg(self, rg, fd, method);
+}
+
+void Hook_JudgementLine_RecordRG(void* self, void* rg, void* fd, void* method) {
+    const int mode = g_cfg.vfx_blur_mode;
+    if (g_cfg.enabled && mode > 0) {
+        if (!g_jline_cadence.ShouldRenderFrame(self, mode)) {
+            g_stat_vfx_blur_skipped.fetch_add(8, std::memory_order_relaxed);
+            g_stat_vfx_rts_skipped.fetch_add(4, std::memory_order_relaxed);
+            return;
+        }
+        g_jline_blur_idx = 0;
+        auto guard = MakeScopeExit([]() { g_jline_blur_idx = -1; });
+        g_orig_jline_rg(self, rg, fd, method);
+        return;
+    }
+    g_orig_jline_rg(self, rg, fd, method);
+}
+
+void Hook_BackgroundDiamond_BlurStep(void* self,
+                                     void* rg,
+                                     void* passName,
+                                     const void* srcTex,
+                                     const void* dstTex,
+                                     int32_t passIdx,
+                                     void* method) {
+    if (g_cfg.enabled && g_diamond_blur_idx >= 0) {
+        const int idx = ++g_diamond_blur_idx;
+        if (mousefix::DecideDiamondBlurStep(g_cfg.vfx_blur_mode, idx) == mousefix::VfxBlurStepAction::Skip) {
+            g_stat_vfx_blur_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    g_orig_diamond_blur(self, rg, passName, srcTex, dstTex, passIdx, method);
+}
+
+void Hook_JudgementLine_BlurStep(void* self,
+                                 void* rg,
+                                 void* passName,
+                                 const void* srcTex,
+                                 const void* dstTex,
+                                 int32_t passIdx,
+                                 void* method) {
+    if (g_cfg.enabled && g_jline_blur_idx >= 0 && srcTex && dstTex) {
+        const int idx = ++g_jline_blur_idx;
+        const mousefix::VfxBlurStepAction act = mousefix::DecideJudgementLineBlurStep(g_cfg.vfx_blur_mode, idx);
+        if (act == mousefix::VfxBlurStepAction::SaveRawAndSkip) {
+            std::memcpy(&g_jline_saved_raw, srcTex, sizeof(TextureHandle16));
+            g_stat_vfx_blur_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (act == mousefix::VfxBlurStepAction::Skip) {
+            g_stat_vfx_blur_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (act == mousefix::VfxBlurStepAction::RunWithSavedRaw) {
+            g_orig_jline_blur(self, rg, passName, &g_jline_saved_raw, dstTex, passIdx, method);
+            return;
+        }
+    }
+    g_orig_jline_blur(self, rg, passName, srcTex, dstTex, passIdx, method);
+}
+
+inline float ReadFloatFieldSafe(const void* obj, int32_t offset) {
+    float v = 0.0f;
+    std::memcpy(&v, reinterpret_cast<const uint8_t*>(obj) + offset, sizeof(v));
+    return v;
+}
+
+void Hook_Blur_AddRenderPasses(void* self, void* renderer, const void* renderingData, void* method) {
+    if (g_cfg.enabled && g_cfg.skip_idle_postprocess && self && g_fn_blur_get_settings && g_off_blur_amount >= 0) {
+        if (void* settings = g_fn_blur_get_settings(self, nullptr)) {
+            if (ReadFloatFieldSafe(settings, g_off_blur_amount) <= 0.001f) {
+                g_stat_idle_pp_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    g_orig_blur_add_passes(self, renderer, renderingData, method);
+}
+
+void Hook_Crt_AddRenderPasses(void* self, void* renderer, const void* renderingData, void* method) {
+    if (g_cfg.enabled && g_cfg.skip_idle_postprocess && self && g_fn_crt_get_settings && g_off_crt_amount >= 0) {
+        if (void* settings = g_fn_crt_get_settings(self, nullptr)) {
+            if (ReadFloatFieldSafe(settings, g_off_crt_amount) <= 0.001f) {
+                g_stat_idle_pp_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    g_orig_crt_add_passes(self, renderer, renderingData, method);
+}
+
+void Hook_Ca_AddRenderPasses(void* self, void* renderer, const void* renderingData, void* method) {
+    if (g_cfg.enabled && g_cfg.skip_idle_postprocess && self && g_fn_ca_get_settings && g_off_ca_strength >= 0) {
+        if (void* settings = g_fn_ca_get_settings(self, nullptr)) {
+            if (ReadFloatFieldSafe(settings, g_off_ca_strength) <= 0.001f) {
+                g_stat_idle_pp_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    g_orig_ca_add_passes(self, renderer, renderingData, method);
+}
+
+void Hook_Glitch_AddRenderPasses(void* self, void* renderer, const void* renderingData, void* method) {
+    if (g_cfg.enabled && g_cfg.skip_idle_postprocess && self && g_fn_glitch_get_settings && g_glitch_float_count > 0) {
+        if (void* settings = g_fn_glitch_get_settings(self, nullptr)) {
+            bool anyActive = false;
+            for (int i = 0; i < g_glitch_float_count; ++i) {
+                if (ReadFloatFieldSafe(settings, g_off_glitch_floats[i]) > 0.001f) {
+                    anyActive = true;
+                    break;
+                }
+            }
+            if (!anyActive) {
+                g_stat_idle_pp_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    g_orig_glitch_add_passes(self, renderer, renderingData, method);
+}
+
+void Hook_Glass_AddRenderPasses(void* self, void* renderer, const void* renderingData, void* method) {
+    if (g_cfg.enabled && g_cfg.skip_idle_postprocess && self && g_fn_glass_should_render && g_off_glass_pass >= 0) {
+        void* passObj = nullptr;
+        std::memcpy(&passObj, reinterpret_cast<const uint8_t*>(self) + g_off_glass_pass, sizeof(passObj));
+        if (passObj && g_fn_glass_should_render(passObj, nullptr) == 0) {
+            g_stat_idle_pp_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    g_orig_glass_add_passes(self, renderer, renderingData, method);
+}
+
 void Hook_GameScene_OnDestroy(void* self, void* method) {
-    // Clear Layer 10 Material keyword cache on song teardown so freed native Material
-    // pointers can never alias across songs.
+    // Clear Layer 10 Material keyword cache and Layer 14 half-rate warmup state on song teardown.
     FlushMaterialKeywordDisables();
     g_mat_kw_guard.Reset();
+    g_diamond_cadence.Reset();
+    g_jline_cadence.Reset();
 
     // Run vanilla OnDestroy first: if a future game update fixes this leak itself
     // and clears tracker->thread / tracker->inner, our cleanup becomes a no-op.
@@ -2516,12 +2838,13 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         g_cfg.init_timeout_sec, g_cfg.bepinex_init_timeout_sec, bepinexDetected);
 
     PerfFixLog("========================================================");
-    PerfFixLog("In Falsus Performance Patch v1.5.1 starting (%s)", GetPerfFixLoaderLabel());
+    PerfFixLog("In Falsus Performance Patch v1.6.0 starting (%s)", GetPerfFixLoaderLabel());
     PerfFixLog("Config: enabled=%d, L1_physics=%d, L2_cursor=%d, L3_display=%d (refresh=%dms), "
                "L4_menu_coalesce=%d, L5_visual_batch=%d, L6_audio_leak=%d, "
                "L7_video=%d (cap_screen=%d, max_h=%d, reduce_blur=%d), L8_rt_leak=%d, "
                "L9_fmod_dsp=%dx%d, L10_boss_kw=%d, L11_vfx_rt_scale=%d%%/%d%%, "
-               "L12_audio_sync=%d (auto_follow=%d) | hitch=%dms, grace=%dms, timeout=%ds, "
+               "L12_audio_sync=%d (auto_follow=%d), L13_fmod_spin=%d, L14_vfx_blur_mode=%d, L15_idle_pp=%d | "
+               "hitch=%dms, grace=%dms, timeout=%ds, "
                "bepinex_compat=%s (detected=%d, bepinex_timeout=%ds, post_window_grace=%dms)",
                g_cfg.enabled ? 1 : 0,
                g_cfg.fix_physics_raycast ? 1 : 0,
@@ -2543,6 +2866,9 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                g_cfg.judgement_vfx_rt_scale,
                g_cfg.fix_fmod_audio_device_sync ? 1 : 0,
                g_cfg.fmod_auto_follow_default_device ? 1 : 0,
+               g_cfg.fix_fmod_spin_thread ? 1 : 0,
+               g_cfg.vfx_blur_mode,
+               g_cfg.skip_idle_postprocess ? 1 : 0,
                g_cfg.log_hitch_ms,
                g_cfg.il2cpp_init_grace_ms,
                g_cfg.init_timeout_sec,
@@ -2562,6 +2888,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
     {
         LARGE_INTEGER freq{};
         if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            g_qpc_freq_hz.store(freq.QuadPart, std::memory_order_relaxed);
             g_qpc_ticks_to_ms = 1000.0 / static_cast<double>(freq.QuadPart);
         }
     }
@@ -2716,6 +3043,16 @@ DWORD WINAPI InitThreadProc(LPVOID) {
     void* fnMatIsLocalKwEnabled = nullptr;
     void* fnMatSetShader = nullptr;
     void* fnCreateRgTexture6 = nullptr;
+    // v1.6.0 Layers 14 & 15 targets
+    void* fnDiamondRecordRg = nullptr;
+    void* fnDiamondBlurStep = nullptr;
+    void* fnJLineRecordRg = nullptr;
+    void* fnJLineBlurStep = nullptr;
+    void* fnBlurAddPasses = nullptr;
+    void* fnCrtAddPasses = nullptr;
+    void* fnCaAddPasses = nullptr;
+    void* fnGlitchAddPasses = nullptr;
+    void* fnGlassAddPasses = nullptr;
 
     {
         ScopedIl2CppThread il2cppThreadGuard(g_il2cpp);
@@ -2871,11 +3208,76 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         if (const Il2CppImage* renderImg = g_il2cpp.FindImage(kAnchors.imgGameCommonRendering)) {
             fnSetBlur = g_il2cpp.ResolveMethodPointer(
                 renderImg, kAnchors.nsGameCommonRendering, kAnchors.clsRuntimeRendererFeaturesAccess, kAnchors.mtdSetBlur, 3);
+
+            // Layer 15: Idle URP post-process feature pruning (unobfuscated Game.Common.Rendering.dll).
+            // Settings & Pass types are nested classes, so reflect them via get_Settings return type
+            // and field-method inspection rather than top-level FindClass.
+            if (g_cfg.managed_by_host || g_cfg.skip_idle_postprocess) {
+                if (const MethodInfo* mi = g_il2cpp.FindMethodInfo(
+                        renderImg, "", kAnchors.clsBlurFeature, kAnchors.mtdGetSettings, 0)) {
+                    g_fn_blur_get_settings = reinterpret_cast<FnGetSettings0>(
+                        g_il2cpp.GetValidatedMethodPointer(mi, "BlurRendererFeature::get_Settings(0)"));
+                    Il2CppClass* settingsCls = g_il2cpp.GetMethodReturnClass(mi);
+                    g_off_blur_amount = g_il2cpp.ResolveFieldOffset(settingsCls, kAnchors.fldBlurAmount);
+                    if (g_fn_blur_get_settings && g_off_blur_amount >= 0) {
+                        fnBlurAddPasses = g_il2cpp.ResolveMethodPointer(
+                            renderImg, "", kAnchors.clsBlurFeature, kAnchors.mtdAddRenderPasses, 2);
+                    }
+                }
+
+                if (const MethodInfo* mi = g_il2cpp.FindMethodInfo(
+                        renderImg, "", kAnchors.clsCrtFeature, kAnchors.mtdGetSettings, 0)) {
+                    g_fn_crt_get_settings = reinterpret_cast<FnGetSettings0>(
+                        g_il2cpp.GetValidatedMethodPointer(mi, "CrtRendererFeature::get_Settings(0)"));
+                    Il2CppClass* settingsCls = g_il2cpp.GetMethodReturnClass(mi);
+                    g_off_crt_amount = g_il2cpp.ResolveFieldOffset(settingsCls, kAnchors.fldCrtAmount);
+                    if (g_fn_crt_get_settings && g_off_crt_amount >= 0) {
+                        fnCrtAddPasses = g_il2cpp.ResolveMethodPointer(
+                            renderImg, "", kAnchors.clsCrtFeature, kAnchors.mtdAddRenderPasses, 2);
+                    }
+                }
+
+                if (const MethodInfo* mi = g_il2cpp.FindMethodInfo(
+                        renderImg, "", kAnchors.clsCaFeature, kAnchors.mtdGetSettings, 0)) {
+                    g_fn_ca_get_settings = reinterpret_cast<FnGetSettings0>(
+                        g_il2cpp.GetValidatedMethodPointer(mi, "ChromaticAberrationRendererFeature::get_Settings(0)"));
+                    Il2CppClass* settingsCls = g_il2cpp.GetMethodReturnClass(mi);
+                    g_off_ca_strength = g_il2cpp.ResolveFieldOffset(settingsCls, kAnchors.fldCaStrength);
+                    if (g_fn_ca_get_settings && g_off_ca_strength >= 0) {
+                        fnCaAddPasses = g_il2cpp.ResolveMethodPointer(
+                            renderImg, "", kAnchors.clsCaFeature, kAnchors.mtdAddRenderPasses, 2);
+                    }
+                }
+
+                if (const MethodInfo* mi = g_il2cpp.FindMethodInfo(
+                        renderImg, "", kAnchors.clsGlitchFeature, kAnchors.mtdGetSettings, 0)) {
+                    g_fn_glitch_get_settings = reinterpret_cast<FnGetSettings0>(
+                        g_il2cpp.GetValidatedMethodPointer(mi, "AnalogGlitchRendererFeature::get_Settings(0)"));
+                    Il2CppClass* settingsCls = g_il2cpp.GetMethodReturnClass(mi);
+                    g_glitch_float_count = g_il2cpp.CollectInstanceFloatFieldOffsets(
+                        settingsCls, g_off_glitch_floats, static_cast<int>(std::size(g_off_glitch_floats)));
+                    if (g_fn_glitch_get_settings && g_glitch_float_count > 0) {
+                        fnGlitchAddPasses = g_il2cpp.ResolveMethodPointer(
+                            renderImg, "", kAnchors.clsGlitchFeature, kAnchors.mtdAddRenderPasses, 2);
+                    }
+                }
+
+                Il2CppClass* glassFeatCls = g_il2cpp.FindClass(renderImg, "", kAnchors.clsGlassFeature);
+                void* fnShouldRender = nullptr;
+                if (g_il2cpp.FindInstanceFieldWithMethod(glassFeatCls, kAnchors.mtdShouldRender, 0,
+                                                         g_off_glass_pass, fnShouldRender,
+                                                         kAnchors.clsGlassFeature)) {
+                    g_fn_glass_should_render = reinterpret_cast<FnShouldRender0>(fnShouldRender);
+                    fnGlassAddPasses = g_il2cpp.ResolveMethodPointer(
+                        renderImg, "", kAnchors.clsGlassFeature, kAnchors.mtdAddRenderPasses, 2);
+                }
+            }
         }
 
         traceFmodInit = FmodInitTraceRequested();
         const bool needAudioDeviceSync =
             g_cfg.managed_by_host || g_cfg.fix_fmod_audio_device_sync || g_cfg.fmod_auto_follow_default_device;
+        const bool needFmodUpdate = needAudioDeviceSync || g_cfg.fix_fmod_spin_thread;
         if (const Il2CppImage* fmodImg = g_il2cpp.FindImage(kAnchors.imgFmodUnity)) {
             fnFmodSetDspBuffer = g_il2cpp.ResolveMethodPointer(
                 fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetDspBufferSize, 2);
@@ -2894,6 +3296,8 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                     fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdRelease, 0);
                 fnFmodSetCallbackRaw = g_il2cpp.ResolveMethodPointer(
                     fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdSetCallbackRaw, 2);
+            }
+            if (needFmodUpdate) {
                 fnFmodUpdate = g_il2cpp.ResolveMethodPointer(
                     fmodImg, kAnchors.nsFmod, kAnchors.clsFmodSystem, kAnchors.mtdFmodUpdate, 0);
             }
@@ -2933,6 +3337,28 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                 gameImg, kAnchors.nsGameUi, kAnchors.clsGenericMeshVideoPlayer, kAnchors.mtdOnDestroy, 0);
             fnJudgeLineOnDisable = g_il2cpp.ResolveMethodPointer(
                 gameImg, "", kAnchors.clsJudgementLineMeshEffect, kAnchors.mtdOnDisable, 0);
+
+            // Layer 14: Obfuscation-proof structural reflection for BackgroundDiamond & JudgementLineMeshEffect
+            if (g_cfg.managed_by_host || g_cfg.vfx_blur_mode > 0) {
+                static constexpr const char* kRgEntryParams[2] = {"RenderGraph", "ContextContainer"};
+                static constexpr const char* kBlurStepParams[5] = {
+                    "RenderGraph", "String", "TextureHandle", "TextureHandle", "Int32"
+                };
+                Il2CppClass* diamondCls = g_il2cpp.FindClass(gameImg, "", kAnchors.clsBackgroundDiamond);
+                if (diamondCls) {
+                    fnDiamondRecordRg = g_il2cpp.ResolveUniqueMethodByParamTypeSubstrings(
+                        diamondCls, 2, kRgEntryParams, "BackgroundDiamond.RecordRG");
+                    fnDiamondBlurStep = g_il2cpp.ResolveUniqueMethodByParamTypeSubstrings(
+                        diamondCls, 5, kBlurStepParams, "BackgroundDiamond.BlurStep");
+                }
+                Il2CppClass* jlineCls = g_il2cpp.FindClass(gameImg, "", kAnchors.clsJudgementLineMeshEffect);
+                if (jlineCls) {
+                    fnJLineRecordRg = g_il2cpp.ResolveUniqueMethodByParamTypeSubstrings(
+                        jlineCls, 2, kRgEntryParams, "JudgementLineMeshEffect.RecordRG");
+                    fnJLineBlurStep = g_il2cpp.ResolveUniqueMethodByParamTypeSubstrings(
+                        jlineCls, 5, kBlurStepParams, "JudgementLineMeshEffect.BlurStep");
+                }
+            }
         }
 
         DiscoverDynamicLayouts(g_il2cpp, coreImg, gameImg, gameInputImg, miGetCursorLockMode);
@@ -3100,7 +3526,8 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         }
     }
 
-    if ((g_cfg.managed_by_host || g_cfg.boss_vfx_rt_scale < 100 || g_cfg.judgement_vfx_rt_scale < 100) &&
+    if ((g_cfg.managed_by_host || g_cfg.boss_vfx_rt_scale < 100 || g_cfg.judgement_vfx_rt_scale < 100 ||
+         g_cfg.vfx_blur_mode > 0) &&
         fnCreateRgTexture6 && g_rt_desc_size > 0) {
         if (TryCreateHook("UniversalRenderer.CreateRenderGraphTexture(RenderTextureDescriptor)", fnCreateRgTexture6,
                           reinterpret_cast<void*>(&Hook_UniversalRenderer_CreateRenderGraphTexture),
@@ -3186,6 +3613,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         }
     }
 
+    bool hookedFmodUpdate = false;
     if (installAudioDeviceSync) {
         int l12Hooks = (hookedFmodSetOutput ? 1 : 0) + (hookedFmodSetDriver ? 1 : 0) + (hookedFmodInit ? 1 : 0);
         if (fnFmodRelease && TryCreateHook("FMOD.System.release", fnFmodRelease,
@@ -3203,6 +3631,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         if (fnFmodUpdate && TryCreateHook("FMOD.System.update", fnFmodUpdate,
                                           reinterpret_cast<void*>(&Hook_FmodUpdate),
                                           reinterpret_cast<void**>(&g_orig_fmod_update))) {
+            hookedFmodUpdate = true;
             ++l12Hooks;
             ++installed;
         }
@@ -3256,6 +3685,93 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                                                  reinterpret_cast<void*>(&Hook_FmodGetDspBufferSize),
                                                  reinterpret_cast<void**>(&g_orig_fmod_get_dsp_buffer))) { ++traceHooks; ++installed; }
         PerfFixLog("[INFO] FMOD init tracing requested: registered %d/7 trace points.", traceHooks);
+    }
+
+    // Layer 13: FMOD-UpdateThread 120 Hz busy-spin fix
+    if (g_cfg.managed_by_host || g_cfg.fix_fmod_spin_thread) {
+        if (!hookedFmodUpdate && fnFmodUpdate &&
+            TryCreateHook("FMOD.System.update [L13]", fnFmodUpdate,
+                          reinterpret_cast<void*>(&Hook_FmodUpdate),
+                          reinterpret_cast<void**>(&g_orig_fmod_update))) {
+            hookedFmodUpdate = true;
+            ++installed;
+        }
+        EnsureIfappTimeNativeHooked(false);
+        if (g_fmod_spin_hook_state.load(std::memory_order_acquire) == 2) {
+            ++installed;
+        }
+    }
+
+    // Layer 14: Gameplay VFX blur-pass collapse & optional half-rate cadence
+    if (g_cfg.managed_by_host || g_cfg.vfx_blur_mode > 0) {
+        int l14Hooks = 0;
+        if (fnDiamondRecordRg && fnDiamondBlurStep) {
+            if (TryCreateHook("BackgroundDiamond.RecordRG [L14]", fnDiamondRecordRg,
+                              reinterpret_cast<void*>(&Hook_BackgroundDiamond_RecordRG),
+                              reinterpret_cast<void**>(&g_orig_diamond_rg))) {
+                ++l14Hooks;
+                ++installed;
+            }
+            if (TryCreateHook("BackgroundDiamond.BlurStep [L14]", fnDiamondBlurStep,
+                              reinterpret_cast<void*>(&Hook_BackgroundDiamond_BlurStep),
+                              reinterpret_cast<void**>(&g_orig_diamond_blur))) {
+                ++l14Hooks;
+                ++installed;
+            }
+        }
+        if (fnJLineRecordRg && fnJLineBlurStep) {
+            if (TryCreateHook("JudgementLineMeshEffect.RecordRG [L14]", fnJLineRecordRg,
+                              reinterpret_cast<void*>(&Hook_JudgementLine_RecordRG),
+                              reinterpret_cast<void**>(&g_orig_jline_rg))) {
+                ++l14Hooks;
+                ++installed;
+            }
+            if (TryCreateHook("JudgementLineMeshEffect.BlurStep [L14]", fnJLineBlurStep,
+                              reinterpret_cast<void*>(&Hook_JudgementLine_BlurStep),
+                              reinterpret_cast<void**>(&g_orig_jline_blur))) {
+                ++l14Hooks;
+                ++installed;
+            }
+        }
+        PerfFixLog("[INFO] Layer 14: VFX blur collapse registered %d/4 hooks (mode=%d).",
+                   l14Hooks, g_cfg.vfx_blur_mode);
+    }
+
+    // Layer 15: Lossless idle URP post-process feature pruning + one-shot RenderObjects audit
+    if (g_cfg.managed_by_host || g_cfg.skip_idle_postprocess) {
+        int l15Hooks = 0;
+        if (fnBlurAddPasses && TryCreateHook("BlurRendererFeature.AddRenderPasses [L15]", fnBlurAddPasses,
+                                             reinterpret_cast<void*>(&Hook_Blur_AddRenderPasses),
+                                             reinterpret_cast<void**>(&g_orig_blur_add_passes))) {
+            ++l15Hooks;
+            ++installed;
+        }
+        if (fnCrtAddPasses && TryCreateHook("CrtRendererFeature.AddRenderPasses [L15]", fnCrtAddPasses,
+                                            reinterpret_cast<void*>(&Hook_Crt_AddRenderPasses),
+                                            reinterpret_cast<void**>(&g_orig_crt_add_passes))) {
+            ++l15Hooks;
+            ++installed;
+        }
+        if (fnCaAddPasses && TryCreateHook("ChromaticAberrationRendererFeature.AddRenderPasses [L15]", fnCaAddPasses,
+                                           reinterpret_cast<void*>(&Hook_Ca_AddRenderPasses),
+                                           reinterpret_cast<void**>(&g_orig_ca_add_passes))) {
+            ++l15Hooks;
+            ++installed;
+        }
+        if (fnGlitchAddPasses && TryCreateHook("AnalogGlitchRendererFeature.AddRenderPasses [L15]", fnGlitchAddPasses,
+                                               reinterpret_cast<void*>(&Hook_Glitch_AddRenderPasses),
+                                               reinterpret_cast<void**>(&g_orig_glitch_add_passes))) {
+            ++l15Hooks;
+            ++installed;
+        }
+        if (fnGlassAddPasses && TryCreateHook("GlassEffectRendererFeature.AddRenderPasses [L15]", fnGlassAddPasses,
+                                              reinterpret_cast<void*>(&Hook_Glass_AddRenderPasses),
+                                              reinterpret_cast<void**>(&g_orig_glass_add_passes))) {
+            ++l15Hooks;
+            ++installed;
+        }
+        PerfFixLog("[INFO] Layer 15: idle post-process pruning registered %d/5 feature hooks (glitchFloats=%d).",
+                   l15Hooks, g_glitch_float_count);
     }
 
     MH_STATUS enSt = MH_EnableHook(MH_ALL_HOOKS);
@@ -3322,7 +3838,7 @@ int32_t UpdatePerfFixRuntimeConfig(const PerfFixExternalConfig* cfg) {
     ApplyExternalPerfFixConfig(*cfg, false);
     PerfFixLog("[INFO] Live runtime config updated from host: enabled=%d, L1=%d, L2=%d, L3=%d, L4=%d, L5=%d, L6=%d, "
                "L7_vid=%d(cap=%d,maxH=%d,blur=%d), L8_rt=%d, L9_dsp=%dx%d, L10_boss_kw=%d, L11_vfx_rt=%d%%/%d%%, "
-               "L12_audio=%d(auto=%d), stats=%ds, hitch=%dms",
+               "L12_audio=%d(auto=%d), L13_spin=%d, L14_vfx_blur=%d, L15_idle_pp=%d, stats=%ds, hitch=%dms",
                g_cfg.enabled ? 1 : 0,
                g_cfg.fix_physics_raycast ? 1 : 0,
                g_cfg.fix_cursor_spam ? 1 : 0,
@@ -3342,6 +3858,9 @@ int32_t UpdatePerfFixRuntimeConfig(const PerfFixExternalConfig* cfg) {
                g_cfg.judgement_vfx_rt_scale,
                g_cfg.fix_fmod_audio_device_sync ? 1 : 0,
                g_cfg.fmod_auto_follow_default_device ? 1 : 0,
+               g_cfg.fix_fmod_spin_thread ? 1 : 0,
+               g_cfg.vfx_blur_mode,
+               g_cfg.skip_idle_postprocess ? 1 : 0,
                g_cfg.log_stats_interval_sec,
                g_cfg.log_hitch_ms);
     return kPerfFixInitStarted;

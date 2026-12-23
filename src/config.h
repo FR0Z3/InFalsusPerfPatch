@@ -34,6 +34,10 @@ struct PerfFixConfig {
     // v1.5.0 Layer 12: FMOD WASAPI audio device sync & auto-follow
     bool fix_fmod_audio_device_sync = true;        // Layer 12A (default ON): fix Case 2 UI/FMOD desync + reconnect recovery
     bool fmod_auto_follow_default_device = false;  // Layer 12B (default OFF): follow Windows default WASAPI device live
+    // v1.6.0 Layers 13, 14, 15: FMOD spin thread fix, VFX blur collapse/half-rate, idle post-process pruning
+    bool fix_fmod_spin_thread = true;              // Layer 13 (default ON): eliminate 100% single-core FMOD-UpdateThread busy spin
+    int vfx_blur_mode = 0;                         // Layer 14 (default 0=Native): 1=Collapse 16->3, 2=Collapse+Half-Rate
+    bool skip_idle_postprocess = true;             // Layer 15 (default ON): prune inactive URP post-process features losslessly
     bool legacy_gameplay_coalesce_ignored = false;
     bool loaded_legacy_config_file = false;
     bool managed_by_host = false;

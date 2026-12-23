@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.6.0
+- **Layer 13 — `FMOD-UpdateThread` 120 Hz Busy-Spin Fix (Default ON, 100% Lossless)**:
+  - Disassembly of `Game.Audio.dll!_k._jG::_dtA` (`v1.5.0b @ 0x36f4d0`) proved the audio background thread polls `ifapp_time_native.dll!ifapp_time_native_now_ticks()` in a tight 120 Hz loop with **zero `Thread.Sleep`**, pinning 1 CPU core at 100% for the entire session.
+  - Hooks `FMOD.System.update` (sole caller `_dtA`) + `ifapp_time_native_now_ticks` (unobfuscated C export) to yield 1 ms slices via `NtDelayExecution` strictly on `FMOD-UpdateThread` while >1.5 ms remains before the next 8.333 ms beat — dropping thread CPU from `~100%` to `< 2%` with zero audio latency or clock impact.
+- **Layer 14 — Gameplay VFX 16-Pass Blur Collapse & Optional Half-Rate Cadence (Default OFF, `vfx_blur_mode`)**:
+  - Uses obfuscation-proof structural IL2CPP reflection (matching parameter types `(RenderGraph, ContextContainer)` and `(RenderGraph, String, TextureHandle, TextureHandle, Int32)` with zero hardcoded obfuscated names) on `BackgroundDiamond` and `JudgementLineMeshEffect`.
+  - Mode `1` (`Collapse`, default in `Integrated GPU / Laptop` preset): preserves Pass #0 base drawing (100% crisp readability), skips 13 redundant multi-pass blurs (`16 → 3` passes), and skips 8 unused transient `CreateRenderGraphTexture` allocations.
+  - Mode `2` (`Collapse + Half-Rate`, default in `Mac (CrossOver / Wine)` preset): updates the persistent VFX RenderTextures every 2nd frame (after a 2-frame warmup on song load) while keeping notes, tracks, and input at full refresh rate.
+- **Layer 15 — Lossless Idle URP Post-Process Pruning (Default ON, `skip_idle_postprocess`)**:
+  - Hooks `AddRenderPasses` on `BlurRendererFeature`, `CrtRendererFeature`, `ChromaticAberrationRendererFeature`, `AnalogGlitchRendererFeature`, and `GlassEffectRendererFeature` to skip enqueuing inactive passes when all reflected strength parameters are `0` (immediately runs on pause blur, Boss VFX, or any non-zero effect).
+  - Adds a non-invasive one-shot `RenderObjects` audit log at startup to catalog all 7 `RenderObjectsPass` names/LayerMasks safely.
+- **Official Game `v1.5.0` / `v1.5.0b` Audit Correction & `verify_bugs.py` `14/14` Upgrade**:
+  - Added full `v1.5.0b` (BuildID `27494335`) profile and Defects #13 & #14 to `scripts/verify_bugs.py` (`14/14 PASS`).
+  - Honestly corrected the `v1.5.0+` audit across all docs: upstream **substantively fixed Defect #4** (consecutive `MousePosition` coalescing in `InputManager.Update`, which also mitigates #2/#5 bursts), while leaving the remaining legacy defects plus #13 & #14 unfixed.
+- Upgraded versioned C-ABI to `v5` (160 bytes, backwards-compatible with `v1`–`v4`), updated `Config.exe` / `补丁设置.exe` Graphics tab, and added unit tests (`tests/test_v16_features.cpp`).
+
 ## 1.5.1
 - **Official Game `v1.5.0` (Unity `6000.6.12f1` / BuildID `27464125`) Full Compatibility**:
   - **Layer 7A (`UnityEngine.SceneManagement.Scene` 8-byte Handle)**: Unity `6000.6` widened `Scene` from 4 bytes (`int32_t`) to 8 bytes (`uint64_t`), causing v1.5.0's strict 4-byte reflection check to skip `VideoPlayer.skipOnDrop` resolution. Layer 7A now dynamically supports both 4-byte (`Unity <= 6000.3`) and 8-byte (`Unity >= 6000.6`) `Scene` handles at runtime with zero ABI assumptions.

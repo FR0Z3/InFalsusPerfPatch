@@ -1,6 +1,7 @@
 #pragma once
 
 #include "boss_vfx_opt.h"
+#include "render_vfx_opt.h"
 #include "video_opt.h"
 
 #include <cstdio>
@@ -24,10 +25,14 @@ struct GuiConfigValues {
     bool optimize_video_player = true;
     bool video_rt_cap_to_screen = true;
     bool fix_boss_vfx_keyword_thrash = true;
+    // v1.6.0 core lossless hardening
+    bool fix_fmod_spin_thread = true;
+    bool skip_idle_postprocess = true;
     // Audio device sync & auto-follow
     bool fix_fmod_audio_device_sync = true;
     bool fmod_auto_follow_default_device = false;
     // Optional graphics / audio buffer tuning
+    int vfx_blur_mode = 0; // 0=Native (default), 1=Collapse 16->3, 2=Collapse+Half-Rate
     int video_rt_max_height = 0;
     bool reduce_post_process_blur = false;
     int boss_vfx_rt_scale = 100;
@@ -51,22 +56,25 @@ struct GuiConfigValues {
     }
 
     bool IsLeakLayersEnabled() const {
-        return fix_audio_thread_leak || fix_rt_leak;
+        return fix_audio_thread_leak || fix_rt_leak || fix_fmod_spin_thread;
     }
 
     void SetLeakLayersEnabled(bool on) {
         fix_audio_thread_leak = on;
         fix_rt_leak = on;
+        fix_fmod_spin_thread = on;
     }
 
     bool IsVideoLosslessEnabled() const {
-        return optimize_video_player || video_rt_cap_to_screen || fix_boss_vfx_keyword_thrash;
+        return optimize_video_player || video_rt_cap_to_screen || fix_boss_vfx_keyword_thrash ||
+               skip_idle_postprocess;
     }
 
     void SetVideoLosslessEnabled(bool on) {
         optimize_video_player = on;
         video_rt_cap_to_screen = on;
         fix_boss_vfx_keyword_thrash = on;
+        skip_idle_postprocess = on;
     }
 };
 
@@ -87,12 +95,14 @@ inline GuiConfigValues MakeGuiPreset(GuiPreset preset) {
             v.fmod_auto_follow_default_device = true;
             break;
         case GuiPreset::LowSpecGpu:
+            v.vfx_blur_mode = 1;
             v.boss_vfx_rt_scale = 75;
             v.judgement_vfx_rt_scale = 75;
             v.video_rt_max_height = 720;
             v.reduce_post_process_blur = true;
             break;
         case GuiPreset::MacCrossOverWine:
+            v.vfx_blur_mode = 2;
             v.fmod_dsp_buffer_length = 512;
             v.fmod_dsp_num_buffers = 4;
             v.boss_vfx_rt_scale = 75;
@@ -111,6 +121,7 @@ inline int MatchGuiPreset(const GuiConfigValues& cfg) {
             cfg.IsVideoLosslessEnabled() == p.IsVideoLosslessEnabled() &&
             cfg.fix_fmod_audio_device_sync == p.fix_fmod_audio_device_sync &&
             cfg.fmod_auto_follow_default_device == p.fmod_auto_follow_default_device &&
+            cfg.vfx_blur_mode == p.vfx_blur_mode &&
             cfg.video_rt_max_height == p.video_rt_max_height &&
             cfg.reduce_post_process_blur == p.reduce_post_process_blur &&
             cfg.boss_vfx_rt_scale == p.boss_vfx_rt_scale &&
@@ -223,6 +234,9 @@ inline GuiConfigValues ParseGuiConfigIni(const std::string& content) {
         else if (key == "fix_boss_vfx_keyword_thrash") cfg.fix_boss_vfx_keyword_thrash = detail::ParseIniBool(val, true);
         else if (key == "fix_fmod_audio_device_sync") cfg.fix_fmod_audio_device_sync = detail::ParseIniBool(val, true);
         else if (key == "fmod_auto_follow_default_device") cfg.fmod_auto_follow_default_device = detail::ParseIniBool(val, false);
+        else if (key == "fix_fmod_spin_thread") cfg.fix_fmod_spin_thread = detail::ParseIniBool(val, true);
+        else if (key == "vfx_blur_mode") cfg.vfx_blur_mode = ClampVfxBlurMode(detail::ParseIniInt(val, 0));
+        else if (key == "skip_idle_postprocess") cfg.skip_idle_postprocess = detail::ParseIniBool(val, true);
         else if (key == "video_rt_max_height") cfg.video_rt_max_height = ClampVideoMaxHeight(detail::ParseIniInt(val, 0));
         else if (key == "reduce_post_process_blur") cfg.reduce_post_process_blur = detail::ParseIniBool(val, false);
         else if (key == "boss_vfx_rt_scale") cfg.boss_vfx_rt_scale = ClampBossVfxRtScale(detail::ParseIniInt(val, 100));
@@ -256,6 +270,9 @@ inline std::vector<std::pair<std::string, std::string>> SerializeGuiConfigKeyVal
         {"judgement_vfx_rt_scale", detail::IntToString(ClampBossVfxRtScale(cfg.judgement_vfx_rt_scale))},
         {"fix_fmod_audio_device_sync", bstr(cfg.fix_fmod_audio_device_sync)},
         {"fmod_auto_follow_default_device", bstr(cfg.fmod_auto_follow_default_device)},
+        {"fix_fmod_spin_thread", bstr(cfg.fix_fmod_spin_thread)},
+        {"vfx_blur_mode", detail::IntToString(ClampVfxBlurMode(cfg.vfx_blur_mode))},
+        {"skip_idle_postprocess", bstr(cfg.skip_idle_postprocess)},
         {"log_enabled", bstr(cfg.log_enabled)},
     };
 }
@@ -267,7 +284,7 @@ inline std::string UpdateGuiConfigIni(const std::string& existingContent, const 
     if (existingContent.empty()) {
         std::string out;
         out.reserve(512);
-        out += "; In Falsus Performance Patch v1.5.1 Configuration\r\n";
+        out += "; In Falsus Performance Patch v1.6.0 Configuration\r\n";
         out += "[General]\r\n";
         for (const auto& kv : kvList) {
             out += kv.first;
