@@ -168,7 +168,10 @@ struct ReflectionAnchors {
     const char* mtdVpPrepare = "Prepare";
     const char* mtdVpPlay = "Play";
     const char* mtdVpGetClip = "get_clip";
+    const char* mtdVpGetSource = "get_source";
+    const char* mtdVpGetLooping = "get_isLooping";
     const char* mtdVpGetSkipOnDrop = "get_skipOnDrop";
+    const char* mtdVpCanSetSkipOnDrop = "get_canSetSkipOnDrop";
     const char* mtdVpSetSkipOnDrop = "set_skipOnDrop";
 
     const char* clsTransform = "Transform";
@@ -259,7 +262,8 @@ using FnComponentGetGameObject = void* (*)(void* self, const MethodInfo* method)
 using FnGameObjectGetScene32 = Il2CppScene32 (*)(void* self, const MethodInfo* method);
 using FnGameObjectGetScene64 = Il2CppScene64 (*)(void* self, const MethodInfo* method);
 using FnSceneGetName = Il2CppString* (*)(const void* self, const MethodInfo* method);
-using FnVpGetSkipOnDrop = uint8_t (*)(void* self, void* method);
+using FnVpGetBool = uint8_t (*)(void* self, void* method);
+using FnVpGetSource = int32_t (*)(void* self, const MethodInfo* method);
 using FnVpSetSkipOnDrop = void (*)(void* self, uint8_t value, void* method);
 using FnSetBlur3 = void (*)(void* self, int32_t layerIndex, float blurAmount, uint8_t isHigherResolution, void* method);
 using FnFmodSetDspBufferSize = int32_t (*)(void* selfPtr, uint32_t bufferLength, int32_t numBuffers, void* method);
@@ -337,7 +341,11 @@ using FnVpGetClip = void* (*)(void* self, const MethodInfo* method);
 using FnObjectGetName = Il2CppString* (*)(void* self, const MethodInfo* method);
 FnVpGetClip g_fn_vp_get_clip = nullptr;
 FnObjectGetName g_fn_object_get_name = nullptr;
-FnVpGetSkipOnDrop g_fn_vp_get_skip_on_drop = nullptr;
+FnVpGetBool g_fn_vp_get_skip_on_drop = nullptr;
+FnVpGetBool g_fn_vp_can_set_skip_on_drop = nullptr;
+FnVpGetBool g_fn_vp_get_looping = nullptr;
+FnVpGetSource g_fn_vp_get_source = nullptr;
+int32_t g_vp_clip_source = -1; // only used when the enum and getter were both resolved
 FnVpSetSkipOnDrop g_fn_vp_set_skip_on_drop = nullptr;
 FnMreSlimSet g_fn_mre_set = nullptr;
 FnThreadJoinMs g_fn_thread_join_ms = nullptr;
@@ -371,6 +379,9 @@ thread_local int g_in_input_event = 0;
 thread_local bool g_physics_synced_this_frame = false;
 thread_local mousefix::VisualBatch g_visual_batch{};
 thread_local mousefix::CursorDedupGuard g_cursor_guard{};
+// Display/Screen caching is only beneficial on the locked gameplay input path.
+// Unlocked title/menu high-rate mouse input executes these getters far more often.
+thread_local int g_display_cache_locked = -1;
 thread_local mousefix::MaterialKeywordGuard g_mat_kw_guard{};
 
 // Cached Display / Screen / RuntimePlatform metrics
@@ -395,10 +406,34 @@ struct FrameProfileSnapshot {
     int64_t flushQpc = 0;
     int64_t inputSysQpc = 0;
     int64_t cursorQpc = 0;
+    int64_t postLogQpc = 0;
     uint32_t cursorRealCalls = 0;
     uint32_t mouseEvents = 0;
     bool locked = false;
     int focused = -1;
+};
+
+struct PendingDiagnosticLogs {
+    bool hitch = false;
+    bool focus = false;
+    bool lock = false;
+    double frameMs = 0.0;
+    double imUpdateMs = 0.0;
+    double inputSysMs = 0.0;
+    double refreshMs = 0.0;
+    double flushMs = 0.0;
+    double cursorMs = 0.0;
+    double outsideMs = 0.0;
+    uint32_t cursorCalls = 0;
+    uint32_t mouseEvents = 0;
+    int locked = 0;
+    int focused = 0;
+    int oldFocus = 0;
+    int newFocus = 0;
+    int focusLocked = 0;
+    int oldLock = 0;
+    int newLock = 0;
+    int lockFocused = 0;
 };
 
 thread_local FrameProfileSnapshot g_prev_frame{};
@@ -667,22 +702,32 @@ bool IsGameplayCursorLocked() {
 void RefreshDisplayAndScreenCache() {
     if (!g_cfg.cache_display_metrics) return;
 
-    const int32_t sw = g_orig_screen_get_width ? g_orig_screen_get_width(nullptr) : 0;
-    const int32_t sh = g_orig_screen_get_height ? g_orig_screen_get_height(nullptr) : 0;
-    const int32_t prevSw = g_cached_screen_w.load(std::memory_order_relaxed);
-    const int32_t prevSh = g_cached_screen_h.load(std::memory_order_relaxed);
-    const bool resized = (sw != prevSw || sh != prevSh);
-    if (sw > 0 && sh > 0) {
-        g_cached_screen_w.store(sw, std::memory_order_relaxed);
-        g_cached_screen_h.store(sh, std::memory_order_relaxed);
-    }
-
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG refreshIntervalMs = static_cast<ULONGLONG>(g_cfg.display_cache_refresh_ms);
-    if (resized ||
+    const bool screenMissing = g_cached_screen_w.load(std::memory_order_relaxed) <= 0 ||
+                               g_cached_screen_h.load(std::memory_order_relaxed) <= 0;
+    const bool due = g_last_display_refresh_ms == 0 ||
+                     (now - g_last_display_refresh_ms) >= refreshIntervalMs;
+    if (!screenMissing && !due) return;
+    // Poll native Screen/Display metrics at display_cache_refresh_ms, not every frame.
+    g_display_cache_locked = IsGameplayCursorLocked() ? 1 : 0;
+
+    bool resized = false;
+    if (screenMissing || due) {
+        const int32_t sw = g_orig_screen_get_width ? g_orig_screen_get_width(nullptr) : 0;
+        const int32_t sh = g_orig_screen_get_height ? g_orig_screen_get_height(nullptr) : 0;
+        const int32_t prevSw = g_cached_screen_w.load(std::memory_order_relaxed);
+        const int32_t prevSh = g_cached_screen_h.load(std::memory_order_relaxed);
+        resized = (sw > 0 && sh > 0 && (sw != prevSw || sh != prevSh));
+        if (sw > 0 && sh > 0) {
+            g_cached_screen_w.store(sw, std::memory_order_relaxed);
+            g_cached_screen_h.store(sh, std::memory_order_relaxed);
+        }
+    }
+
+    if (resized || due ||
         g_cached_sys_w.load(std::memory_order_relaxed) <= 0 ||
-        g_cached_sys_h.load(std::memory_order_relaxed) <= 0 ||
-        (now - g_last_display_refresh_ms) >= refreshIntervalMs) {
+        g_cached_sys_h.load(std::memory_order_relaxed) <= 0) {
         if (g_orig_display_get_main && g_orig_display_get_sys_width && g_orig_display_get_sys_height) {
             void* mainDisp = g_orig_display_get_main(nullptr);
             if (mainDisp) {
@@ -697,10 +742,14 @@ void RefreshDisplayAndScreenCache() {
             }
         }
     }
+    if (due && g_last_display_refresh_ms == 0) {
+        // Display hooks are not resolved yet; throttle the Screen refresh as well.
+        g_last_display_refresh_ms = now;
+    }
 }
 
 void MaybeLogPeriodicStats() {
-    if (!g_cfg.log_enabled || g_cfg.log_stats_interval_sec <= 0) return;
+    if (!g_cfg.log_enabled || !g_cfg.noisy_logging || g_cfg.log_stats_interval_sec <= 0) return;
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG intervalMs = static_cast<ULONGLONG>(g_cfg.log_stats_interval_sec) * 1000ULL;
     if (g_last_stats_log_ms == 0) {
@@ -892,10 +941,13 @@ void Hook_InputManager_Update(void* self, void* method) {
         return;
     }
 
-    const bool profileFrame = (g_cfg.log_hitch_ms > 0 && g_in_input_update == 0);
+    const bool profileFrame = (g_cfg.log_enabled && g_cfg.noisy_logging &&
+                               g_cfg.log_hitch_ms > 0 && g_in_input_update == 0);
+    const bool deferredLogging = g_cfg.exclude_logging_from_timing;
     int64_t t0 = 0;
     int curFocused = -1;
     bool curLocked = false;
+    PendingDiagnosticLogs pending;
     if (g_in_input_update == 0 && g_fn_app_get_is_focused) {
         curFocused = g_fn_app_get_is_focused(nullptr) ? 1 : 0;
         g_cursor_guard.OnFocusSample(curFocused);
@@ -905,7 +957,9 @@ void Hook_InputManager_Update(void* self, void* method) {
         curLocked = IsGameplayCursorLocked();
 
         if (g_prev_frame.valid) {
-            const double frameMs = QpcTicksToMs(t0 - g_prev_frame.startQpc);
+            const int64_t excludedLogQpc = deferredLogging ? g_prev_frame.postLogQpc : 0;
+            const int64_t frameTicks = t0 - g_prev_frame.startQpc - excludedLogQpc;
+            const double frameMs = QpcTicksToMs(frameTicks > 0 ? frameTicks : 0);
             ++g_window_frame_count;
             if (frameMs > g_window_max_frame_ms) {
                 g_window_max_frame_ms = frameMs;
@@ -919,33 +973,64 @@ void Hook_InputManager_Update(void* self, void* method) {
                     const double refreshMs = QpcTicksToMs(g_prev_frame.refreshQpc);
                     const double flushMs = QpcTicksToMs(g_prev_frame.flushQpc);
                     const double cursorMs = QpcTicksToMs(g_prev_frame.cursorQpc);
-                    const double outsideMs = QpcTicksToMs(t0 - g_prev_frame.endQpc);
-                    PerfFixLog("[HITCH] frame=%.1fms (imUpdate=%.2fms [inputSys=%.2fms], refresh=%.2fms, "
-                               "flush=%.2fms, outside=%.1fms, cursor=%.2fms/%u) | pkts=%u, locked=%d, focused=%d",
-                               frameMs, imUpdateMs, inputSysMs, refreshMs, flushMs, outsideMs,
-                               cursorMs, g_prev_frame.cursorRealCalls, g_prev_frame.mouseEvents,
-                               g_prev_frame.locked ? 1 : 0, g_prev_frame.focused);
+                    const int64_t outsideTicks = t0 - g_prev_frame.endQpc - excludedLogQpc;
+                    const double outsideMs = QpcTicksToMs(outsideTicks > 0 ? outsideTicks : 0);
+                    if (deferredLogging) {
+                        pending.hitch = true;
+                        pending.frameMs = frameMs;
+                        pending.imUpdateMs = imUpdateMs;
+                        pending.inputSysMs = inputSysMs;
+                        pending.refreshMs = refreshMs;
+                        pending.flushMs = flushMs;
+                        pending.cursorMs = cursorMs;
+                        pending.outsideMs = outsideMs;
+                        pending.cursorCalls = g_prev_frame.cursorRealCalls;
+                        pending.mouseEvents = g_prev_frame.mouseEvents;
+                        pending.locked = g_prev_frame.locked ? 1 : 0;
+                        pending.focused = g_prev_frame.focused;
+                    } else {
+                        PerfFixLog("[HITCH] frame=%.1fms (imUpdate=%.2fms [inputSys=%.2fms], refresh=%.2fms, "
+                                   "flush=%.2fms, outside=%.1fms, cursor=%.2fms/%u) | pkts=%u, locked=%d, focused=%d",
+                                   frameMs, imUpdateMs, inputSysMs, refreshMs, flushMs, outsideMs,
+                                   cursorMs, g_prev_frame.cursorRealCalls, g_prev_frame.mouseEvents,
+                                   g_prev_frame.locked ? 1 : 0, g_prev_frame.focused);
+                    }
                 }
             }
         }
 
         if (curFocused >= 0 && curFocused != g_last_is_focused) {
             if (g_last_is_focused >= 0) {
-                PerfFixLog("[FOCUS] Application.isFocused: %d -> %d (locked=%d)",
-                           g_last_is_focused, curFocused, curLocked ? 1 : 0);
+                if (deferredLogging) {
+                    pending.focus = true;
+                    pending.oldFocus = g_last_is_focused;
+                    pending.newFocus = curFocused;
+                    pending.focusLocked = curLocked ? 1 : 0;
+                } else {
+                    PerfFixLog("[FOCUS] Application.isFocused: %d -> %d (locked=%d)",
+                               g_last_is_focused, curFocused, curLocked ? 1 : 0);
+                }
             }
             g_last_is_focused = curFocused;
         }
         const int curLockedInt = curLocked ? 1 : 0;
         if (curLockedInt != g_last_cursor_locked) {
             if (g_last_cursor_locked >= 0) {
-                PerfFixLog("[LOCK] CursorLockMode.Locked: %d -> %d (focused=%d)",
-                           g_last_cursor_locked, curLockedInt, curFocused);
+                if (deferredLogging) {
+                    pending.lock = true;
+                    pending.oldLock = g_last_cursor_locked;
+                    pending.newLock = curLockedInt;
+                    pending.lockFocused = curFocused;
+                } else {
+                    PerfFixLog("[LOCK] CursorLockMode.Locked: %d -> %d (focused=%d)",
+                               g_last_cursor_locked, curLockedInt, curFocused);
+                }
             }
             g_last_cursor_locked = curLockedInt;
         }
     }
 
+    const int64_t refreshStart = (profileFrame && deferredLogging) ? QueryQpcNow() : 0;
     RefreshDisplayAndScreenCache();
     const int64_t t1 = profileFrame ? QueryQpcNow() : 0;
 
@@ -988,7 +1073,7 @@ void Hook_InputManager_Update(void* self, void* method) {
         g_prev_frame.valid = true;
         g_prev_frame.startQpc = t0;
         g_prev_frame.endQpc = t3;
-        g_prev_frame.refreshQpc = t1 - t0;
+        g_prev_frame.refreshQpc = deferredLogging ? (t1 - refreshStart) : (t1 - t0);
         g_prev_frame.imUpdateQpc = t2 - t1;
         g_prev_frame.flushQpc = t3 - t2;
         g_prev_frame.inputSysQpc = g_frame_input_sys_qpc;
@@ -997,14 +1082,38 @@ void Hook_InputManager_Update(void* self, void* method) {
         g_prev_frame.mouseEvents = g_frame_mouse_events;
         g_prev_frame.locked = curLocked;
         g_prev_frame.focused = curFocused;
+        g_prev_frame.postLogQpc = 0;
 
         g_frame_input_sys_qpc = 0;
         g_frame_cursor_qpc = 0;
         g_frame_cursor_real_calls = 0;
         g_frame_mouse_events = 0;
+
+        if (deferredLogging) {
+            const int64_t logStart = QueryQpcNow();
+            if (pending.hitch) {
+                PerfFixLog("[HITCH] frame=%.1fms (imUpdate=%.2fms [inputSys=%.2fms], refresh=%.2fms, "
+                           "flush=%.2fms, outside=%.1fms, cursor=%.2fms/%u) | pkts=%u, locked=%d, focused=%d",
+                           pending.frameMs, pending.imUpdateMs, pending.inputSysMs, pending.refreshMs,
+                           pending.flushMs, pending.outsideMs, pending.cursorMs, pending.cursorCalls,
+                           pending.mouseEvents, pending.locked, pending.focused);
+            }
+            if (pending.focus) {
+                PerfFixLog("[FOCUS] Application.isFocused: %d -> %d (locked=%d)",
+                           pending.oldFocus, pending.newFocus, pending.focusLocked);
+            }
+            if (pending.lock) {
+                PerfFixLog("[LOCK] CursorLockMode.Locked: %d -> %d (focused=%d)",
+                           pending.oldLock, pending.newLock, pending.lockFocused);
+            }
+            MaybeLogPeriodicStats();
+            g_prev_frame.postLogQpc = QueryQpcNow() - logStart;
+        }
     }
 
-    MaybeLogPeriodicStats();
+    if (!profileFrame || !deferredLogging) {
+        MaybeLogPeriodicStats();
+    }
 }
 
 void Hook_InputSystem_Update(void* method) {
@@ -1135,6 +1244,9 @@ void Hook_Cursor_set_visible(uint8_t value, void* method) {
 }
 
 void Hook_Cursor_set_lockState(int32_t value, void* method) {
+    if (g_cursor_mode_locked_valid) {
+        g_display_cache_locked = (value == g_cursor_mode_locked) ? 1 : 0;
+    }
     if (g_cfg.enabled && g_cfg.fix_cursor_spam && g_orig_cursor_get_lock_state) {
         if (g_in_input_update == 0 && g_fn_app_get_is_focused) {
             g_cursor_guard.OnFocusSample(g_fn_app_get_is_focused(nullptr) ? 1 : 0);
@@ -1157,6 +1269,7 @@ void Hook_Cursor_set_lockState(int32_t value, void* method) {
 
 void* Hook_Display_get_main(void* method) {
     if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         void* cached = g_cached_main_display.load(std::memory_order_relaxed);
         if (cached != nullptr) {
@@ -1175,6 +1288,7 @@ int32_t Hook_Display_get_systemWidth(void* self, void* method) {
     void* mainDisp = g_cached_main_display.load(std::memory_order_relaxed);
     const bool isMainDisplay = (mainDisp != nullptr && self == mainDisp);
     if (g_cfg.enabled && g_cfg.cache_display_metrics && isMainDisplay &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_sys_w.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -1196,6 +1310,7 @@ int32_t Hook_Display_get_systemHeight(void* self, void* method) {
     void* mainDisp = g_cached_main_display.load(std::memory_order_relaxed);
     const bool isMainDisplay = (mainDisp != nullptr && self == mainDisp);
     if (g_cfg.enabled && g_cfg.cache_display_metrics && isMainDisplay &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_sys_h.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -1215,6 +1330,7 @@ int32_t Hook_Display_get_systemHeight(void* self, void* method) {
 
 int32_t Hook_Screen_get_width(void* method) {
     if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_screen_w.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -1229,6 +1345,7 @@ int32_t Hook_Screen_get_width(void* method) {
 
 int32_t Hook_Screen_get_height(void* method) {
     if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_screen_h.load(std::memory_order_relaxed);
         if (cached > 0) {
@@ -1243,6 +1360,7 @@ int32_t Hook_Screen_get_height(void* method) {
 
 int32_t Hook_Application_get_platform(void* method) {
     if (g_cfg.enabled && g_cfg.cache_display_metrics &&
+        g_display_cache_locked > 0 &&
         (g_in_input_event > 0 || g_in_input_update > 0)) {
         const int32_t cached = g_cached_platform.load(std::memory_order_relaxed);
         if (cached >= 0) {
@@ -1391,6 +1509,11 @@ void* Hook_Component_get_transform(void* self, void* method) {
     return g_orig_component_get_transform(self, method);
 }
 
+mousefix::BgaOptions GetBgaOptions() {
+    return {g_cfg.disable_reveal_frame_skipping, g_cfg.disable_bga_intro_frame_skipping,
+            g_cfg.disable_dive_records_frame_skipping};
+}
+
 void EnsureVideoSkipOnDrop(void* videoPlayer) {
     if (!g_cfg.enabled || !g_cfg.optimize_video_player || !g_fn_vp_set_skip_on_drop ||
         !g_fn_component_get_game_object || !g_fn_game_object_get_scene || !g_fn_scene_get_name ||
@@ -1414,6 +1537,34 @@ void EnsureVideoSkipOnDrop(void* videoPlayer) {
     const auto* clipNameString = IsUnityObjectAlive(clip) ? g_fn_object_get_name(clip, nullptr) : nullptr;
     const auto sceneName = g_il2cpp.ReadString(sceneNameString);
     const auto clipName = g_il2cpp.ReadString(clipNameString);
+    const bool title = mousefix::ShouldDisableTitleFrameSkipping(g_cfg.disable_title_frame_skipping, sceneName, clipName);
+    const auto bga = mousefix::SelectBgaExperiment(GetBgaOptions(), sceneName, clipName);
+    if (bga != mousefix::BgaExperiment::None) {
+        // A URL player can retain a clip reference. Do not write either value if
+        // the actual source or looping mode cannot confirm the expected role.
+        const bool expectLoop = bga == mousefix::BgaExperiment::RevealLoop || bga == mousefix::BgaExperiment::DiveRecordsLoop;
+        if (!g_fn_vp_get_source || !g_fn_vp_get_looping ||
+            g_fn_vp_get_source(videoPlayer, nullptr) != g_vp_clip_source ||
+            g_fn_vp_get_looping(videoPlayer, nullptr) != static_cast<uint8_t>(expectLoop)) {
+            return;
+        }
+    }
+    if (title || bga != mousefix::BgaExperiment::None) {
+        // Capability can differ before Prepare and Play. Never guess or force
+        // a repair seek; a later Play can retry a previously unsupported write.
+        if (!g_fn_vp_get_skip_on_drop || !g_fn_vp_can_set_skip_on_drop ||
+            !g_fn_vp_get_skip_on_drop(videoPlayer, nullptr) || !g_fn_vp_can_set_skip_on_drop(videoPlayer, nullptr)) {
+            return;
+        }
+        g_fn_vp_set_skip_on_drop(videoPlayer, 0, nullptr);
+        const bool stillSkipping = g_fn_vp_get_skip_on_drop(videoPlayer, nullptr) != 0;
+        const char* role = title ? "title" :
+                           bga == mousefix::BgaExperiment::DiveRecordsLoop ? "Dive Records loop" :
+                           bga == mousefix::BgaExperiment::Intro ? "BGA intro" : "reveal loop";
+        PerfFixLog(stillSkipping ? "[WARN] Layer 7A: %s skipOnDrop still true after request."
+                                 : "[OK] Layer 7A: %s skipOnDrop true -> false (immediate readback).", role);
+        return;
+    }
     if (!mousefix::CanForceVideoSkipOnDrop(sceneName, clipName)) {
         return;
     }
@@ -3174,10 +3325,51 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                 videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpPrepare, 0);
             fnVpPlay = g_il2cpp.ResolveMethodPointer(
                 videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpPlay, 0);
-            g_fn_vp_get_skip_on_drop = reinterpret_cast<FnVpGetSkipOnDrop>(
+            g_fn_vp_get_skip_on_drop = reinterpret_cast<FnVpGetBool>(
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetSkipOnDrop, 0));
             g_fn_vp_set_skip_on_drop = reinterpret_cast<FnVpSetSkipOnDrop>(
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpSetSkipOnDrop, 1));
+
+            g_fn_vp_can_set_skip_on_drop = nullptr;
+            g_fn_vp_get_looping = nullptr;
+            g_fn_vp_get_source = nullptr;
+            const bool bgaRequested = GetBgaOptions().Any();
+            if (g_cfg.disable_title_frame_skipping || bgaRequested) {
+                const MethodInfo* canSet = g_il2cpp.FindMethodInfo(
+                    videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpCanSetSkipOnDrop, 0);
+                const MethodInfo* getSkip = g_il2cpp.FindMethodInfo(
+                    videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetSkipOnDrop, 0);
+                Il2CppClass* boolClass = g_il2cpp.FindClass(g_il2cpp.GetCorlib(), "System", "Boolean");
+                if (boolClass && canSet && getSkip && g_il2cpp.GetMethodReturnClass(canSet) == boolClass &&
+                    g_il2cpp.GetMethodReturnClass(getSkip) == boolClass && g_fn_vp_set_skip_on_drop &&
+                    g_il2cpp.ResolveMethodByFirstParamType(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer,
+                        kAnchors.mtdVpSetSkipOnDrop, 1, "System.Boolean") == reinterpret_cast<void*>(g_fn_vp_set_skip_on_drop)) {
+                    g_fn_vp_can_set_skip_on_drop = reinterpret_cast<FnVpGetBool>(
+                        g_il2cpp.GetValidatedMethodPointer(canSet, "VideoPlayer.get_canSetSkipOnDrop"));
+                }
+                if (!g_fn_vp_can_set_skip_on_drop || !g_fn_vp_get_skip_on_drop || !g_fn_vp_set_skip_on_drop) {
+                    PerfFixLog("[WARN] Layer 7A: incomplete skipOnDrop accessors; video experiments inactive.");
+                }
+                if (bgaRequested) {
+                    const MethodInfo* looping = g_il2cpp.FindMethodInfo(
+                        videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetLooping, 0);
+                    const MethodInfo* source = g_il2cpp.FindMethodInfo(
+                        videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetSource, 0);
+                    Il2CppClass* sourceClass = g_il2cpp.FindClass(videoImg, kAnchors.nsUnityVideo, "VideoSource");
+                    if (boolClass && looping && g_il2cpp.GetMethodReturnClass(looping) == boolClass &&
+                        sourceClass && source && g_il2cpp.GetMethodReturnClass(source) == sourceClass &&
+                        g_il2cpp.GetArrayElementSize(sourceClass) == sizeof(int32_t) &&
+                        g_il2cpp.ResolveEnumInt32(sourceClass, "VideoClip", g_vp_clip_source)) {
+                        g_fn_vp_get_looping = reinterpret_cast<FnVpGetBool>(
+                            g_il2cpp.GetValidatedMethodPointer(looping, "VideoPlayer.get_isLooping"));
+                        g_fn_vp_get_source = reinterpret_cast<FnVpGetSource>(
+                            g_il2cpp.GetValidatedMethodPointer(source, "VideoPlayer.get_source"));
+                    }
+                    if (!g_fn_vp_get_looping || !g_fn_vp_get_source) {
+                        PerfFixLog("[WARN] Layer 7A: cannot verify clip source/looping; BGA experiments inactive.");
+                    }
+                }
+            }
 
             g_fn_vp_get_clip = reinterpret_cast<FnVpGetClip>(
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetClip, 0));
@@ -3867,7 +4059,6 @@ int32_t UpdatePerfFixRuntimeConfig(const PerfFixExternalConfig* cfg) {
 }
 
 void ShutdownPerfFix() {
-    ClearPerfFixLogCallback();
     g_stop_init.store(true, std::memory_order_release);
     if (g_init_thread) {
         WaitForSingleObject(g_init_thread, 2000);
@@ -3879,9 +4070,10 @@ void ShutdownPerfFix() {
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
     }
+    ClosePerfFixLog();
+    ClearPerfFixLogCallback();
     if (g_instance_event) {
         CloseHandle(g_instance_event);
         g_instance_event = nullptr;
     }
-    ClosePerfFixLog();
 }

@@ -16,7 +16,7 @@ public sealed class Plugin : BasePlugin
     public const string PluginName = "In Falsus Performance Patch";
     public const string PluginVersion = "1.6.0";
 
-    private const uint NativeApiVersion = 5;
+    private const uint NativeApiVersion = 6;
     private const int InitStarted = 0;
     private const int InitAlreadyActive = 1;
 
@@ -69,6 +69,15 @@ public sealed class Plugin : BasePlugin
         public int VfxBlurMode;
         public int SkipIdlePostProcess;
         public int ReservedV5Pad;
+        // API v6 (this PR): playback experiments & diagnostic controls
+        public int DisableTitleFrameSkipping;
+        public int DisableRevealFrameSkipping;
+        public int DisableBgaIntroFrameSkipping;
+        public int DisableDiveRecordsFrameSkipping;
+        public int ExcludeLoggingFromTiming;
+        public int NoisyLogging;
+        public int ReservedV6Pad0;
+        public int ReservedV6Pad1;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -100,6 +109,10 @@ public sealed class Plugin : BasePlugin
     private ConfigEntry<bool> _batchGameplayVisuals = null!;
     private ConfigEntry<bool> _fixAudioThreadLeak = null!;
     private ConfigEntry<bool> _optimizeVideoPlayer = null!;
+    private bool _disableTitleFrameSkippingAtStartup;
+    private bool _disableRevealFrameSkippingAtStartup;
+    private bool _disableBgaIntroFrameSkippingAtStartup;
+    private bool _disableDiveRecordsFrameSkippingAtStartup;
     private ConfigEntry<bool> _videoRtCapToScreen = null!;
     private ConfigEntry<int> _videoRtMaxHeight = null!;
     private ConfigEntry<bool> _reducePostProcessBlur = null!;
@@ -119,12 +132,19 @@ public sealed class Plugin : BasePlugin
     private ConfigEntry<bool> _logEnabled = null!;
     private ConfigEntry<int> _logStatsIntervalSec = null!;
     private ConfigEntry<int> _logHitchMs = null!;
+    private ConfigEntry<bool> _excludeLoggingFromTiming = null!;
+    private ConfigEntry<bool> _noisyLogging = null!;
     private ConfigEntry<bool> _writeStandaloneLogFile = null!;
 
     public override void Load()
     {
         s_log = Log;
         BindConfiguration();
+        Log.LogInfo($"Video experiments (API {NativeApiVersion}): DisableTitleFrameSkipping={_disableTitleFrameSkippingAtStartup}, " +
+                    $"DisableRevealFrameSkipping={_disableRevealFrameSkippingAtStartup}, DisableBgaIntroFrameSkipping={_disableBgaIntroFrameSkippingAtStartup}, " +
+                    $"DisableDiveRecordsFrameSkipping={_disableDiveRecordsFrameSkippingAtStartup}, " +
+                    $"OptimizeVideoPlayer={_optimizeVideoPlayer.Value} (requested, not playback confirmation).");
+        Log.LogInfo($"Diagnostics (API {NativeApiVersion}): NoisyLogging={_noisyLogging.Value}, ExcludeLoggingFromTiming={_excludeLoggingFromTiming.Value}.");
 
         if (!_enabled.Value)
         {
@@ -275,7 +295,31 @@ public sealed class Plugin : BasePlugin
             "VideoAndVfx",
             "OptimizeVideoPlayer",
             true,
-            "为非启动/非标题视频启用跳帧保护与画布封顶（不跳过视频）。Enable skipOnDrop=true for non-startup/non-title videos and enable video RenderTexture capping.");
+            "视频跳帧策略与画布封顶总开关。Enable video frame policy and RenderTexture capping. Non-startup/non-title videos default to skipOnDrop=true unless opted out below.");
+
+        _disableTitleFrameSkippingAtStartup = Config.Bind(
+            "VideoAndVfx",
+            "DisableTitleFrameSkipping",
+            false,
+            "[实验，需重启] 仅对已识别的标题循环关闭跳帧纠偏，可能减慢播放或延迟换路。Experimental: disable skipOnDrop only on the known title loop. Requires OptimizeVideoPlayer and a restart; playback and transitions may slow down.").Value;
+
+        _disableRevealFrameSkippingAtStartup = Config.Bind(
+            "VideoAndVfx",
+            "DisableRevealFrameSkipping",
+            false,
+            "[实验，需重启] 剧情转场和 Dive Records 的两段 Song Reveal 循环关闭跳帧，可能慢放。Experimental: disable skipping on Song Reveal and Song Reveal Normal loops. Requires OptimizeVideoPlayer and a restart; playback may slow down.").Value;
+
+        _disableBgaIntroFrameSkippingAtStartup = Config.Bind(
+            "VideoAndVfx",
+            "DisableBgaIntroFrameSkipping",
+            false,
+            "[实验，需重启] 仅对剧情转场和 Dive Records 的 *-BGAIntro 片头（如 Zetta、Tactom）关闭跳帧，可能音画错位或延迟进曲。Experimental: disable skipping on all *-BGAIntro clips (e.g. Zetta, Tactom). Requires OptimizeVideoPlayer and a restart; audio drift or late transitions possible.").Value;
+
+        _disableDiveRecordsFrameSkippingAtStartup = Config.Bind(
+            "VideoAndVfx",
+            "DisableDiveRecordsFrameSkipping",
+            false,
+            "[实验，需重启] 仅对探潜记录菜单的 Dive Records 循环背景关闭跳帧，可能慢放。Experimental: disable skipping only on the Dive Records menu loop. Requires OptimizeVideoPlayer and a restart; playback may slow down.").Value;
 
         _videoRtCapToScreen = Config.Bind(
             "VideoAndVfx",
@@ -393,7 +437,7 @@ public sealed class Plugin : BasePlugin
             "Diagnostics",
             "LogEnabled",
             true,
-            "Enable native core diagnostic and periodic stats logging.");
+            "Enable native core startup/error logging (high-frequency logs also require NoisyLogging).");
 
         _logStatsIntervalSec = Config.Bind(
             "Diagnostics",
@@ -408,8 +452,20 @@ public sealed class Plugin : BasePlugin
             "LogHitchMs",
             0,
             new ConfigDescription(
-                "Optional single-frame hitch profiler threshold in ms (0 = disabled, zero overhead; e.g. 20 = log frames >= 20ms).",
+                "Optional single-frame hitch profiler threshold in ms (0 = disabled, zero overhead; e.g. 20 = log frames >= 20ms). Requires NoisyLogging.",
                 new AcceptableValueRange<int>(0, 1000)));
+
+        _excludeLoggingFromTiming = Config.Bind(
+            "Diagnostics",
+            "ExcludeLoggingFromTiming",
+            false,
+            "Experimental timing-accounting switch: exclude the profiler's log enqueue time from reported frame/outside timing. Log I/O runs on the async worker in both modes.");
+
+        _noisyLogging = Config.Bind(
+            "Diagnostics",
+            "NoisyLogging",
+            false,
+            "Opt in to high-frequency diagnostic logs (frame HITCH/FOCUS/LOCK and periodic STATS). Off by default; startup/error logs still follow LogEnabled. Log output is written through a bounded async queue.");
 
         _writeStandaloneLogFile = Config.Bind(
             "Diagnostics",
@@ -459,7 +515,15 @@ public sealed class Plugin : BasePlugin
             FixFmodSpinThread = _fixFmodSpinThread.Value ? 1 : 0,
             VfxBlurMode = _vfxBlurMode.Value,
             SkipIdlePostProcess = _skipIdlePostProcess.Value ? 1 : 0,
-            ReservedV5Pad = 0
+            ReservedV5Pad = 0,
+            DisableTitleFrameSkipping = _disableTitleFrameSkippingAtStartup ? 1 : 0,
+            DisableRevealFrameSkipping = _disableRevealFrameSkippingAtStartup ? 1 : 0,
+            DisableBgaIntroFrameSkipping = _disableBgaIntroFrameSkippingAtStartup ? 1 : 0,
+            DisableDiveRecordsFrameSkipping = _disableDiveRecordsFrameSkippingAtStartup ? 1 : 0,
+            ExcludeLoggingFromTiming = _excludeLoggingFromTiming.Value ? 1 : 0,
+            NoisyLogging = _noisyLogging.Value ? 1 : 0,
+            ReservedV6Pad0 = 0,
+            ReservedV6Pad1 = 0
         };
     }
 

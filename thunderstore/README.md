@@ -47,7 +47,7 @@ Settings live in `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg` (editable
 | `General` | `Enabled` | `true` | Master switch (`false` = bypass all fixes for A/B testing) |
 | `General` | `FixPhysicsRaycast` | `true` | Layer 1: skip gameplay PhysX sync/raycasts; cap menu sync to 1/frame |
 | `General` | `FixCursorSpam` | `true` | Layer 2: fix inverted `Cursor.visible` boolean bug |
-| `General` | `CacheDisplayMetrics` | `true` | Layer 3: cache `Display` / `Screen` / `Application.platform` |
+| `General` | `CacheDisplayMetrics` | `true` | Layer 3: cache `Display` / `Screen` / `Application.platform` only while the gameplay cursor is locked; metrics refresh at `DisplayCacheRefreshMs` |
 | `General` | `DisplayCacheRefreshMs` | `500` | Display cache refresh interval in ms (immediate on resize) |
 | `General` | `CoalesceMenuMouse` | `true` | Layer 4: coalesce consecutive menu mouse moves (gameplay untouched) |
 | `General` | `BatchGameplayVisuals` | `true` | Layer 5: batch/deduplicate gameplay cursor `Transform` & `Material` writes |
@@ -69,9 +69,11 @@ Settings live in `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg` (editable
 | `Audio` | `FixFmodSpinThread` | `true` | Layer 13 (lossless): pace `FMOD-UpdateThread` 120 Hz busy-spin loop via 1 ms `NtDelayExecution` slices |
 | `BepInEx` | `InitTimeoutSec` | `180` | Startup wait timeout (covers first-run Cpp2IL / Il2CppInterop generation) |
 | `BepInEx` | `PostWindowGraceMs` | `1500` | Extra grace after `UnityWndClass` appears so sibling HarmonyX plugins load first |
-| `Diagnostics` | `LogEnabled` | `true` | Route startup & periodic stats logs to `BepInEx/LogOutput.log` |
+| `Diagnostics` | `LogEnabled` | `true` | Route startup/error logs to `BepInEx/LogOutput.log` |
+| `Diagnostics` | `NoisyLogging` | `false` | Opt in to high-frequency HITCH/FOCUS/LOCK & periodic STATS logs (written via bounded async queue) |
 | `Diagnostics` | `LogStatsIntervalSec` | `10` | Periodic stats interval in seconds (`0` = startup logs only) |
-| `Diagnostics` | `LogHitchMs` | `0` | Optional frame-hitch profiler threshold in ms (`0` = off) |
+| `Diagnostics` | `LogHitchMs` | `0` | Optional frame-hitch profiler threshold in ms (`0` = off; requires `NoisyLogging`) |
+| `Diagnostics` | `ExcludeLoggingFromTiming` | `false` | Experimental timing-accounting switch for the frame profiler |
 | `Diagnostics` | `WriteStandaloneLogFile` | `false` | Also write a separate `infalsus_perf_fix.log` inside the BepInEx profile |
 
 ---

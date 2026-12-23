@@ -137,7 +137,14 @@ static void TestPrologueClassification() {
 }
 
 static void TestExternalConfigAbiAndClamping() {
-    static_assert(sizeof(PerfFixExternalConfig) == 160, "ABI v5 struct size mismatch");
+    static_assert(sizeof(PerfFixExternalConfig) == 192, "ABI v6 struct size mismatch");
+    static_assert(offsetof(PerfFixExternalConfig, fix_fmod_spin_thread) == 144);
+    static_assert(offsetof(PerfFixExternalConfig, disable_title_frame_skipping) == 160);
+    static_assert(offsetof(PerfFixExternalConfig, disable_reveal_frame_skipping) == 164);
+    static_assert(offsetof(PerfFixExternalConfig, disable_bga_intro_frame_skipping) == 168);
+    static_assert(offsetof(PerfFixExternalConfig, disable_dive_records_frame_skipping) == 172);
+    static_assert(offsetof(PerfFixExternalConfig, exclude_logging_from_timing) == 176);
+    static_assert(offsetof(PerfFixExternalConfig, noisy_logging) == 180);
 
     PerfFixExternalConfig cfg{};
     cfg.struct_size = sizeof(PerfFixExternalConfig);
@@ -147,6 +154,27 @@ static void TestExternalConfigAbiAndClamping() {
     assert(HasExternalConfigV3Fields(cfg) == true);
     assert(HasExternalConfigV4Fields(cfg) == true);
     assert(HasExternalConfigV5Fields(cfg) == true);
+    assert(HasExternalConfigV6Fields(cfg) == true);
+    assert(!TitleFrameSkippingDisabledByHost(cfg));
+    cfg.disable_title_frame_skipping = 2;
+    assert(!TitleFrameSkippingDisabledByHost(cfg));
+    cfg.disable_title_frame_skipping = 1;
+    assert(TitleFrameSkippingDisabledByHost(cfg));
+    cfg.noisy_logging = 1;
+    assert(HasExternalConfigV6Fields(cfg));
+
+    // v1.6.0 v5 host (160 bytes) must stay valid but not expose our v6 options.
+    auto cfgV5 = cfg;
+    cfgV5.api_version = kPerfFixApiVersionV5;
+    assert(!IsValidExternalConfigHeader(&cfgV5) && !HasExternalConfigV5Fields(cfgV5));
+    cfgV5.struct_size = kPerfFixConfigSizeV5;
+    assert(IsValidExternalConfigHeader(&cfgV5) && HasExternalConfigV5Fields(cfgV5));
+    assert(!HasExternalConfigV6Fields(cfgV5) && !TitleFrameSkippingDisabledByHost(cfgV5));
+    cfgV5.disable_title_frame_skipping = 1; // poison after v5 prefix
+    cfgV5.noisy_logging = 1;
+    cfgV5.api_version = kPerfFixApiVersion;
+    assert(!IsValidExternalConfigHeader(&cfgV5) && !HasExternalConfigV6Fields(cfgV5));
+    assert(!TitleFrameSkippingDisabledByHost(cfgV5));
 
     // Backwards compatibility with ABI v4 (144-byte) callers
     PerfFixExternalConfig cfgV4{};
@@ -157,6 +185,8 @@ static void TestExternalConfigAbiAndClamping() {
     assert(HasExternalConfigV3Fields(cfgV4) == true);
     assert(HasExternalConfigV4Fields(cfgV4) == true);
     assert(HasExternalConfigV5Fields(cfgV4) == false);
+    assert(HasExternalConfigV6Fields(cfgV4) == false);
+    assert(!TitleFrameSkippingDisabledByHost(cfgV4));
 
     // Backwards compatibility with ABI v3 (128-byte) callers
     PerfFixExternalConfig cfgV3{};
