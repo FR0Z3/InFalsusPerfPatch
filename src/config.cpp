@@ -435,6 +435,10 @@ void ClearPerfFixLogCallback() {
 }
 
 void InitPerfFixLog(const std::wstring& exeDir) {
+    // A native DLL may be initialized again in the same process after a clean
+    // shutdown (for example during a loader reload).  The closed gate belongs
+    // to the previous logging lifetime, not to the DLL lifetime.
+    g_log_closed.store(false, std::memory_order_release);
     if (!g_cfg.log_enabled || !g_cfg.write_file_log) return;
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (g_log_file) return;
