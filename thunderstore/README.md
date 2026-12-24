@@ -31,7 +31,7 @@ Fixes major official performance & stability bugs in **In Falsus** (Unity `6000.
 Unlike managed HarmonyX hooks on 8000 Hz input callbacks, this package uses a **~8 KB thin BepInEx 6 loader** (`InFalsusPerfPatch.BepInEx.dll`) to load our **pure native C++ / MinHook core** (`InFalsusPerfPatch.dll`):
 
 - **Zero CoreCLR marshaling or GC overhead** on the 8000 Hz mouse hot path.
-- **Zero background threads** once hooks finish initializing.
+- **No initialization thread remains** once hooks finish initializing; when logging is used, one bounded async log worker may remain until shutdown.
 - **100% vanilla gameplay judgment**: gameplay `MousePosition` packets (`CursorMode.Locked`) are never coalesced, dropped, or altered; Layer 6 runs strictly after scene teardown.
 - **Live Config Editor support**: toggle all optimization layers, optional video/audio tuning, master switch, or the hitch profiler live in Gale / r2modman Config Editor or in-game ConfigurationManager.
 - **Safe coexistence**: shares a process-level singleton guard with the standalone `hid.dll` release (if both are accidentally installed, only one activates cleanly).

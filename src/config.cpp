@@ -460,7 +460,7 @@ void PerfFixLog(const char* fmt, ...) {
     }
 }
 
-void ClosePerfFixLog() {
+bool ClosePerfFixLog() {
     g_log_closed.store(true, std::memory_order_release);
     const bool workerStopped = StopLogWorker();
     std::lock_guard<std::mutex> lock(g_log_mutex);
@@ -468,4 +468,5 @@ void ClosePerfFixLog() {
         std::fclose(g_log_file);
         g_log_file = nullptr;
     }
+    return workerStopped;
 }

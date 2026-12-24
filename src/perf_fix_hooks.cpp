@@ -3976,7 +3976,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         return 0;
     }
 
-    PerfFixLog("[READY] Installed and activated %d optimization hooks. Init thread exiting (0 background threads).",
+    PerfFixLog("[READY] Installed and activated %d optimization hooks. Init thread exiting (no init thread remains; async log worker is created only when logging is used).",
                installed);
     return 0;
 }
@@ -4058,22 +4058,35 @@ int32_t UpdatePerfFixRuntimeConfig(const PerfFixExternalConfig* cfg) {
     return kPerfFixInitStarted;
 }
 
-void ShutdownPerfFix() {
+int32_t ShutdownPerfFix() {
     g_stop_init.store(true, std::memory_order_release);
+    bool initStopped = true;
     if (g_init_thread) {
-        WaitForSingleObject(g_init_thread, 2000);
-        CloseHandle(g_init_thread);
-        g_init_thread = nullptr;
+        const DWORD waitResult = WaitForSingleObject(g_init_thread, 2000);
+        if (waitResult == WAIT_OBJECT_0) {
+            CloseHandle(g_init_thread);
+            g_init_thread = nullptr;
+        } else {
+            // Keep both the handle and the active-init flag.  Closing the handle
+            // here would make a still-running reflection/MinHook thread invisible
+            // and allow a second initialization to race with it.
+            initStopped = false;
+        }
     }
-    g_init_started.store(false, std::memory_order_release);
-    if (g_minhook_initialized.exchange(false, std::memory_order_acq_rel)) {
+    if (initStopped) {
+        g_init_started.store(false, std::memory_order_release);
+    }
+    if (initStopped && g_minhook_initialized.exchange(false, std::memory_order_acq_rel)) {
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
     }
-    ClosePerfFixLog();
-    ClearPerfFixLogCallback();
-    if (g_instance_event) {
+    const bool logWorkerStopped = ClosePerfFixLog();
+    if (initStopped && logWorkerStopped) {
+        ClearPerfFixLogCallback();
+    }
+    if (initStopped && logWorkerStopped && g_instance_event) {
         CloseHandle(g_instance_event);
         g_instance_event = nullptr;
     }
+    return (initStopped && logWorkerStopped) ? 0 : 1;
 }

@@ -69,4 +69,6 @@ void SetPerfFixLogCallback(PerfFixLogCallback cb);
 void ClearPerfFixLogCallback();
 void InitPerfFixLog(const std::wstring& exeDir);
 void PerfFixLog(const char* fmt, ...);
-void ClosePerfFixLog();
+// Returns true only after the bounded async log worker has fully stopped.
+// A false result leaves the worker handle intact so a later shutdown attempt can retry.
+bool ClosePerfFixLog();

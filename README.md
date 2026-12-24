@@ -127,10 +127,10 @@ In Falsus Performance Patch v1.6.0 starting (hid.dll proxy)
 [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (...) -> Layer 6 active
 [OK] Reflected enum InputEventType.MousePosition = 6
 [INFO] Layer 12: FMOD WASAPI audio device sync registered ... hooks (12A_sync=1, 12B_auto_follow=0, ...)
-[READY] Installed and activated 44 optimization hooks. Init thread exiting (0 background threads).
+[READY] Installed and activated 44 optimization hooks. Init thread exiting (no init thread remains; async log worker is created only when logging is used).
 ```
 
-*(默认独立版安装 44 个 Hook，全开可选层或 BepInEx 托管模式下最多 47 个；所有 Hook 挂完后初始化线程立即退出，**0 常驻后台线程**。)*
+*（默认独立版安装 44 个 Hook，全开可选层或 BepInEx 托管模式下最多 47 个；初始化线程会退出。启用日志后最多有 1 个受控异步日志线程，关闭时会等待它排空并停止。）*
 
 - **FMOD >192 kHz 兼容日志**：当 ASIO 设备回报采样率高于 `192000 Hz` 时，日志会自动输出：
   `[FMOD compatibility] driver_index=0 reported_rate_hz=384000 game_rate_hz=192000 (capped at FMOD 192 kHz limit)`

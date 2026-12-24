@@ -90,14 +90,14 @@ public sealed class Plugin : BasePlugin
     private delegate int NativeUpdateRuntimeConfigFn(ref PerfFixExternalConfig cfg);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void NativeShutdownFn();
+    private delegate int NativeShutdownExFn();
 
     // Pinned in static fields so CoreCLR GC never collects the native callback thunk
     private static ManualLogSource? s_log;
     private static NativeLogCallback? s_logCallback;
     private static IntPtr s_nativeLib = IntPtr.Zero;
     private static NativeUpdateRuntimeConfigFn? s_updateConfig;
-    private static NativeShutdownFn? s_shutdown;
+    private static NativeShutdownExFn? s_shutdownEx;
     private static bool s_coreActive;
 
     private ConfigEntry<bool> _enabled = null!;
@@ -175,9 +175,14 @@ public sealed class Plugin : BasePlugin
 
         if (!TryResolveExport<NativeInitExFn>(s_nativeLib, "PerfFix_InitializeEx", out var initEx) ||
             !TryResolveExport<NativeUpdateRuntimeConfigFn>(s_nativeLib, "PerfFix_UpdateRuntimeConfig", out s_updateConfig) ||
-            !TryResolveExport<NativeShutdownFn>(s_nativeLib, "PerfFix_Shutdown", out s_shutdown))
+            !TryResolveExport<NativeShutdownExFn>(s_nativeLib, "PerfFix_ShutdownEx", out s_shutdownEx))
         {
             Log.LogError("InFalsusPerfPatch.dll is missing required C-ABI exports (version mismatch?).");
+            if (s_nativeLib != IntPtr.Zero)
+            {
+                NativeLibrary.Free(s_nativeLib);
+                s_nativeLib = IntPtr.Zero;
+            }
             return;
         }
 
@@ -224,18 +229,35 @@ public sealed class Plugin : BasePlugin
         Config.SettingChanged -= OnConfigSettingChanged;
         if (s_coreActive)
         {
-            s_coreActive = false;
+            int shutdownResult = 0;
             try
             {
-                s_shutdown?.Invoke();
+                shutdownResult = s_shutdownEx?.Invoke() ?? 1;
             }
             catch (Exception ex)
             {
                 Log.LogWarning($"Exception during native core shutdown: {ex.Message}");
+                shutdownResult = 1;
             }
+            if (shutdownResult != 0)
+            {
+                // The native side could not prove that every worker/init thread
+                // stopped.  Keep the delegate and DLL rooted rather than letting
+                // a late native callback jump into unloaded managed code.
+                Log.LogWarning("Native core shutdown did not complete cleanly; keeping the native DLL and callback rooted.");
+                return false;
+            }
+            s_coreActive = false;
         }
         s_logCallback = null;
         s_log = null;
+        s_updateConfig = null;
+        s_shutdownEx = null;
+        if (s_nativeLib != IntPtr.Zero)
+        {
+            NativeLibrary.Free(s_nativeLib);
+            s_nativeLib = IntPtr.Zero;
+        }
         return base.Unload();
     }
 

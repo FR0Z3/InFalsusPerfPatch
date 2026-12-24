@@ -822,7 +822,7 @@ Summary: 12/12 checks verified against binary.
 [19:33:44.969] [OK] Reflected RenderTextureDescriptor layout: size=52, width=+0x0, height=+0x4
 [19:33:44.971] [OK] Reflected GameScene audio clock tracker: field=+0x1E8 (thread=+0x18, mre=+0x20, running=+0x28, inner=+0x10/+0x10) -> Layer 6 active
 [19:33:44.971] [OK] Reflected C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect RenderTexture fields (1 / 1 / 3)
-[19:33:45.020] [READY] Installed and activated 35 optimization hooks. Init thread exiting (0 background threads).
+[19:33:45.020] [READY] Installed and activated 35 optimization hooks. Init thread exiting (no init thread remains; async log worker is created only when logging is used).
 [19:33:46.712] [INFO] Layer 9: FMOD.System.setDSPBufferSize called (256x3, vanilla preserved)
 [19:33:47.416] [INFO] Layer 7A: capped VideoPlayer RenderTexture 2560x1440 -> 1920x1080 (screen=1920x1080, maxH=0)
 [19:33:53.059] [OK] Layer 8 active: destroyed 1 leaked native RenderTexture(s) in C2DVideoPlayer.OnDestroy
