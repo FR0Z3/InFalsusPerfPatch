@@ -9,11 +9,14 @@ constexpr uint32_t kPerfFixApiVersionV1 = 1;
 constexpr uint32_t kPerfFixApiVersionV2 = 2;
 constexpr uint32_t kPerfFixApiVersionV3 = 3;
 constexpr uint32_t kPerfFixApiVersionV4 = 4;
-constexpr uint32_t kPerfFixApiVersion = 5;
+constexpr uint32_t kPerfFixApiVersionV5 = 5;
+constexpr uint32_t kPerfFixApiVersionV6 = 6;
+constexpr uint32_t kPerfFixApiVersion = 6;
 constexpr uint32_t kPerfFixConfigSizeV1 = 80;
 constexpr uint32_t kPerfFixConfigSizeV2 = 112;
 constexpr uint32_t kPerfFixConfigSizeV3 = 128;
 constexpr uint32_t kPerfFixConfigSizeV4 = 144;
+constexpr uint32_t kPerfFixConfigSizeV5 = 160;
 
 enum PerfFixLogLevel : int32_t {
     kPerfFixLogInfo = 0,
@@ -81,6 +84,12 @@ struct PerfFixExternalConfig {
     int32_t vfx_blur_mode;                  // Layer 14: 0=Native (default), 1=Collapse 16->3, 2=Collapse+Half-Rate
     int32_t skip_idle_postprocess;          // Layer 15: lossless idle URP post-process pass pruning (default 1)
     int32_t reserved_v5_pad;                // Reserved (must be 0; keeps 16-byte alignment)
+
+    // API v6 additions: startup-only opt-in video skipOnDrop experiments (appended at offset 160)
+    int32_t disable_title_frame_skipping;       // Startup-only opt-in title loop experiment
+    int32_t disable_reveal_frame_skipping;      // Startup-only opt-in Song Reveal experiment
+    int32_t disable_bga_intro_frame_skipping;   // Startup-only opt-in *-BGAIntro experiment
+    int32_t disable_dive_records_frame_skipping;// Startup-only opt-in Dive Records menu experiment
 };
 
 static_assert(offsetof(PerfFixExternalConfig, optimize_video_player) == kPerfFixConfigSizeV1,
@@ -91,8 +100,12 @@ static_assert(offsetof(PerfFixExternalConfig, fix_fmod_audio_device_sync) == kPe
               "PerfFixExternalConfig v3 prefix must remain 128 bytes");
 static_assert(offsetof(PerfFixExternalConfig, fix_fmod_spin_thread) == kPerfFixConfigSizeV4,
               "PerfFixExternalConfig v4 prefix must remain 144 bytes");
-static_assert(sizeof(PerfFixExternalConfig) == 160,
-              "PerfFixExternalConfig v5 must stay 160 bytes on 64-bit platforms");
+static_assert(offsetof(PerfFixExternalConfig, disable_title_frame_skipping) == kPerfFixConfigSizeV5,
+              "PerfFixExternalConfig v5 prefix must remain 160 bytes");
+static_assert(offsetof(PerfFixExternalConfig, disable_dive_records_frame_skipping) == 172,
+              "PerfFixExternalConfig v6 dive records field offset mismatch");
+static_assert(sizeof(PerfFixExternalConfig) == 176,
+              "PerfFixExternalConfig v6 must stay 176 bytes on 64-bit platforms");
 
 } // extern "C"
 
@@ -101,6 +114,9 @@ namespace mousefix {
 inline bool IsValidExternalConfigHeader(const PerfFixExternalConfig* cfg) {
     if (!cfg) return false;
     if (cfg->api_version == kPerfFixApiVersion && cfg->struct_size == sizeof(PerfFixExternalConfig)) {
+        return true;
+    }
+    if (cfg->api_version == kPerfFixApiVersionV5 && cfg->struct_size == kPerfFixConfigSizeV5) {
         return true;
     }
     if (cfg->api_version == kPerfFixApiVersionV4 && cfg->struct_size == kPerfFixConfigSizeV4) {
@@ -131,7 +147,17 @@ inline bool HasExternalConfigV4Fields(const PerfFixExternalConfig& cfg) {
 }
 
 inline bool HasExternalConfigV5Fields(const PerfFixExternalConfig& cfg) {
-    return cfg.api_version >= kPerfFixApiVersion && cfg.struct_size >= sizeof(PerfFixExternalConfig);
+    return cfg.api_version >= kPerfFixApiVersionV5 && cfg.struct_size >= kPerfFixConfigSizeV5 &&
+           IsValidExternalConfigHeader(&cfg);
+}
+
+inline bool HasExternalConfigV6Fields(const PerfFixExternalConfig& cfg) {
+    return cfg.api_version >= kPerfFixApiVersionV6 && cfg.struct_size >= sizeof(PerfFixExternalConfig) &&
+           IsValidExternalConfigHeader(&cfg);
+}
+
+inline bool TitleFrameSkippingDisabledByHost(const PerfFixExternalConfig& cfg) {
+    return HasExternalConfigV6Fields(cfg) && cfg.disable_title_frame_skipping == 1;
 }
 
 inline int ClampDisplayRefreshMs(int ms) {

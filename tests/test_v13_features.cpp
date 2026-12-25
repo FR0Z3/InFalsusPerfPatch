@@ -52,6 +52,57 @@ static void TestVideoSkipOnDropScenePolicy() {
     assert(CanForceVideoSkipOnDrop(u"GameScene", u"BossCG"));
     assert(CanForceVideoSkipOnDrop(u"SpecialScene_Boss", u"BossIntroVideo"));
     assert(CanForceVideoSkipOnDrop(u"generated-scene-name", u"AnotherClip"));
+
+    for (auto scene : {u"TitleSceneV2", u"51299cded558992458e26ef3c54713de"}) {
+        assert(!CanForceVideoSkipOnDrop(scene, kTitleLoopClip));
+        assert(!ShouldDisableTitleFrameSkipping(false, scene, kTitleLoopClip));
+        assert(ShouldDisableTitleFrameSkipping(true, scene, u"Main-Title-Bg-V3-Loop"));
+        assert(!ShouldDisableTitleFrameSkipping(true, scene, u"Main-Title-Bg-V3-Loop (Clone)"));
+        assert(!ShouldDisableTitleFrameSkipping(true, scene, u"Intro-Splash-Final-V4"));
+        assert(!ShouldDisableTitleFrameSkipping(true, scene, {}));
+    }
+    for (auto scene : {u"", u"TitleScene", u"TitleSceneV20", u"StartUpSceneV2", u"GameScene",
+                       u"SpecialScene_Boss", u"generated-scene-name", u"51299cded558992458e26ef3c54713df"}) {
+        assert(!ShouldDisableTitleFrameSkipping(true, scene, kTitleLoopClip));
+    }
+    assert(!ShouldDisableTitleFrameSkipping(true, u"GameScene", u"BossCG"));
+
+    for (auto scene : {u"StorySongTransitionScene", u"68f68491d98d243489a916de6ed67fb5",
+                       u"DiveRecordsScene", u"23ddbcd9c584feb4c9dd1f938b23a14f"}) {
+        const bool isDive = std::u16string_view(scene) == u"DiveRecordsScene" ||
+                            std::u16string_view(scene) == u"23ddbcd9c584feb4c9dd1f938b23a14f";
+        for (int mask = 0; mask < 8; ++mask) {
+            const BgaOptions opts{bool(mask & 1), bool(mask & 2), bool(mask & 4)};
+            assert(opts.Any() == (mask != 0));
+            for (auto clip : {u"Song Reveal", u"Song Reveal Normal"}) {
+                assert(SelectBgaExperiment(opts, scene, clip) ==
+                       (opts.reveal ? BgaExperiment::RevealLoop : BgaExperiment::None));
+            }
+            for (auto clip : {u"Zetta-BGAIntro", u"Tactom-BGAIntro", u"Albedo-BGAIntro",
+                              u"Kuukaku-BGAIntro", u"TOKONAGI-BGAIntro", u"Enigma-BGAIntro",
+                              u"Kiretsu-BGAIntro", u"PhylaXron-BGAIntro", u"CodeLeviathan-BGAIntro",
+                              u"Memoire-BGAIntro", u"LatentDuality-BGAIntro", u"Other-BGAIntro"}) {
+                assert(SelectBgaExperiment(opts, scene, clip) ==
+                       (opts.intro ? BgaExperiment::Intro : BgaExperiment::None));
+            }
+            assert(SelectBgaExperiment(opts, scene, u"Dive Records") ==
+                   (isDive && opts.diveRecords ? BgaExperiment::DiveRecordsLoop : BgaExperiment::None));
+        }
+        for (auto clip : {u"", u"Song Reveal (Clone)", u"Song Reveal Normal.webm",
+                          u"Dive Records.webm", u"Dive Records (Clone)", u"Dive records", u"Dive Records ",
+                          u"Zetta-BGAIntro2", u"Tactom-BGAIntro.webm", u"Tactom-BGAIntro (Clone)",
+                          u"Tactom-BGA_Intro", u"Tactom_BGAIntro", u"-BGAIntro", u"BGAIntro",
+                          u"Main-Title-Bg-V3-Loop", u"Intro-Splash-Final-V4"}) {
+            assert(SelectBgaExperiment({true, true, true}, scene, clip) == BgaExperiment::None);
+        }
+    }
+    for (auto scene : {u"", u"GameScene", u"StartUpScene", u"TitleSceneV2", u"StorySongTransitionScene2",
+                       u"DiveRecordsSceneV2", u"23ddbcd9c584feb4c9dd1f938b23a14e"}) {
+        for (auto clip : {u"Song Reveal", u"Song Reveal Normal", u"Zetta-BGAIntro", u"Tactom-BGAIntro",
+                          u"Dive Records"}) {
+            assert(SelectBgaExperiment({true, true, true}, scene, clip) == BgaExperiment::None);
+        }
+    }
 }
 
 static void TestFmodSampleRateCompatibility() {

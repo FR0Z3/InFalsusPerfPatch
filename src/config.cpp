@@ -5,7 +5,9 @@
 
 #include <windows.h>
 
+#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +25,129 @@ constexpr wchar_t kLogFileName[] = L"infalsus_perf_fix.log";
 std::mutex g_log_mutex;
 FILE* g_log_file = nullptr;
 std::atomic<PerfFixLogCallback> g_log_callback{nullptr};
+
+constexpr size_t kLogMessageBytes = 1024;
+constexpr size_t kLogQueueCapacity = 256;
+
+struct LogMessage {
+    int32_t level = 0;
+    char text[kLogMessageBytes]{};
+};
+
+std::mutex g_log_queue_mutex;
+std::condition_variable g_log_queue_cv;
+std::array<LogMessage, kLogQueueCapacity> g_log_queue{};
+size_t g_log_queue_head = 0;
+size_t g_log_queue_count = 0;
+bool g_log_worker_stop = false;
+std::atomic<uint32_t> g_log_dropped{0};
+std::atomic<bool> g_log_closed{false};
+HANDLE g_log_worker_thread = nullptr;
+std::mutex g_log_worker_lifecycle_mutex;
+
+void WriteLogMessage(const LogMessage& msg) {
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (g_log_file) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            std::fprintf(g_log_file, "[%02u:%02u:%02u.%03u] %s\n",
+                         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg.text);
+            std::fflush(g_log_file);
+        }
+    }
+
+    PerfFixLogCallback cb = g_log_callback.load(std::memory_order_acquire);
+    if (cb) {
+        cb(msg.level, msg.text);
+    }
+}
+
+void WriteDroppedSummary(uint32_t dropped) {
+    if (dropped == 0) return;
+    LogMessage summary;
+    summary.level = kPerfFixLogInfo;
+    std::snprintf(summary.text, sizeof(summary.text),
+                  "[LOG] dropped %u diagnostic message(s) while the async log queue was full",
+                  dropped);
+    WriteLogMessage(summary);
+}
+
+DWORD WINAPI LogWorkerProc(LPVOID) {
+    for (;;) {
+        WriteDroppedSummary(g_log_dropped.exchange(0, std::memory_order_relaxed));
+        LogMessage msg;
+        bool have = false;
+        {
+            std::unique_lock<std::mutex> lock(g_log_queue_mutex);
+            g_log_queue_cv.wait(lock, [] { return g_log_worker_stop || g_log_queue_count > 0; });
+            if (g_log_queue_count > 0) {
+                msg = g_log_queue[g_log_queue_head];
+                g_log_queue_head = (g_log_queue_head + 1) % kLogQueueCapacity;
+                --g_log_queue_count;
+                have = true;
+            } else if (g_log_worker_stop) {
+                break;
+            }
+        }
+        if (have) WriteLogMessage(msg);
+    }
+    WriteDroppedSummary(g_log_dropped.exchange(0, std::memory_order_relaxed));
+    return 0;
+}
+
+bool EnsureLogWorkerStarted() {
+    std::lock_guard<std::mutex> lifecycle(g_log_worker_lifecycle_mutex);
+    if (g_log_closed.load(std::memory_order_acquire)) return false;
+    if (g_log_worker_thread) return true;
+    {
+        std::lock_guard<std::mutex> lock(g_log_queue_mutex);
+        g_log_worker_stop = false;
+        g_log_queue_head = 0;
+        g_log_queue_count = 0;
+    }
+    HANDLE thread = CreateThread(nullptr, 0, LogWorkerProc, nullptr, 0, nullptr);
+    if (!thread) return false;
+    g_log_worker_thread = thread;
+    return true;
+}
+
+bool StopLogWorker() {
+    std::lock_guard<std::mutex> lifecycle(g_log_worker_lifecycle_mutex);
+    if (!g_log_worker_thread) return true;
+    {
+        std::lock_guard<std::mutex> lock(g_log_queue_mutex);
+        g_log_worker_stop = true;
+    }
+    g_log_queue_cv.notify_all();
+    if (WaitForSingleObject(g_log_worker_thread, 5000) != WAIT_OBJECT_0) {
+        return false;
+    }
+    CloseHandle(g_log_worker_thread);
+    g_log_worker_thread = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_log_queue_mutex);
+        g_log_worker_stop = false;
+        g_log_queue_head = 0;
+        g_log_queue_count = 0;
+    }
+    g_log_dropped.store(0, std::memory_order_relaxed);
+    return true;
+}
+
+bool TryEnqueueLogMessage(const LogMessage& msg) {
+    if (!EnsureLogWorkerStarted()) return false;
+    std::lock_guard<std::mutex> lock(g_log_queue_mutex);
+    if (g_log_worker_stop || g_log_queue_count >= kLogQueueCapacity) {
+        g_log_dropped.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    const size_t tail = (g_log_queue_head + g_log_queue_count) % kLogQueueCapacity;
+    g_log_queue[tail] = msg;
+    ++g_log_queue_count;
+    g_log_queue_cv.notify_one();
+    return true;
+}
 
 std::string Trim(const std::string& s) {
     size_t start = 0;
@@ -152,6 +277,10 @@ void LoadPerfFixConfig(const std::wstring& exeDir) {
             else if (key == "batch_gameplay_visuals") g_cfg.batch_gameplay_visuals = ParseBool(val, true);
             else if (key == "fix_audio_thread_leak") g_cfg.fix_audio_thread_leak = ParseBool(val, true);
             else if (key == "optimize_video_player") g_cfg.optimize_video_player = ParseBool(val, true);
+            else if (key == "disable_title_frame_skipping") g_cfg.disable_title_frame_skipping = ParseBool(val, false);
+            else if (key == "disable_reveal_frame_skipping") g_cfg.disable_reveal_frame_skipping = ParseBool(val, false);
+            else if (key == "disable_bga_intro_frame_skipping") g_cfg.disable_bga_intro_frame_skipping = ParseBool(val, false);
+            else if (key == "disable_dive_records_frame_skipping") g_cfg.disable_dive_records_frame_skipping = ParseBool(val, false);
             else if (key == "video_rt_cap_to_screen") g_cfg.video_rt_cap_to_screen = ParseBool(val, true);
             else if (key == "video_rt_max_height") {
                 g_cfg.video_rt_max_height = mousefix::ClampVideoMaxHeight(ParseInt(val, 0));
@@ -268,8 +397,14 @@ void ApplyExternalPerfFixConfig(const PerfFixExternalConfig& cfg, bool initialLo
     g_cfg.log_enabled = (cfg.log_enabled != 0);
     g_cfg.log_stats_interval_sec = mousefix::ClampNonNegative(cfg.log_stats_interval_sec);
     g_cfg.log_hitch_ms = mousefix::ClampNonNegative(cfg.log_hitch_ms);
+    const bool hasV6Options = mousefix::HasExternalConfigV6Fields(cfg);
 
     if (initialLoad) {
+        g_cfg.disable_title_frame_skipping = mousefix::TitleFrameSkippingDisabledByHost(cfg);
+        g_cfg.disable_reveal_frame_skipping = hasV6Options && cfg.disable_reveal_frame_skipping == 1;
+        g_cfg.disable_bga_intro_frame_skipping = hasV6Options && cfg.disable_bga_intro_frame_skipping == 1;
+        g_cfg.disable_dive_records_frame_skipping = hasV6Options &&
+                                                    cfg.disable_dive_records_frame_skipping == 1;
         g_cfg.managed_by_host = true;
         g_cfg.bepinex_compat_mode = mousefix::BepInExCompatMode::ForceEnabled;
         g_cfg.bepinex_init_timeout_sec = mousefix::ClampBepInExTimeoutSec(cfg.bepinex_init_timeout_sec);
@@ -283,6 +418,9 @@ void ApplyExternalPerfFixConfig(const PerfFixExternalConfig& cfg, bool initialLo
 }
 
 void SetPerfFixLogCallback(PerfFixLogCallback cb) {
+    if (cb) {
+        g_log_closed.store(false, std::memory_order_release);
+    }
     g_log_callback.store(cb, std::memory_order_release);
 }
 
@@ -291,6 +429,10 @@ void ClearPerfFixLogCallback() {
 }
 
 void InitPerfFixLog(const std::wstring& exeDir) {
+    // A native DLL may be initialized again in the same process after a clean
+    // shutdown (for example during a loader reload).  The closed gate belongs
+    // to the previous logging lifetime, not to the DLL lifetime.
+    g_log_closed.store(false, std::memory_order_release);
     if (!g_cfg.log_enabled || !g_cfg.write_file_log) return;
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (g_log_file) return;
@@ -300,35 +442,29 @@ void InitPerfFixLog(const std::wstring& exeDir) {
 }
 
 void PerfFixLog(const char* fmt, ...) {
-    if (!g_cfg.log_enabled) return;
+    if (!g_cfg.log_enabled || g_log_closed.load(std::memory_order_acquire)) return;
 
-    char msgBuf[1024]{};
+    LogMessage msg;
     va_list args;
     va_start(args, fmt);
-    std::vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
+    std::vsnprintf(msg.text, sizeof(msg.text), fmt, args);
     va_end(args);
+    msg.text[sizeof(msg.text) - 1] = '\0';
+    msg.level = mousefix::ClassifyLogLevel(msg.text);
 
-    {
-        std::lock_guard<std::mutex> lock(g_log_mutex);
-        if (g_log_file) {
-            SYSTEMTIME st{};
-            GetLocalTime(&st);
-            std::fprintf(g_log_file, "[%02u:%02u:%02u.%03u] %s\n",
-                         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msgBuf);
-            std::fflush(g_log_file);
-        }
-    }
-
-    PerfFixLogCallback cb = g_log_callback.load(std::memory_order_acquire);
-    if (cb) {
-        cb(mousefix::ClassifyLogLevel(msgBuf), msgBuf);
+    if (!TryEnqueueLogMessage(msg) && !g_log_closed.load(std::memory_order_acquire)) {
+        // Thread creation can fail on a constrained host; keep the diagnostic log rather than lose it.
+        WriteLogMessage(msg);
     }
 }
 
-void ClosePerfFixLog() {
+bool ClosePerfFixLog() {
+    g_log_closed.store(true, std::memory_order_release);
+    const bool workerStopped = StopLogWorker();
     std::lock_guard<std::mutex> lock(g_log_mutex);
-    if (g_log_file) {
+    if (workerStopped && g_log_file) {
         std::fclose(g_log_file);
         g_log_file = nullptr;
     }
+    return workerStopped;
 }

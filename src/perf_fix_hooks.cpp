@@ -168,7 +168,10 @@ struct ReflectionAnchors {
     const char* mtdVpPrepare = "Prepare";
     const char* mtdVpPlay = "Play";
     const char* mtdVpGetClip = "get_clip";
+    const char* mtdVpGetSource = "get_source";
+    const char* mtdVpGetLooping = "get_isLooping";
     const char* mtdVpGetSkipOnDrop = "get_skipOnDrop";
+    const char* mtdVpCanSetSkipOnDrop = "get_canSetSkipOnDrop";
     const char* mtdVpSetSkipOnDrop = "set_skipOnDrop";
 
     const char* clsTransform = "Transform";
@@ -259,7 +262,8 @@ using FnComponentGetGameObject = void* (*)(void* self, const MethodInfo* method)
 using FnGameObjectGetScene32 = Il2CppScene32 (*)(void* self, const MethodInfo* method);
 using FnGameObjectGetScene64 = Il2CppScene64 (*)(void* self, const MethodInfo* method);
 using FnSceneGetName = Il2CppString* (*)(const void* self, const MethodInfo* method);
-using FnVpGetSkipOnDrop = uint8_t (*)(void* self, void* method);
+using FnVpGetBool = uint8_t (*)(void* self, void* method);
+using FnVpGetSource = int32_t (*)(void* self, const MethodInfo* method);
 using FnVpSetSkipOnDrop = void (*)(void* self, uint8_t value, void* method);
 using FnSetBlur3 = void (*)(void* self, int32_t layerIndex, float blurAmount, uint8_t isHigherResolution, void* method);
 using FnFmodSetDspBufferSize = int32_t (*)(void* selfPtr, uint32_t bufferLength, int32_t numBuffers, void* method);
@@ -337,7 +341,11 @@ using FnVpGetClip = void* (*)(void* self, const MethodInfo* method);
 using FnObjectGetName = Il2CppString* (*)(void* self, const MethodInfo* method);
 FnVpGetClip g_fn_vp_get_clip = nullptr;
 FnObjectGetName g_fn_object_get_name = nullptr;
-FnVpGetSkipOnDrop g_fn_vp_get_skip_on_drop = nullptr;
+FnVpGetBool g_fn_vp_get_skip_on_drop = nullptr;
+FnVpGetBool g_fn_vp_can_set_skip_on_drop = nullptr;
+FnVpGetBool g_fn_vp_get_looping = nullptr;
+FnVpGetSource g_fn_vp_get_source = nullptr;
+int32_t g_vp_clip_source = -1; // only used when the enum and getter were both resolved
 FnVpSetSkipOnDrop g_fn_vp_set_skip_on_drop = nullptr;
 FnMreSlimSet g_fn_mre_set = nullptr;
 FnThreadJoinMs g_fn_thread_join_ms = nullptr;
@@ -667,22 +675,29 @@ bool IsGameplayCursorLocked() {
 void RefreshDisplayAndScreenCache() {
     if (!g_cfg.cache_display_metrics) return;
 
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG refreshIntervalMs = static_cast<ULONGLONG>(g_cfg.display_cache_refresh_ms);
+    const bool screenMissing = g_cached_screen_w.load(std::memory_order_relaxed) <= 0 ||
+                               g_cached_screen_h.load(std::memory_order_relaxed) <= 0;
+    const bool due = g_last_display_refresh_ms == 0 ||
+                     (now - g_last_display_refresh_ms) >= refreshIntervalMs;
+    if (!screenMissing && !due) return;
+
+    // Poll native Screen/Display metrics at display_cache_refresh_ms instead of every frame.
+    bool resized = false;
     const int32_t sw = g_orig_screen_get_width ? g_orig_screen_get_width(nullptr) : 0;
     const int32_t sh = g_orig_screen_get_height ? g_orig_screen_get_height(nullptr) : 0;
     const int32_t prevSw = g_cached_screen_w.load(std::memory_order_relaxed);
     const int32_t prevSh = g_cached_screen_h.load(std::memory_order_relaxed);
-    const bool resized = (sw != prevSw || sh != prevSh);
+    resized = (sw > 0 && sh > 0 && (sw != prevSw || sh != prevSh));
     if (sw > 0 && sh > 0) {
         g_cached_screen_w.store(sw, std::memory_order_relaxed);
         g_cached_screen_h.store(sh, std::memory_order_relaxed);
     }
 
-    const ULONGLONG now = GetTickCount64();
-    const ULONGLONG refreshIntervalMs = static_cast<ULONGLONG>(g_cfg.display_cache_refresh_ms);
-    if (resized ||
+    if (resized || due ||
         g_cached_sys_w.load(std::memory_order_relaxed) <= 0 ||
-        g_cached_sys_h.load(std::memory_order_relaxed) <= 0 ||
-        (now - g_last_display_refresh_ms) >= refreshIntervalMs) {
+        g_cached_sys_h.load(std::memory_order_relaxed) <= 0) {
         if (g_orig_display_get_main && g_orig_display_get_sys_width && g_orig_display_get_sys_height) {
             void* mainDisp = g_orig_display_get_main(nullptr);
             if (mainDisp) {
@@ -692,10 +707,12 @@ void RefreshDisplayAndScreenCache() {
                 if (dw > 0 && dh > 0) {
                     g_cached_sys_w.store(dw, std::memory_order_relaxed);
                     g_cached_sys_h.store(dh, std::memory_order_relaxed);
-                    g_last_display_refresh_ms = now;
                 }
             }
         }
+    }
+    if (due) {
+        g_last_display_refresh_ms = now;
     }
 }
 
@@ -892,7 +909,7 @@ void Hook_InputManager_Update(void* self, void* method) {
         return;
     }
 
-    const bool profileFrame = (g_cfg.log_hitch_ms > 0 && g_in_input_update == 0);
+    const bool profileFrame = (g_cfg.log_enabled && g_cfg.log_hitch_ms > 0 && g_in_input_update == 0);
     int64_t t0 = 0;
     int curFocused = -1;
     bool curLocked = false;
@@ -1391,6 +1408,11 @@ void* Hook_Component_get_transform(void* self, void* method) {
     return g_orig_component_get_transform(self, method);
 }
 
+mousefix::BgaOptions GetBgaOptions() {
+    return {g_cfg.disable_reveal_frame_skipping, g_cfg.disable_bga_intro_frame_skipping,
+            g_cfg.disable_dive_records_frame_skipping};
+}
+
 void EnsureVideoSkipOnDrop(void* videoPlayer) {
     if (!g_cfg.enabled || !g_cfg.optimize_video_player || !g_fn_vp_set_skip_on_drop ||
         !g_fn_component_get_game_object || !g_fn_game_object_get_scene || !g_fn_scene_get_name ||
@@ -1414,6 +1436,34 @@ void EnsureVideoSkipOnDrop(void* videoPlayer) {
     const auto* clipNameString = IsUnityObjectAlive(clip) ? g_fn_object_get_name(clip, nullptr) : nullptr;
     const auto sceneName = g_il2cpp.ReadString(sceneNameString);
     const auto clipName = g_il2cpp.ReadString(clipNameString);
+    const bool title = mousefix::ShouldDisableTitleFrameSkipping(g_cfg.disable_title_frame_skipping, sceneName, clipName);
+    const auto bga = mousefix::SelectBgaExperiment(GetBgaOptions(), sceneName, clipName);
+    if (bga != mousefix::BgaExperiment::None) {
+        // A URL player can retain a clip reference. Do not write either value if
+        // the actual source or looping mode cannot confirm the expected role.
+        const bool expectLoop = bga == mousefix::BgaExperiment::RevealLoop || bga == mousefix::BgaExperiment::DiveRecordsLoop;
+        if (!g_fn_vp_get_source || !g_fn_vp_get_looping ||
+            g_fn_vp_get_source(videoPlayer, nullptr) != g_vp_clip_source ||
+            g_fn_vp_get_looping(videoPlayer, nullptr) != static_cast<uint8_t>(expectLoop)) {
+            return;
+        }
+    }
+    if (title || bga != mousefix::BgaExperiment::None) {
+        // Capability can differ before Prepare and Play. Never guess or force
+        // a repair seek; a later Play can retry a previously unsupported write.
+        if (!g_fn_vp_get_skip_on_drop || !g_fn_vp_can_set_skip_on_drop ||
+            !g_fn_vp_get_skip_on_drop(videoPlayer, nullptr) || !g_fn_vp_can_set_skip_on_drop(videoPlayer, nullptr)) {
+            return;
+        }
+        g_fn_vp_set_skip_on_drop(videoPlayer, 0, nullptr);
+        const bool stillSkipping = g_fn_vp_get_skip_on_drop(videoPlayer, nullptr) != 0;
+        const char* role = title ? "title" :
+                           bga == mousefix::BgaExperiment::DiveRecordsLoop ? "Dive Records loop" :
+                           bga == mousefix::BgaExperiment::Intro ? "BGA intro" : "reveal loop";
+        PerfFixLog(stillSkipping ? "[WARN] Layer 7A: %s skipOnDrop still true after request."
+                                 : "[OK] Layer 7A: %s skipOnDrop true -> false (immediate readback).", role);
+        return;
+    }
     if (!mousefix::CanForceVideoSkipOnDrop(sceneName, clipName)) {
         return;
     }
@@ -3174,10 +3224,51 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                 videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpPrepare, 0);
             fnVpPlay = g_il2cpp.ResolveMethodPointer(
                 videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpPlay, 0);
-            g_fn_vp_get_skip_on_drop = reinterpret_cast<FnVpGetSkipOnDrop>(
+            g_fn_vp_get_skip_on_drop = reinterpret_cast<FnVpGetBool>(
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetSkipOnDrop, 0));
             g_fn_vp_set_skip_on_drop = reinterpret_cast<FnVpSetSkipOnDrop>(
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpSetSkipOnDrop, 1));
+
+            g_fn_vp_can_set_skip_on_drop = nullptr;
+            g_fn_vp_get_looping = nullptr;
+            g_fn_vp_get_source = nullptr;
+            const bool bgaRequested = GetBgaOptions().Any();
+            if (g_cfg.disable_title_frame_skipping || bgaRequested) {
+                const MethodInfo* canSet = g_il2cpp.FindMethodInfo(
+                    videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpCanSetSkipOnDrop, 0);
+                const MethodInfo* getSkip = g_il2cpp.FindMethodInfo(
+                    videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetSkipOnDrop, 0);
+                Il2CppClass* boolClass = g_il2cpp.FindClass(g_il2cpp.GetCorlib(), "System", "Boolean");
+                if (boolClass && canSet && getSkip && g_il2cpp.GetMethodReturnClass(canSet) == boolClass &&
+                    g_il2cpp.GetMethodReturnClass(getSkip) == boolClass && g_fn_vp_set_skip_on_drop &&
+                    g_il2cpp.ResolveMethodByFirstParamType(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer,
+                        kAnchors.mtdVpSetSkipOnDrop, 1, "System.Boolean") == reinterpret_cast<void*>(g_fn_vp_set_skip_on_drop)) {
+                    g_fn_vp_can_set_skip_on_drop = reinterpret_cast<FnVpGetBool>(
+                        g_il2cpp.GetValidatedMethodPointer(canSet, "VideoPlayer.get_canSetSkipOnDrop"));
+                }
+                if (!g_fn_vp_can_set_skip_on_drop || !g_fn_vp_get_skip_on_drop || !g_fn_vp_set_skip_on_drop) {
+                    PerfFixLog("[WARN] Layer 7A: incomplete skipOnDrop accessors; video experiments inactive.");
+                }
+                if (bgaRequested) {
+                    const MethodInfo* looping = g_il2cpp.FindMethodInfo(
+                        videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetLooping, 0);
+                    const MethodInfo* source = g_il2cpp.FindMethodInfo(
+                        videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetSource, 0);
+                    Il2CppClass* sourceClass = g_il2cpp.FindClass(videoImg, kAnchors.nsUnityVideo, "VideoSource");
+                    if (boolClass && looping && g_il2cpp.GetMethodReturnClass(looping) == boolClass &&
+                        sourceClass && source && g_il2cpp.GetMethodReturnClass(source) == sourceClass &&
+                        g_il2cpp.GetArrayElementSize(sourceClass) == sizeof(int32_t) &&
+                        g_il2cpp.ResolveEnumInt32(sourceClass, "VideoClip", g_vp_clip_source)) {
+                        g_fn_vp_get_looping = reinterpret_cast<FnVpGetBool>(
+                            g_il2cpp.GetValidatedMethodPointer(looping, "VideoPlayer.get_isLooping"));
+                        g_fn_vp_get_source = reinterpret_cast<FnVpGetSource>(
+                            g_il2cpp.GetValidatedMethodPointer(source, "VideoPlayer.get_source"));
+                    }
+                    if (!g_fn_vp_get_looping || !g_fn_vp_get_source) {
+                        PerfFixLog("[WARN] Layer 7A: cannot verify clip source/looping; BGA experiments inactive.");
+                    }
+                }
+            }
 
             g_fn_vp_get_clip = reinterpret_cast<FnVpGetClip>(
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetClip, 0));
@@ -3784,7 +3875,7 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         return 0;
     }
 
-    PerfFixLog("[READY] Installed and activated %d optimization hooks. Init thread exiting (0 background threads).",
+    PerfFixLog("[READY] Installed and activated %d optimization hooks. Init thread exiting (no init thread remains; async log worker is created only when logging is used).",
                installed);
     return 0;
 }
@@ -3866,22 +3957,35 @@ int32_t UpdatePerfFixRuntimeConfig(const PerfFixExternalConfig* cfg) {
     return kPerfFixInitStarted;
 }
 
-void ShutdownPerfFix() {
-    ClearPerfFixLogCallback();
+int32_t ShutdownPerfFix() {
     g_stop_init.store(true, std::memory_order_release);
+    bool initStopped = true;
     if (g_init_thread) {
-        WaitForSingleObject(g_init_thread, 2000);
-        CloseHandle(g_init_thread);
-        g_init_thread = nullptr;
+        const DWORD waitResult = WaitForSingleObject(g_init_thread, 2000);
+        if (waitResult == WAIT_OBJECT_0) {
+            CloseHandle(g_init_thread);
+            g_init_thread = nullptr;
+        } else {
+            // Keep both the handle and the active-init flag.  Closing the handle
+            // here would make a still-running reflection/MinHook thread invisible
+            // and allow a second initialization to race with it.
+            initStopped = false;
+        }
     }
-    g_init_started.store(false, std::memory_order_release);
-    if (g_minhook_initialized.exchange(false, std::memory_order_acq_rel)) {
+    if (initStopped) {
+        g_init_started.store(false, std::memory_order_release);
+    }
+    if (initStopped && g_minhook_initialized.exchange(false, std::memory_order_acq_rel)) {
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
     }
-    if (g_instance_event) {
+    const bool logWorkerStopped = ClosePerfFixLog();
+    if (initStopped && logWorkerStopped) {
+        ClearPerfFixLogCallback();
+    }
+    if (initStopped && logWorkerStopped && g_instance_event) {
         CloseHandle(g_instance_event);
         g_instance_event = nullptr;
     }
-    ClosePerfFixLog();
+    return (initStopped && logWorkerStopped) ? 0 : 1;
 }

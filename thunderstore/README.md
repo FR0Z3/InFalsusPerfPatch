@@ -31,7 +31,7 @@ Fixes major official performance & stability bugs in **In Falsus** (Unity `6000.
 Unlike managed HarmonyX hooks on 8000 Hz input callbacks, this package uses a **~8 KB thin BepInEx 6 loader** (`InFalsusPerfPatch.BepInEx.dll`) to load our **pure native C++ / MinHook core** (`InFalsusPerfPatch.dll`):
 
 - **Zero CoreCLR marshaling or GC overhead** on the 8000 Hz mouse hot path.
-- **Zero background threads** once hooks finish initializing.
+- **No initialization thread remains** once hooks finish initializing; when logging is used, one bounded async log worker may remain until shutdown.
 - **100% vanilla gameplay judgment**: gameplay `MousePosition` packets (`CursorMode.Locked`) are never coalesced, dropped, or altered; Layer 6 runs strictly after scene teardown.
 - **Live Config Editor support**: toggle all optimization layers, optional video/audio tuning, master switch, or the hitch profiler live in Gale / r2modman Config Editor or in-game ConfigurationManager.
 - **Safe coexistence**: shares a process-level singleton guard with the standalone `hid.dll` release (if both are accidentally installed, only one activates cleanly).
@@ -47,7 +47,7 @@ Settings live in `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg` (editable
 | `General` | `Enabled` | `true` | Master switch (`false` = bypass all fixes for A/B testing) |
 | `General` | `FixPhysicsRaycast` | `true` | Layer 1: skip gameplay PhysX sync/raycasts; cap menu sync to 1/frame |
 | `General` | `FixCursorSpam` | `true` | Layer 2: fix inverted `Cursor.visible` boolean bug |
-| `General` | `CacheDisplayMetrics` | `true` | Layer 3: cache `Display` / `Screen` / `Application.platform` |
+| `General` | `CacheDisplayMetrics` | `true` | Layer 3: cache `Display` / `Screen` / `Application.platform` during input callbacks; refreshed at `DisplayCacheRefreshMs` |
 | `General` | `DisplayCacheRefreshMs` | `500` | Display cache refresh interval in ms (immediate on resize) |
 | `General` | `CoalesceMenuMouse` | `true` | Layer 4: coalesce consecutive menu mouse moves (gameplay untouched) |
 | `General` | `BatchGameplayVisuals` | `true` | Layer 5: batch/deduplicate gameplay cursor `Transform` & `Material` writes |
@@ -69,7 +69,7 @@ Settings live in `BepInEx/config/com.nanagokyuu.infalsusperfpatch.cfg` (editable
 | `Audio` | `FixFmodSpinThread` | `true` | Layer 13 (lossless): pace `FMOD-UpdateThread` 120 Hz busy-spin loop via 1 ms `NtDelayExecution` slices |
 | `BepInEx` | `InitTimeoutSec` | `180` | Startup wait timeout (covers first-run Cpp2IL / Il2CppInterop generation) |
 | `BepInEx` | `PostWindowGraceMs` | `1500` | Extra grace after `UnityWndClass` appears so sibling HarmonyX plugins load first |
-| `Diagnostics` | `LogEnabled` | `true` | Route startup & periodic stats logs to `BepInEx/LogOutput.log` |
+| `Diagnostics` | `LogEnabled` | `true` | Route startup & periodic stats logs to `BepInEx/LogOutput.log` (via bounded async queue) |
 | `Diagnostics` | `LogStatsIntervalSec` | `10` | Periodic stats interval in seconds (`0` = startup logs only) |
 | `Diagnostics` | `LogHitchMs` | `0` | Optional frame-hitch profiler threshold in ms (`0` = off) |
 | `Diagnostics` | `WriteStandaloneLogFile` | `false` | Also write a separate `infalsus_perf_fix.log` inside the BepInEx profile |

@@ -155,7 +155,14 @@ __declspec(dllexport) int32_t PerfFix_UpdateRuntimeConfig(const PerfFixExternalC
 }
 
 __declspec(dllexport) void PerfFix_Shutdown() {
-    ShutdownPerfFix();
+    (void)ShutdownPerfFix();
+}
+
+// Extended shutdown export used by the managed loader.  The legacy void export
+// remains for standalone callers and older hosts; the return value lets a host
+// refuse to unload this DLL when a worker could not be joined safely.
+__declspec(dllexport) int32_t PerfFix_ShutdownEx() {
+    return ShutdownPerfFix();
 }
 
 } // extern "C"

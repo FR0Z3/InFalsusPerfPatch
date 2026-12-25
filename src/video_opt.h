@@ -19,6 +19,19 @@ inline constexpr bool StartsWithU16(std::u16string_view s, std::u16string_view p
     return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
 }
 
+inline constexpr bool EndsWithU16(std::u16string_view s, std::u16string_view suffix) {
+    return s.size() > suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+inline constexpr std::u16string_view kTitleLoopClip = u"Main-Title-Bg-V3-Loop";
+// 1.5.0b boss intro clips are named "<boss>-BGAIntro" (Zetta, Tactom, ...).
+// Require a non-empty boss prefix and the exact suffix so a bare "-BGAIntro" never matches.
+inline constexpr std::u16string_view kBgaIntroSuffix = u"-BGAIntro";
+
+inline constexpr bool IsBgaIntroClip(std::u16string_view clipName) {
+    return EndsWithU16(clipName, kBgaIntroSuffix);
+}
+
 inline constexpr bool CanForceVideoSkipOnDrop(std::u16string_view sceneName, std::u16string_view clipName) {
     // Addressables can load startup/title videos under generated or versioned scene names
     // (e.g. StartUpScene / StartUpSceneV2, TitleScene / TitleSceneV2 in game v1.5.0+).
@@ -27,8 +40,41 @@ inline constexpr bool CanForceVideoSkipOnDrop(std::u16string_view sceneName, std
     return !sceneName.empty() && !clipName.empty() &&
            !StartsWithU16(sceneName, u"StartUpScene") &&
            !StartsWithU16(sceneName, u"TitleScene") &&
-           clipName != u"Main-Title-Bg-V3-Loop" &&
+           clipName != kTitleLoopClip &&
            clipName != u"Intro-Splash-Final-V4";
+}
+
+// The v1.5.0b scene may use its Addressables name. A prefix or a clip match
+// alone is enough to preserve vanilla, never enough to opt into a write.
+inline constexpr bool ShouldDisableTitleFrameSkipping(bool optIn, std::u16string_view sceneName,
+                                                       std::u16string_view clipName) {
+    return optIn && clipName == kTitleLoopClip &&
+           (sceneName == u"TitleSceneV2" || sceneName == u"51299cded558992458e26ef3c54713de");
+}
+
+enum class BgaExperiment { None, RevealLoop, Intro, DiveRecordsLoop };
+
+struct BgaOptions {
+    bool reveal;
+    bool intro;
+    bool diveRecords;
+
+    constexpr bool Any() const { return reveal || intro || diveRecords; }
+};
+
+// v1.5.0b: require an exact owning scene and clip, never a suffix or the active scene.
+// The caller must additionally verify the source and actual loop state at each call.
+inline constexpr BgaExperiment SelectBgaExperiment(BgaOptions options, std::u16string_view scene,
+                                                    std::u16string_view clip) {
+    if (!options.Any()) return BgaExperiment::None;
+    const bool dive = scene == u"DiveRecordsScene" || scene == u"23ddbcd9c584feb4c9dd1f938b23a14f";
+    if (dive && options.diveRecords && clip == u"Dive Records") return BgaExperiment::DiveRecordsLoop;
+    if (!dive && scene != u"StorySongTransitionScene" && scene != u"68f68491d98d243489a916de6ed67fb5") {
+        return BgaExperiment::None;
+    }
+    if (options.reveal && (clip == u"Song Reveal" || clip == u"Song Reveal Normal")) return BgaExperiment::RevealLoop;
+    if (options.intro && IsBgaIntroClip(clip)) return BgaExperiment::Intro;
+    return BgaExperiment::None;
 }
 
 // Clamps a successful FMOD.System.getDriverInfo() sample rate to FMOD's 192 kHz software

@@ -108,7 +108,7 @@ exports = []
 for i in range(nnames):
     off = r2o(struct.unpack_from("<I", data, no + 4 * i)[0])
     exports.append(data[off:data.index(b"\0", off)].decode("ascii"))
-expected = {"PerfFix_Initialize", "PerfFix_InitializeEx", "PerfFix_UpdateRuntimeConfig", "PerfFix_Shutdown"}
+expected = {"PerfFix_Initialize", "PerfFix_InitializeEx", "PerfFix_UpdateRuntimeConfig", "PerfFix_Shutdown", "PerfFix_ShutdownEx"}
 assert set(exports) == expected, f"Unexpected native exports: {exports}"
 
 print(f"[PASS] Thunderstore manifest ({m['name']} v{m['version_number']}, desc={len(m['description'])} chars), icon ({w}x{h} PNG), and native C-ABI exports ({sorted(exports)}) verified.")

@@ -16,7 +16,7 @@ public sealed class Plugin : BasePlugin
     public const string PluginName = "In Falsus Performance Patch";
     public const string PluginVersion = "1.6.0";
 
-    private const uint NativeApiVersion = 5;
+    private const uint NativeApiVersion = 6;
     private const int InitStarted = 0;
     private const int InitAlreadyActive = 1;
 
@@ -69,6 +69,11 @@ public sealed class Plugin : BasePlugin
         public int VfxBlurMode;
         public int SkipIdlePostProcess;
         public int ReservedV5Pad;
+        // API v6: startup-only opt-in video skipOnDrop experiments
+        public int DisableTitleFrameSkipping;
+        public int DisableRevealFrameSkipping;
+        public int DisableBgaIntroFrameSkipping;
+        public int DisableDiveRecordsFrameSkipping;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -81,14 +86,14 @@ public sealed class Plugin : BasePlugin
     private delegate int NativeUpdateRuntimeConfigFn(ref PerfFixExternalConfig cfg);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void NativeShutdownFn();
+    private delegate int NativeShutdownExFn();
 
     // Pinned in static fields so CoreCLR GC never collects the native callback thunk
     private static ManualLogSource? s_log;
     private static NativeLogCallback? s_logCallback;
     private static IntPtr s_nativeLib = IntPtr.Zero;
     private static NativeUpdateRuntimeConfigFn? s_updateConfig;
-    private static NativeShutdownFn? s_shutdown;
+    private static NativeShutdownExFn? s_shutdownEx;
     private static bool s_coreActive;
 
     private ConfigEntry<bool> _enabled = null!;
@@ -100,6 +105,10 @@ public sealed class Plugin : BasePlugin
     private ConfigEntry<bool> _batchGameplayVisuals = null!;
     private ConfigEntry<bool> _fixAudioThreadLeak = null!;
     private ConfigEntry<bool> _optimizeVideoPlayer = null!;
+    private bool _disableTitleFrameSkippingAtStartup;
+    private bool _disableRevealFrameSkippingAtStartup;
+    private bool _disableBgaIntroFrameSkippingAtStartup;
+    private bool _disableDiveRecordsFrameSkippingAtStartup;
     private ConfigEntry<bool> _videoRtCapToScreen = null!;
     private ConfigEntry<int> _videoRtMaxHeight = null!;
     private ConfigEntry<bool> _reducePostProcessBlur = null!;
@@ -125,6 +134,10 @@ public sealed class Plugin : BasePlugin
     {
         s_log = Log;
         BindConfiguration();
+        Log.LogInfo($"Video experiments (API {NativeApiVersion}): DisableTitleFrameSkipping={_disableTitleFrameSkippingAtStartup}, " +
+                    $"DisableRevealFrameSkipping={_disableRevealFrameSkippingAtStartup}, DisableBgaIntroFrameSkipping={_disableBgaIntroFrameSkippingAtStartup}, " +
+                    $"DisableDiveRecordsFrameSkipping={_disableDiveRecordsFrameSkippingAtStartup}, " +
+                    $"OptimizeVideoPlayer={_optimizeVideoPlayer.Value} (requested, not playback confirmation).");
 
         if (!_enabled.Value)
         {
@@ -155,9 +168,14 @@ public sealed class Plugin : BasePlugin
 
         if (!TryResolveExport<NativeInitExFn>(s_nativeLib, "PerfFix_InitializeEx", out var initEx) ||
             !TryResolveExport<NativeUpdateRuntimeConfigFn>(s_nativeLib, "PerfFix_UpdateRuntimeConfig", out s_updateConfig) ||
-            !TryResolveExport<NativeShutdownFn>(s_nativeLib, "PerfFix_Shutdown", out s_shutdown))
+            !TryResolveExport<NativeShutdownExFn>(s_nativeLib, "PerfFix_ShutdownEx", out s_shutdownEx))
         {
             Log.LogError("InFalsusPerfPatch.dll is missing required C-ABI exports (version mismatch?).");
+            if (s_nativeLib != IntPtr.Zero)
+            {
+                NativeLibrary.Free(s_nativeLib);
+                s_nativeLib = IntPtr.Zero;
+            }
             return;
         }
 
@@ -204,18 +222,35 @@ public sealed class Plugin : BasePlugin
         Config.SettingChanged -= OnConfigSettingChanged;
         if (s_coreActive)
         {
-            s_coreActive = false;
+            int shutdownResult = 0;
             try
             {
-                s_shutdown?.Invoke();
+                shutdownResult = s_shutdownEx?.Invoke() ?? 1;
             }
             catch (Exception ex)
             {
                 Log.LogWarning($"Exception during native core shutdown: {ex.Message}");
+                shutdownResult = 1;
             }
+            if (shutdownResult != 0)
+            {
+                // The native side could not prove that every worker/init thread
+                // stopped.  Keep the delegate and DLL rooted rather than letting
+                // a late native callback jump into unloaded managed code.
+                Log.LogWarning("Native core shutdown did not complete cleanly; keeping the native DLL and callback rooted.");
+                return false;
+            }
+            s_coreActive = false;
         }
         s_logCallback = null;
         s_log = null;
+        s_updateConfig = null;
+        s_shutdownEx = null;
+        if (s_nativeLib != IntPtr.Zero)
+        {
+            NativeLibrary.Free(s_nativeLib);
+            s_nativeLib = IntPtr.Zero;
+        }
         return base.Unload();
     }
 
@@ -275,7 +310,31 @@ public sealed class Plugin : BasePlugin
             "VideoAndVfx",
             "OptimizeVideoPlayer",
             true,
-            "为非启动/非标题视频启用跳帧保护与画布封顶（不跳过视频）。Enable skipOnDrop=true for non-startup/non-title videos and enable video RenderTexture capping.");
+            "视频跳帧策略与画布封顶总开关。Enable video frame policy and RenderTexture capping. Non-startup/non-title videos default to skipOnDrop=true unless opted out below.");
+
+        _disableTitleFrameSkippingAtStartup = Config.Bind(
+            "VideoAndVfx",
+            "DisableTitleFrameSkipping",
+            false,
+            "[实验，需重启] 仅对已识别的标题循环关闭跳帧纠偏，可能减慢播放或延迟换路。Experimental: disable skipOnDrop only on the known title loop. Requires OptimizeVideoPlayer and a restart; playback and transitions may slow down.").Value;
+
+        _disableRevealFrameSkippingAtStartup = Config.Bind(
+            "VideoAndVfx",
+            "DisableRevealFrameSkipping",
+            false,
+            "[实验，需重启] 剧情转场和 Dive Records 的两段 Song Reveal 循环关闭跳帧，可能慢放。Experimental: disable skipping on Song Reveal and Song Reveal Normal loops. Requires OptimizeVideoPlayer and a restart; playback may slow down.").Value;
+
+        _disableBgaIntroFrameSkippingAtStartup = Config.Bind(
+            "VideoAndVfx",
+            "DisableBgaIntroFrameSkipping",
+            false,
+            "[实验，需重启] 仅对剧情转场和 Dive Records 的 *-BGAIntro 片头（如 Zetta、Tactom）关闭跳帧，可能音画错位或延迟进曲。Experimental: disable skipping on all *-BGAIntro clips (e.g. Zetta, Tactom). Requires OptimizeVideoPlayer and a restart; audio drift or late transitions possible.").Value;
+
+        _disableDiveRecordsFrameSkippingAtStartup = Config.Bind(
+            "VideoAndVfx",
+            "DisableDiveRecordsFrameSkipping",
+            false,
+            "[实验，需重启] 仅对探潜记录菜单的 Dive Records 循环背景关闭跳帧，可能慢放。Experimental: disable skipping only on the Dive Records menu loop. Requires OptimizeVideoPlayer and a restart; playback may slow down.").Value;
 
         _videoRtCapToScreen = Config.Bind(
             "VideoAndVfx",
@@ -393,7 +452,7 @@ public sealed class Plugin : BasePlugin
             "Diagnostics",
             "LogEnabled",
             true,
-            "Enable native core diagnostic and periodic stats logging.");
+            "Enable native core diagnostic and periodic stats logging (written asynchronously via bounded queue).");
 
         _logStatsIntervalSec = Config.Bind(
             "Diagnostics",
@@ -459,7 +518,11 @@ public sealed class Plugin : BasePlugin
             FixFmodSpinThread = _fixFmodSpinThread.Value ? 1 : 0,
             VfxBlurMode = _vfxBlurMode.Value,
             SkipIdlePostProcess = _skipIdlePostProcess.Value ? 1 : 0,
-            ReservedV5Pad = 0
+            ReservedV5Pad = 0,
+            DisableTitleFrameSkipping = _disableTitleFrameSkippingAtStartup ? 1 : 0,
+            DisableRevealFrameSkipping = _disableRevealFrameSkippingAtStartup ? 1 : 0,
+            DisableBgaIntroFrameSkipping = _disableBgaIntroFrameSkippingAtStartup ? 1 : 0,
+            DisableDiveRecordsFrameSkipping = _disableDiveRecordsFrameSkippingAtStartup ? 1 : 0
         };
     }
 
